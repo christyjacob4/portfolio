@@ -1,38 +1,288 @@
 ---
 title: "Regularization & Stability - Training Networks That Generalize"
 publishedAt: "2026-03-22"
-summary: "Dropout, weight decay, normalization, and residual connections - the techniques that make deep networks actually work in practice."
+summary: "Two networks with the same perfect score on the digits they studied, and the question of which one you would ship. Then the fixes for memorising (weight decay, dropout) and for networks that stop learning when they get deep (residual connections, normalisation), measured on real runs and built up into the block every modern model uses."
 image: "/blog/regularization/cover.jpg"
 published: true
+layout: story
 ---
 
-A model can memorize 60,000 MNIST digits and still fail on the 61st. In the [previous posts](/blog/deep-learning-from-first-principles), we hit 97.8% accuracy on MNIST's clean test set. But that number is deceptively optimistic. Train on a small subset, throw messier data at it, or add a few more layers, and the whole thing unravels. Understanding why - and how to fix it - is what separates models that work in demos from ones that survive contact with reality.
+<p className="sb-lede">Two networks, one perfect score.</p>
 
-We'll keep evolving the same `DigitClassifier`, adding dropout, normalization, and residual connections one at a time and measuring what each actually buys us.
+Here are two copies of the network from [the first post](/blog/deep-learning-from-first-principles), the one with 101,770 numbers that reads handwritten digits. Both were shown the same 1,000 digits, over and over, for 100 passes. Both now get every one of those 1,000 digits right.
 
-## The Memorization Problem
+<Figure
+  caption="Two copies of the network, trained the same way on the same 1,000 digits. The second row is hidden until you answer, or press the button. Each score is the mean of five training runs."
+>
+  <ReportCards />
+</Figure>
 
-When a model performs perfectly on training data but fails on new data, it has **overfit**: it memorized the noise and peculiarities of the training set instead of learning the underlying pattern.
+<Choice
+  id="open-ship"
+  role="practice"
+  skill="memorising"
+  prompt="Both score 100.0% on the digits they studied. You can ship only one. Which?"
+  choices={[
+    { label: "Model A, the one trained the ordinary way", narrower: "Their scores on the digits they studied are identical, so that score cannot be what separates them. What would you want to measure instead?" },
+    { label: "Model B: the same score, so pick the one with the extra care", narrower: "A guess that B has some extra care is not evidence. Is there a number on the card that would show it?" },
+    { label: "I cannot tell from these two numbers", correct: true },
+  ]}
+>
 
-This is not a theoretical concern. A model with more parameters than training examples can literally memorize every example - just learn to output the correct label whenever it sees that specific noise pattern. GPT-3 has 175 billion parameters. Even with trillions of training tokens, overfitting is a constant pressure.
+Those two numbers cannot separate them, because a network can score 100% on its training digits in more than one way. The card for new digits can: A gets 87.9%, B gets 89.4%. Both lose more than ten points on new digits, and B loses a little less.
 
-The entire field of regularization exists to answer one question: how do you force a model to learn general patterns when memorizing specific examples is the path of least resistance?
+</Choice>
 
-## Weight Decay (L2 Regularization)
+That drop from 100% to about 88% is the subject of the first half of this post. A network that scores perfectly on what it studied and worse on everything else has done something like a student who learned last year’s answers instead of the subject. It **memorised**. The second half is about a different trouble that arrives when you try the obvious cure of making the network bigger and deeper: past a certain depth it stops learning at all.
 
-The simplest answer: make memorization expensive. Add a penalty for large weights directly to the loss:
+So here is the question this post answers: **how do you make a network learn the rule instead of the answers, and keep it able to learn as you stack more layers on it?** Four tools do it: weight decay, dropout, residual connections and normalisation. We will meet them one at a time, each as the fix for one failure we can watch happen, and finish by putting them together into the block that sits inside every modern language model.
+
+<Diagnostic>
+  <Choice
+    id="d1-gap"
+    skill="memorising"
+    folds={["the-student-who-memorised"]}
+    prompt="A network scores 100.0% on the digits it trained on and 87.9% on digits it has never seen. What happened?"
+    choices={[
+      { label: "It memorised part of its training digits", correct: true },
+      { label: "It is too small to learn the task" },
+      { label: "The new digits are broken" },
+  ]}
+  />
+  <Choice
+    id="d2-drop"
+    skill="dropout"
+    folds={["training-with-units-missing"]}
+    prompt="During training, dropout switches off half of a layer’s units at random on every step. What do you do with the layer at test time?"
+    choices={[
+      { label: "Switch off a different random half, as in training" },
+      { label: "Use every unit, with the sizes matched to training", correct: true },
+      { label: "Switch off the same half every time, so the answers are steady" },
+  ]}
+  />
+  <Choice
+    id="d3-fade"
+    skill="fading"
+    folds={["the-signal-that-fades"]}
+    prompt="Multiply 0.5 by itself 20 times. Roughly what do you get?"
+    choices={[
+      { label: "About 0.1, one in ten" },
+      { label: "About 10, ten times bigger" },
+      { label: "About one in a million", correct: true },
+  ]}
+  />
+  <Choice
+    id="d4-decay"
+    skill="decay"
+    folds={["a-tax-on-large-weights"]}
+    prompt="AdamW applies weight decay straight to the weights. A weight has had a gradient of exactly zero for many steps. What does the decay do to it?"
+    choices={[
+      { label: "It shrinks a little at every step", correct: true },
+      { label: "Nothing: no gradient, no change" },
+      { label: "It grows, to make up for the missing gradient" },
+  ]}
+  />
+</Diagnostic>
+
+<Act id="the-student-who-memorised" n={1} title="The student who memorised" skill="memorising" recap="Training a network on a small set, the loss on the digits it studies keeps falling while the loss on new digits bottoms out and then creeps up: from that epoch on it is memorising. Given enough passes a network with 101,770 numbers can fit even random labels, so a perfect training score says nothing by itself. What matters is the gap to new data.">
+
+A network learns by lowering a number called the **loss** on the digits it is shown (the first post built this). What we actually want is a low loss on digits it has *not* been shown. Those are two different targets, and a big network has room to hit the first without the second.
+
+To watch it happen, take away most of the data. Train on only the first 1,000 digits, and after every pass over them (an **epoch**) measure the loss twice: on those 1,000, and on 10,000 digits the network never trains on. Both start high and fall together. Somewhere they stop.
+
+<Pick
+  id="a1-part"
+  skill="memorising"
+  kind="predict"
+  prompt="The two losses start together. Click the box of ten epochs where they part company."
+  figure={<CurvePick />}
+  answer="1"
+  answerText="epochs 11 to 20. The loss on new digits is lowest at epoch 15 (0.41). The loss on the digits it studies keeps falling."
+  narrowers={{
+    "0": "In the first ten epochs both lines are still falling steeply, side by side. Look for the place where one line keeps going down and the other flattens out.",
+    "2": "By epoch 30 the amber line has been rising for a while. The turn came earlier than that.",
+    "3": "By epoch 40 the amber line has clearly been rising for some time. Look further left, for where it stopped falling.",
+  }}
+  narrower="Find where the amber line stops falling. The blue line keeps falling long after."
+  hint="Click a box. Each box ends at the epoch shown under it."
+>
+
+From about epoch 15, the loss on new digits stops improving and slowly rises, from 0.41 to 0.55, while the loss on the training digits keeps falling towards zero. Whatever the network learns after that point helps only on digits it has already seen. That is **memorising**, and the turning point is where it starts.
+
+</Pick>
+
+Accuracy tells the same story more bluntly. Drag the epoch to watch the gap open.
+
+<Figure
+  caption="The same run as accuracy: the share of digits it gets right. Drag the epoch. The mean of five training runs."
+  invite="Drag the epoch"
+>
+  <GapCurves />
+</Figure>
+
+By epoch 30 the network gets every one of its 1,000 digits right and about 88 in 100 new ones. The gap between those two scores, the **generalisation gap**, is the price of memorising. Training accuracy cannot see it, because it only ever measures digits the network has already been shown.
+
+How much room does the network have to memorise? Its 101,770 numbers are far more than 1,000 digits need. You can test the limit with a cruel experiment: keep the same pictures, but shuffle their labels, so a picture of a 7 might be marked 3. Now there is no rule left to learn. Only the answers can be memorised.
+
+<Figure
+  caption="The same network, the same 1,000 pictures, trained twice: once with the true labels and once with the labels shuffled. The mean of three runs. Zhang et al. (2017) found the same thing on much larger networks and datasets."
+  invite="Switch the labels"
+>
+  <ShuffledLabels />
+</Figure>
+
+It takes longer, about 105 epochs instead of 24, but the network gets every shuffled label right too, and on new digits it scores 10.2%, which is what guessing gives. So a perfect score on the training set proves nothing about whether a rule was learned.
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="memorising"
+  claim="The training loss has reached almost zero, so the network has learned the task."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: a loss near zero means it gets nearly everything right", narrower: "In the shuffled-labels run the training loss also went to nearly zero. Had that network learned a task?" },
+    { label: "The training loss should never reach zero, because that would be overfitting by definition", narrower: "Is it the loss reaching zero that matters, or what the loss on new digits is doing at the same time?" },
+    { label: "A loss near zero on the training set is also reached by memorising, so it says nothing about new digits", correct: true },
+  ]}
+>
+
+Memorising drives the training loss down just as well as learning does. The only way to tell them apart is to measure on digits the network did not train on, and watch whether that loss follows.
+
+</Choice>
+
+<p className="sb-next">A network with 101,770 numbers is fitting 1,000 digits. What could make it costly to use all of them?</p>
+
+</Act>
+
+<Act id="a-tax-on-large-weights" n={2} title="A tax on large weights" skill="decay" recap="Weight decay multiplies every weight by (1 − learning rate × decay) at each step, so a weight the data does not keep pulling on fades towards zero. It shrinks weights on pixels that never matter and smooths the functions the network can draw, which lowers the loss on new digits even as the fit to the training digits gets a little worse.">
+
+The simplest remedy is to make big weights cost something. **Weight decay** does it in one line. Before the usual update, every weight is shrunk by a small share:
 
 <div className="math-display">
 
-$$\mathcal{L}_{\text{total}} = \mathcal{L}_{\text{task}} + \lambda \sum_i w_i^2$$
+$$w \leftarrow w\,(1 - \text{lr} \times \text{decay}) \;-\; \text{lr} \times \text{gradient}$$
 
 </div>
 
-The $\lambda \sum w_i^2$ term pushes all weights toward zero during every update. Large weights that encode specific memorized patterns get penalized; solutions with small, distributed weights get rewarded. The model is forced toward simpler hypotheses.
+The learning rate (lr) is the step size from the first post. Decay is a small number you choose. This is what AdamW, from the [previous post](/blog/optimizers), does with its `weight_decay` setting. Try the first half of that rule by hand.
 
-**L1 regularization** ($\lambda \sum |w_i|$) takes this further. While L2 makes weights small, L1 makes weights exactly zero, effectively pruning connections from the network. L1 produces **sparse** models; L2 produces **smooth** ones.
+<NumberAnswer
+  id="a2-step"
+  skill="decay"
+  kind="predict"
+  prompt="A weight is 1.0. The learning rate is 0.1 and the decay is 0.01. The gradient is exactly zero. What is the weight after one step?"
+  answer={0.999}
+  tolerance={0.0001}
+  label="Weight after 1 step"
+  hints={{
+    "0.99": "That would be 1 − 0.01. The shrink factor is 1 − lr × decay, and the learning rate is in there too.",
+    "0.9": "That would be 1 − lr alone. Multiply the learning rate by the decay first: 0.1 × 0.01.",
+    "1": "With a zero gradient only the decay acts. Does the factor 1 − lr × decay equal 1?",
+  }}
+  narrower="The weight is multiplied by 1 − lr × decay. Work out lr × decay first."
+>
 
-In practice, Transformers use **weight decay** rather than L2. The two are equivalent with SGD, but diverge with adaptive optimizers. AdamW (from the [previous post](/blog/optimizers)) implements decoupled weight decay: the penalty is applied directly to the weights rather than through the gradient, which is the right behavior with per-parameter learning rates.
+The factor is 1 − 0.1 × 0.01 = 0.999, so the weight becomes 0.999. A tiny shrink.
+
+</NumberAnswer>
+
+A tiny shrink, repeated. That is the point.
+
+<Estimate
+  id="a2-hundred"
+  skill="decay"
+  kind="predict"
+  prompt="The gradient stays exactly zero. Where is the weight after 100 steps?"
+  min={0}
+  max={1}
+  step={0.01}
+  initial={0.99}
+  answer={0.905}
+  tolerance={0.03}
+  format="number"
+  valueLabel="Weight after 100 steps"
+  minLabel="0"
+  maxLabel="1"
+  tooHigh="Each step takes 0.1% off what is left, and a hundred steps take off far more than the first one did. Try multiplying 0.999 by itself a few times to see the pace."
+  tooLow="The shrink is 0.1% per step, not 1%. After ten steps it is still above 0.99. How far can a hundred of them take it?"
+>
+
+0.999 multiplied by itself 100 times is 0.905: a 10% loss in a hundred steps. It is a steady fade, not a drop. With a gradient of zero the weight would keep falling, 0.82 after 200 steps, never quite reaching zero.
+
+</Estimate>
+
+What does that do to a real weight, and why would it help? Here are two weights, one with nothing pushing on it and one with the data pushing it up all the time. Both start at 1 and lose a share at every step.
+
+<Figure
+  caption="Two weights under decay, computed live with the rule above (learning rate 0.1). Weight A has no gradient. Weight B gets a constant push from the data at every step."
+  invite="Move the decay and the push"
+  illustrative="Illustrative: a made-up weight and a made-up push, to show the arithmetic of the rule."
+>
+  <DecayWalk />
+</Figure>
+
+Weight A fades away. Weight B settles where the shrink and the push cancel: at push divided by decay. So under decay **a weight stays large only while the data keeps pulling it large**. A weight that is just there, because it started at a random value, is taxed until it is gone.
+
+There are weights like that in our network. The first layer has a weight for every pixel, but 175 of the 784 pixels are black in all 1,000 training digits (the corners and edges). The gradient for a weight on a pixel that is always 0 is always 0, so nothing ever moves it. Here are the first-layer weights of six hidden units, drawn as 28 × 28 pictures, at the start and after 100 epochs.
+
+<Figure
+  width="wide"
+  caption="The real first-layer weights of six hidden units, drawn as pictures, from the runs behind this post. Green is a weight above zero, pink below zero. The first view draws only the weights on the 175 pixels that are black in every training digit, six times brighter than the second view so that the small ones show; switch to see them all. The size is the typical size (root mean square) of those 175 weights."
+  invite="Switch between the two views"
+>
+  <WeightPictures />
+</Figure>
+
+Without decay, the weights on those never-lit pixels are exactly where they started: random speckle, left there for good. The network has never seen a pixel there, so it is harmless on the training digits. But on a new digit with a stroke in the corner, that speckle is multiplied by a real pixel and adds noise. With decay those weights fall from 0.021 to 0.004 and the picture is clean where it should be.
+
+Decay also helps the weights the data does use. To see how, fit a curve. Twelve points lie near a smooth wave, with a little noise. A polynomial with ten weights is flexible enough to pass through every point, which also means it has room to wiggle between them.
+
+Decay is the same thing as adding a cost for large weights to the loss (the maths is folded away below), and a cost for large weights is exactly what stops that wiggling.
+
+<Figure
+  width="wide"
+  caption="A degree-9 curve fitted to 12 noisy points, with a penalty on the size of its weights. Drag the penalty up from zero and watch the curve, and the two errors."
+  illustrative="Made-up points: a sine wave plus noise from a seeded generator. The fit is computed live (ridge regression), not drawn."
+  invite="Drag the penalty"
+>
+  <RidgeFit />
+</Figure>
+
+At zero penalty the curve hits all 12 blue points, with weights in the hundreds, and swings wildly between them: the error on the 40 new points is large. A modest penalty gives up a little on the blue points and the curve settles into the wave. Too much and the curve flattens into a line that fits nothing. The best place is in the middle, and it is not at zero.
+
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="decay"
+  claim="Weight decay just makes the model smaller, so it must fit worse."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "It fits the training data a little worse, but new data is what matters, and there it can fit better", correct: true },
+    { label: "Nothing: a smaller model fits less, so it is worse everywhere, on training and new data alike", narrower: "Drag the penalty in the curve figure to a modest value. What happens to the error on the 40 new points, the amber one?" },
+    { label: "Decay makes the fit to the training data better too, because it removes noise from the fit", narrower: "Look at the blue error as the penalty grows. Does it go down or up?" },
+  ]}
+>
+
+It fits the training points worse, and that is the trade. The error on the points it studied goes up as the penalty grows; the error on new points goes down first, and only then up again. Decay does not make the model smaller, it makes the curves it can draw smoother.
+
+</Choice>
+
+Now the real network. Here is the run with decay 1.0 next to the run without.
+
+<Figure
+  caption="The real network with weight decay (solid) against the ordinary run (dashed). Decay of 1.0 with learning rate 0.001 shrinks every weight by 0.1% per step. The mean of five runs."
+  invite="Drag the epoch, or switch to loss"
+>
+  <GapCurves config="decay" initialMetric="loss" />
+</Figure>
+
+The loss on new digits no longer turns back up: it ends at 0.40 instead of 0.55. The accuracy on new digits is 88.2% against 87.9%, a gain smaller than the run-to-run spread (about 0.2 points). The weights are smaller too: the total size of the first layer’s weights (the square root of the sum of their squares) is 15.6 against 20.1.
+
+Decay here pulled the network back from the edge of memorising without changing how many of the new digits it gets right.
+
+A note on size. Decay values of 0.01 to 0.1 are typical in practice. With a learning rate of 0.001 over 1,600 steps, a decay of 0.01 would shrink every weight by only 1.6%, too little to see in a run this short, which is why we use 1.0 here.
+
+<Deep label="Weight decay in PyTorch" open>
 
 ```python
 # weight_decay=0.01 is decoupled L2 regularization.
@@ -40,34 +290,162 @@ In practice, Transformers use **weight decay** rather than L2. The two are equiv
 optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.01)
 ```
 
-Typical values: $\lambda = 0.01$ to $0.1$. Too much and the model underfits. Too little and it memorizes. But weight decay alone is not enough - it shrinks weights but does not prevent the network from over-specializing its neurons. For that, we need something more aggressive.
+</Deep>
 
-## Dropout - Forcing Redundancy
+<Deep label="The penalty form, L1, and why AdamW decouples it" kind="maths">
 
-**Dropout** (Srivastava et al., 2014) is deceptively simple: during each training step, randomly set a fraction of neuron outputs to zero.
+Weight decay is the same thing as adding a cost for large weights to the loss. With a penalty of $\tfrac{\lambda}{2}\sum_i w_i^2$, the gradient of the penalty for weight $w_i$ is $\lambda w_i$. One step of plain gradient descent then gives
 
-<div className="not-prose my-8">
-  <DropoutDemo />
-</div>
+$$w_i \leftarrow w_i\,(1 - \text{lr}\,\lambda) - \text{lr}\,\frac{\partial \mathcal{L}_{\text{task}}}{\partial w_i}$$
 
-Typical dropout rate: 10-20% for Transformers, up to 50% for smaller models.
+which is the rule above with decay $\lambda$. This is called **L2 regularization**.
 
-Why does randomly crippling the network while it is learning make it better? Three reasons:
+With plain SGD the two views agree exactly. With an adaptive optimizer like Adam they do not, because the penalty’s gradient is divided by Adam’s per-weight scale like any other gradient, so weights with large gradients get taxed less. **AdamW** (Loshchilov and Hutter, 2019) applies the shrink directly to the weights instead, the same share for every weight, which is the rule above. The [previous post](/blog/optimizers) covers AdamW.
 
-**Forces redundancy.** If neuron A might disappear on any given step, the network cannot rely on it alone to carry critical information. The same knowledge gets encoded redundantly across many neurons - exactly what we want for generalization.
+**L1 regularization**, a penalty on $\sum_i |w_i|$, pushes weights to exactly zero rather than just towards it, and so tends to produce sparse networks. L2 produces small ones.
 
-**Implicit ensemble.** Each training step uses a different random subset of neurons, effectively training a different subnetwork. The final model averages exponentially many such subnetworks. Ensembles almost always generalize better than individual models.
+</Deep>
 
-**Breaks co-adaptation.** Without dropout, neuron B can learn to only activate when neuron A fires first, creating brittle dependencies. Dropout prevents these fragile partnerships.
+<p className="sb-next">Decay pulls every weight towards zero, but it does not stop the network from leaning hard on a few units. What if no unit could be relied on?</p>
 
-During inference, dropout is turned off. All neurons are active, but their outputs are scaled by $(1 - p)$ to compensate for having more active neurons than during training.
+</Act>
+
+<Act id="training-with-units-missing" n={3} title="Training with units missing" skill="dropout" recap="Dropout switches off each hidden unit with probability p on every training step, so no unit can be relied on and the knowledge spreads over many. The survivors are scaled up by 1/(1 − p) during training (or everything scaled down at test time) so the total stays the same. At test time all units are on. Measured here, it leaves training accuracy at 100% but lowers the loss on new digits.">
+
+**Dropout** (Srivastava et al., 2014) is odd at first sight. On every training step, each hidden unit is switched off with some probability, say one half: its output is set to zero for that step. A new random choice is made on the next step. The network is crippled in a different way every time.
+
+<Choice
+  id="a3-predict"
+  kind="predict"
+  skill="dropout"
+  prompt="Train the network with half of its hidden units switched off at random on every step, for 100 epochs. Afterwards, with every unit on, how does it compare with the ordinary network on the 1,000 digits and on new digits?"
+  choices={[
+    { label: "Lower on both: with half the units missing it has less to work with", narrower: "The network has 128 hidden units and the task needs far fewer to fit 1,000 digits. After 100 epochs, could the training digits still be fit? Look at the training curve in the next figure before deciding." },
+    { label: "About the same on the training digits (100%), a bit higher on new digits", correct: true },
+    { label: "Lower on the training digits, higher on new digits", narrower: "Measured with every unit switched on, the training accuracy of the dropout network reaches 100% too, just later. Is it the final score that differs, or how long it takes?" },
+  ]}
+>
+
+The dropout network still memorises the training digits; it just takes longer (about 39 epochs to reach 100% instead of 24). What changes is how it does on new digits. Dropout does not stop memorising, it makes memorising cost more.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="The real network under each remedy (solid) against the ordinary run (dashed). Switch the remedy, drag the epoch, and switch between accuracy and loss. The mean of five runs."
+  invite="Switch the remedy"
+>
+  <GapCurves config="dropout" switchable />
+</Figure>
+
+Read the loss view. Without a remedy, the loss on new digits bottoms out at 0.41 (epoch 15) and climbs to 0.55. With dropout it bottoms out at 0.39 and ends at 0.49. With decay it ends at 0.40. With both it ends at 0.38.
+
+<Figure
+  caption="After 100 epochs, the mean of five runs. ‘Dropout, also on the pixels’ switches off 20% of the input pixels as well as half of the hidden units. The best loss is in green."
+>
+  <RemedyTable />
+</Figure>
+
+The accuracy gains are small: between 0.3 and 1.5 points, with the run-to-run spread about 0.2. That is what MNIST gives with 1,000 digits; the same remedies matter more when the gap to new data is larger. What shows up clearly is the loss, which stops rising.
+
+<Choice
+  id="a3-cb"
+  role="callback"
+  skill="memorising"
+  kind="apply"
+  prompt="Look at the table. Did dropout stop the network from memorising?"
+  choices={[
+    { label: "Yes: its accuracy on new digits is higher than without dropout", narrower: "Memorising means fitting the digits it studied. What does the table say about the dropout network’s score on those?" },
+    { label: "Yes: its loss on the training digits is higher than without it", narrower: "A higher training loss at epoch 100 means it is less confident on them, not that it got any of them wrong. Its training accuracy is 100%." },
+    { label: "No: it still scores 100% on its training digits, and pays less for it on new ones", correct: true },
+  ]}
+>
+
+The training accuracy is the same 100%, so the network memorised. The gap to new digits just hurts a bit less. Regularisation makes a network learn more of the rule along with the answers; it does not turn the answers off.
+
+</Choice>
+
+Why does switching units off help? Take units away from trained networks and look.
+
+<Figure
+  width="wide"
+  caption="Two trained networks, an ordinary one and one trained with dropout, with hidden units taken away at random and the rest scaled up to compensate. The tiles show the same units for this 7; the chart is measured on 10,000 digits, the mean of 40 random removals."
+  invite="Switch off more units"
+>
+  <KnockOut />
+</Figure>
+
+The ordinary network leans on particular units: take half away and it drops from 88.0% to 77.9%. The dropout network spread its knowledge across many: with the same half gone it is at 86.4%. It was trained to cope with exactly this. That is the first reason dropout works: **no single unit can be relied on, so the knowledge is stored redundantly**.
+
+There are two more ways to see it. Each step trains a different thinned-out network, so the finished network behaves like an average of a huge number of smaller ones, and averaging many models usually beats one. And without dropout, one unit can learn to fix the mistakes of another, in pairs that only work together: dropout breaks up these co-adapted partnerships.
+
+Now a puzzle about sizes. Half of the units are off, so the next layer sees about half as much input as it would with all of them on.
+
+<Choice
+  id="a3-scale"
+  kind="explain"
+  skill="dropout"
+  prompt="After training, we use every unit. But the next layer was trained to expect about half the input it now gets. What has to be done so that the sizes match?"
+  choices={[
+    { label: "Nothing: the weights learned to cope with whatever total they are given at test time", narrower: "Compare the total arriving at an output unit during training with the total at test time. In training about half the units contribute; at test time all of them do. Is that the same size?" },
+    { label: "Switch dropout on at test time as well, so that it sees the same thing as it did in training", narrower: "That gives a different answer every time you run it on the same picture. Is there a way to keep the sizes right and the answer fixed?" },
+    { label: "The missing half must be made up: scale the survivors by 2 in training, or everything by half at test time", correct: true },
+  ]}
+>
+
+Either way the total stays about the same. The 2014 paper scales the weights down by $1-p$ at test time. PyTorch’s `nn.Dropout` does it the other way round, called *inverted* dropout: while training it multiplies the survivors by $1/(1-p)$, so at test time there is nothing to change. Both give the same result on average. Here it is on eight units with numbers small enough to check.
+
+</Choice>
+
+<Steps
+  figure={<DropoutSteps />}
+  caption="One dropout step on eight units that feed one output, each weight 1 so the sums are easy to check. The red units are the ones switched off."
+  illustrative="Made-up activations, chosen so the sums can be checked by hand."
+>
+<Step>
+
+**All on.** The eight units send their outputs to the next layer, which adds them up. The sum is 6.0.
+
+</Step>
+<Step>
+
+**Half switched off.** A random half of the units is set to zero for this step. The survivors add up to 3.1, about half of what the next layer was built to receive.
+
+</Step>
+<Step>
+
+**The survivors doubled.** Multiply each survivor by $1/(1-p) = 2$ and the sum is 6.2, close to the full 6.0. A different mask on the next step gives a different sum, near 6.0 but not exactly.
+
+</Step>
+<Step>
+
+**Test time.** Every unit is on and nothing is doubled, so the sum is the full 6.0, the same every time.
+
+</Step>
+</Steps>
+
+Now the same thing on the real network, with all 128 units.
+
+<Figure
+  width="wide"
+  caption="The real dropout-trained network on the 7. Each tile is a hidden unit; the score for the digit 7 is a sum over the units that are on. Draw masks, change the chance a unit is switched off, and compare the two rows."
+  invite="Draw a new mask"
+>
+  <DropoutLab />
+</Figure>
+
+With half the units off and nothing else done, the score for 7 falls to about half (the red dots centre there). Scaling the survivors by 2 puts it back to the full score (the green dots centre on the dashed line), with some spread around it from the luck of the draw. At test time there is no draw, every unit is on, and the score is the full one.
+
+In PyTorch this is one line, and the model has to be told which mode it is in.
+
+<Deep label="A network with dropout in PyTorch" open>
 
 ```python
 class DigitClassifierWithDropout(nn.Module):
     def __init__(self):
         super().__init__()
         self.layer1 = nn.Linear(784, 128)
-        self.dropout = nn.Dropout(0.2)  # zero out 20% of activations
+        self.dropout = nn.Dropout(0.5)  # switch off 50% of activations (scaled by 2 in training)
         self.layer2 = nn.Linear(128, 10)
 
     def forward(self, x):
@@ -78,132 +456,499 @@ class DigitClassifierWithDropout(nn.Module):
         return x
 ```
 
-To see the effect clearly, we need to overfit first. Training on only 1,000 examples makes this easy:
+</Deep>
+
+To see the effect clearly you have to overfit first. Training on only 1,000 examples makes that easy:
+
+<Deep label="The 1,000-digit experiment" open>
 
 ```python
 # Subset: only 1000 training examples (easy to memorize)
 small_train = torch.utils.data.Subset(train_data, range(1000))
 small_loader = torch.utils.data.DataLoader(small_train, batch_size=64, shuffle=True)
 
-# Without dropout: train_acc=99.8%, test_acc=91.2% -- memorized the training set
-# With dropout:    train_acc=96.1%, test_acc=93.5% -- trades training accuracy for generalization
+# After 100 epochs of AdamW (lr 0.001), mean of 5 runs:
+# Without dropout: train_acc=100.0%, test_acc=87.9%, test loss 0.55 -- memorized the training set
+# With dropout 0.5: train_acc=100.0%, test_acc=88.4%, test loss 0.49 -- same score on the training set, less loss on new digits
 ```
 
-In Transformers, dropout appears in two specific places: after the attention weights (before multiplying by V), and after each sub-layer output (attention and FFN), right before the residual addition.
+</Deep>
 
-Dropout and weight decay together address overfitting. But there is a second, deeper problem with deep networks that has nothing to do with generalization. It has to do with whether you can train them at all.
+Where does dropout sit in a Transformer? The 2017 paper applies it, at a rate of 0.1, to the output of each sub-layer just before it is added back to the sub-layer’s input, and to the embeddings. Many implementations also drop some of the attention weights. Srivastava et al. suggest about 0.5 for hidden units and a lower rate for the inputs, which is what the runs here use (0.5, and 0.2 on the pixels).
 
-## The Vanishing Gradient Problem
+<p className="sb-next">Memorising is handled. Now the obvious next move: make the network deeper, which should make it better.</p>
 
-Backpropagation works by multiplying gradients layer by layer. Each layer in the chain contributes a factor:
+</Act>
 
-<div className="math-display">
+<Act id="the-signal-that-fades" n={4} title="The signal that fades" skill="fading" recap="Backpropagation multiplies one factor per layer. If the factors are typically below 1, the product shrinks exponentially with depth (0.9 fifty times is about 0.5%) and the early layers stop learning. If they are above 1, it grows and blows up. Gradient clipping caps a blow-up, but cannot lift a gradient that has faded.">
+
+Making the network deeper should help: more layers, more chances to build on what the layer below found. So try it. Stack 20 layers of 64 units, and train it the ordinary way on all 60,000 digits for three epochs.
+
+<Choice
+  id="a4-open"
+  kind="predict"
+  skill="fading"
+  prompt="How well does the 20-layer network do on new digits? The one-hidden-layer network of the first post reaches about 97% when trained with Adam."
+  choices={[
+    { label: "Better: 20 layers can build on each other", narrower: "That is what we hoped for. But think about how a weight in layer 1 is told what it did wrong: the news has to travel back through all 19 layers after it. What could go wrong on that journey?" },
+    { label: "No better than guessing, about 11%", correct: true },
+    { label: "A little worse, perhaps 85%, since there is more to train", narrower: "A little worse would mean it learns something. Look at the loss: a network that gives every digit a 10% chance has a loss of 2.30. What if the loss never leaves that value?" },
+  ]}
+>
+
+Guessing. Its loss sits at 2.30, which is the loss of a network that gives every digit a 10% chance, from the first step to the last. It learns nothing at all. We will watch the run in a moment.
+
+</Choice>
+
+The reason is arithmetic. In the first post, backpropagation sent the error back from the output, and at every layer the gradient was multiplied by that layer’s local slope. So the gradient that reaches a weight in the first layer is a product with one factor for every layer in between.
+
+<Deep label="The chain of factors" kind="maths">
 
 $$\frac{\partial L}{\partial w_1} = \frac{\partial L}{\partial h_n} \cdot \prod_{k=1}^{n-1} \frac{\partial h_{k+1}}{\partial h_k}$$
 
-</div>
+Here $h_k$ is the output of layer $k$ and $n$ is the number of layers. Each factor $\partial h_{k+1}/\partial h_k$ is the slope of one layer.
 
-If those factors are consistently less than 1 - which they are with sigmoid or tanh activations - the product decays exponentially toward zero. After 20 layers: $0.9^{20} \approx 0.12$. After 50 layers: $0.9^{50} \approx 0.005$. After 100 layers: effectively nothing. Early layers stop receiving any gradient signal and stop learning.
+</Deep>
 
-This is why deep networks were considered impractical for most of the 2000s. It is also what killed vanilla RNNs for long sequences: processing 500 tokens is equivalent to passing gradients backward through 500 layers of multiplication.
+What are those factors? For a sigmoid, the slope is never above 0.25. For a ReLU it is 0 or 1. The size of the weights matters too. Suppose every layer’s factor is 0.5, and follow the gradient back.
 
-<div className="not-prose my-8">
-  <VanishingGradient />
-</div>
+<Steps
+  figure={<FadeChain />}
+  caption="A gradient going back through 20 layers, each multiplying it by the same factor. Each bar is the gradient after one more layer, on a log scale: every gridline is a factor of a thousand."
+  illustrative="A toy: the same factor at every layer. Real layers differ, as the figures below show."
+>
+<Step>
 
-The **exploding gradient** problem is the mirror image: when those factors are greater than 1, gradients grow exponentially, causing numerical overflow. **Gradient clipping** - capping the gradient norm at a threshold, typically 1.0 - is the standard fix, and it is used in virtually every Transformer training run.
+**At the output.** The gradient starts at size 1. This is the error signal that says how wrong the network was.
+
+</Step>
+<Step>
+
+**One layer back.** It is multiplied by the layer’s factor, 0.5. Half of it is left.
+
+</Step>
+<Step>
+
+**Five layers back.** 0.5 multiplied five times is 0.03. Already a thirtieth.
+
+</Step>
+<Step>
+
+**Ten layers back.** About 0.001, a thousandth. Each bar is lower than the one before, by the same share.
+
+</Step>
+<Step>
+
+**Twenty layers back.** About 0.00000095, one in a million. The first layers are told almost nothing about the error. This is the answer to the third diagnostic question.
+
+</Step>
+<Step>
+
+**Now the factor is 1.5.** Twenty layers back it is about 3,300. The same multiplication that starves the first layers can also swamp them: too small and the signal fades, too large and it explodes.
+
+</Step>
+</Steps>
+
+If the factors are usually below 1, multiplying many of them gives something very small. Try it on numbers.
+
+<NumberAnswer
+  id="a4-fade"
+  skill="fading"
+  kind="predict"
+  prompt="A gradient of size 1 leaves the output and is multiplied by 0.9 at each of 50 layers on its way back. What percent of it reaches the first layer?"
+  answer={0.5}
+  tolerance={0.3}
+  unit="%"
+  label="Reaches layer 1"
+  hints={{
+    "45": "That is about 0.9 × 0.9 × ... for a handful of layers, not 50. Keep multiplying: 0.9 × 0.9 is 0.81, then 0.73. How far down is it after ten more?",
+    "12": "That is the answer for 20 layers (0.9 twenty times is about 0.12). There are 50.",
+    "90": "That is what is left after a single layer. Each layer multiplies again.",
+    "10": "That is close to where it is after 22 layers. There are 50, and each one multiplies again.",
+  }}
+  narrower="Each layer multiplies what is left by 0.9. After 2 layers 81% is left, after 5 layers 59%. Keep going to 20 and then 50."
+>
+
+0.9 to the power 20 is about 0.12, and to the power 50 about 0.005: half of one percent. At 100 layers it is 0.00003. The first layers are sent almost no signal, so they almost stop learning, while the last layers learn normally. The same multiplication is why a recurrent network forgets the start of a long text: 500 words is 500 factors in a row.
+
+</NumberAnswer>
+
+Here is that arithmetic in a real deep network. It has random weights, 96 units per layer, and takes the 7 from the first post as its input. The figure runs it live in both directions: the signal going forward, and a gradient going back from the output.
+
+The slider sets the size of the starting weights, where 1 is the standard choice (He et al., 2015), picked so that a ReLU layer keeps the size of the signal about steady.
+
+<Figure
+  width="wide"
+  caption="A deep network of random weights, run live. The gradient chart shows how much of the output’s gradient reaches each layer. The signal chart shows how big the numbers are at each layer. Both start at 1 and are drawn on a log scale: each tick up the side is a power of ten, so a line that falls by one tick at a time is shrinking by a huge factor."
+  illustrative="Computed live with random weights, not a trained network."
+  invite="Drag the layers and the starting weights"
+>
+  <DepthLab initialDepth={50} initialGain={0.8} />
+</Figure>
+
+At 0.8 and 50 layers, the first layer gets about five millionths of the output’s gradient. Nothing in this network is broken. Every layer does its job; the product of many slightly-too-small factors is simply tiny.
+
+<Choice
+  id="a4-grow"
+  kind="predict"
+  skill="fading"
+  prompt="Now drag the starting weights from 0.8 up to 1.2, with 50 layers. What happens to the gradient at layer 1?"
+  choices={[
+    { label: "It grows: every factor is now a little above 1", correct: true },
+    { label: "It fades more slowly, but still fades", narrower: "Each layer now multiplies by about 1.2, which is more than 1. Is 1.2 multiplied by itself 50 times more than 1 or less?" },
+    { label: "It stays about the same, because 1.2 is close to 1", narrower: "1.2 looks close to 1, but it is multiplied 50 times. Work out 1.2 × 1.2 × 1.2 first, then think about 50 of them." },
+  ]}
+>
+
+It grows, to thousands of times the gradient at the output (about 90 times with 30 layers). The mirror image of the fade is the **exploding gradient**. A gradient that large throws the weights far off with a single step and training falls apart. The signal going forward does the same: at 1.2 it grows by a factor of about two thousand over 50 layers.
+
+</Choice>
+
+So a deep plain network lives on a knife edge. Below the standard size everything fades, above it everything blows up, and the right size has to be hit almost exactly. To see what the edge does to a real network, here are three 20-layer networks, trained on all of MNIST with Adam.
+
+<Figure
+  width="wide"
+  caption="Three real 20-layer networks of 64 units, trained for three epochs with Adam. Only the one with the standard (He) starting weights learns. The others stay at 2.30 the whole time. Switch to the gradient view to see why."
+  invite="Switch to the gradient view"
+>
+  <TrainDeep only={["sigmoid", "plain", "plain_he"]} />
+</Figure>
+
+The two networks with the default starting weights never move: in the ReLU network the gradient in the first layer is about a ten-millionth of the gradient in the last, and in the sigmoid network less than 10⁻¹⁶ of it. The one started at the standard size trains, because every layer’s factor is close to 1.
+
+The exploding case has a standard fix, in one line. **Gradient clipping** measures the size of the whole gradient and, if it is over a limit, shrinks all of it to exactly that limit. The limit is often 1.0, a common setting in Transformer training.
+
+<Deep label="Gradient clipping in PyTorch" open>
 
 ```python
 # Applied after loss.backward(), before optimizer.step()
 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 ```
 
-Clipping solves explosions. But vanishing gradients require a more fundamental architectural change.
+</Deep>
 
-## Residual Connections - The Gradient Highway
+<Figure
+  caption="A 30-layer network with starting weights a little too big (1.2) or a little too small (0.8), with and without clipping the whole gradient to size 1. Switch between them."
+  illustrative="Computed live with random weights. The bars use the gradient at each layer as a stand-in for the gradient on that layer’s weights."
+  invite="Try the four combinations"
+>
+  <ClipLab />
+</Figure>
 
-He et al., 2015 proposed the fix that enabled truly deep networks: **skip connections**.
+With weights too big, clipping pulls the whole profile down so that the biggest gradient is 1. With weights too small it changes nothing, because the gradient was already smaller than the limit.
+
+<Choice
+  id="a4-flaw"
+  kind="flaw"
+  skill="fading"
+  claim="Gradient clipping at 1.0 keeps gradients in a safe range, so it also fixes vanishing gradients."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: a range has a bottom as well as a top, and clipping enforces both", narrower: "The clipping line takes the size of the gradient and only shrinks it when it is above the limit. What does it do to a gradient of size 0.000001?" },
+    { label: "Clipping would fix it, but only if the limit were set much lower than 1.0", narrower: "Lowering the limit shrinks more gradients, including the ones that are already too small. Does that help the layers that get almost nothing?" },
+    { label: "Clipping only ever makes a gradient smaller. It cannot lift one that has already faded", correct: true },
+  ]}
+>
+
+Clipping is a ceiling, not a floor. A vanishing gradient needs a change to the network itself, and that is the next act.
+
+</Choice>
+
+<p className="sb-next">The fix for a fading gradient is one plus sign.</p>
+
+</Act>
+
+<Act id="the-plus-sign" n={5} title="The plus sign" skill="residual" recap="A residual connection computes y = x + f(x). Its slope is 1 plus f’s slope, so a route that goes around the layer carries the gradient back at full size whatever f does; with many blocks one route goes around all of them. It adds no parameters. If the branches start large the signal grows instead, which is why residual branches start small and why normalisation comes next.">
+
+He et al. (2015) proposed the change that made very deep networks trainable. Instead of the layer’s output, pass on the layer’s output **plus its own input**:
 
 <div className="math-display">
 
-$$\text{output} = \text{layer}(\mathbf{x}) + \mathbf{x}$$
+$$y = f(x) + x$$
 
 </div>
 
-Instead of learning the full output directly, the layer learns a *residual* - the difference between input and desired output. The identity shortcut $+ \mathbf{x}$ creates a direct path for gradients to flow backward, bypassing the layer entirely.
-
-The gradient through a residual block is:
+The layer $f$ no longer has to build the whole output. It only has to learn the **residual**: the correction to add to what it was given. The added $x$ is called a shortcut, or a skip or residual connection. And it changes the slope:
 
 <div className="math-display">
 
-$$\frac{\partial}{\partial \mathbf{x}}[\text{layer}(\mathbf{x}) + \mathbf{x}] = \frac{\partial \text{layer}}{\partial \mathbf{x}} + \mathbf{I}$$
+$$\frac{\partial y}{\partial x} = \frac{\partial f}{\partial x} + 1$$
 
 </div>
 
-That $+ \mathbf{I}$ (identity matrix) is the key. Even if $\frac{\partial \text{layer}}{\partial \mathbf{x}} \approx 0$, the gradient still passes through unchanged. Vanishing gradients become impossible by construction.
+<Choice
+  id="a5-why"
+  kind="explain"
+  skill="residual"
+  prompt="Stack 50 blocks, each with a plus sign. Each block’s own slope might be tiny. Why does the extra 1 in the slope still matter?"
+  choices={[
+    { label: "A gradient can be at most 1, so adding 1 to each slope stops it from ever blowing up", narrower: "Add a 1 to a slope of 0.5 and you get 1.5, which is bigger than 1. Can the gradient in fact go above 1? Try it in the figure with big slopes." },
+    { label: "One route goes around every block, multiplying by 1 each time, so it arrives at full size", correct: true },
+    { label: "It makes each layer learn faster, so the signal has much less far to travel back", narrower: "Speed of learning is not what changes. Think about what number arrives at the first block, and what it is the product of." },
+  ]}
+>
 
-This one idea enabled:
-- **ResNet** (152 layers, 2015) - won ImageNet with 3.57% error
-- **Transformers** (6-96+ layers) - every sub-layer uses residual connections
-- **Modern LLMs** (up to 128 layers in some architectures)
+The slope of a block is $f' + 1$. Multiply 50 of them and you can expand the product: pick either the $f'$ or the $1$ from each block, and add up all the choices. One of the $2^{50}$ choices is “take the 1 every time”, and its value is exactly 1 whatever the layers are. Try the three-block version.
 
-## Normalization - Preventing Activation Drift
+</Choice>
 
-Residual connections solve gradient flow. But even with them, there is a subtler instability: activations can drift to extreme values as they pass through many layers. Small biases accumulate. Layers deeper in the network receive inputs with wildly different statistical properties than shallower layers, making gradient steps inconsistent and training unstable.
+<Figure
+  width="wide"
+  caption="Three blocks, each with its own slope. Without a plus sign there is one route and the gradient is the product. With it there are eight routes (each block is either gone through or gone around), and the gradient is their sum."
+  illustrative="Made-up slopes, to show the arithmetic."
+  invite="Set each block’s slope to 0"
+>
+  <PathsLab />
+</Figure>
 
-The solution is to normalize activations at each layer boundary.
+Drag every slope to 0. Without the plus sign the gradient is 0: the signal is gone. With it the gradient is exactly 1, carried by the route that goes around everything. That route is why the fade of the last act cannot happen.
 
-### Batch Normalization
+Now the deep network again, with a plus sign that you can switch on.
 
-**Batch Norm** (Ioffe & Szegedy, 2015) normalizes across the batch dimension: for each feature, compute mean and variance across all examples in the current batch, then normalize.
+<Figure
+  width="wide"
+  caption="The same deep random network as before, with a plus sign around each layer that you can switch on. Try 50 layers and starting weights of 0.6, first without and then with the plus sign, then switch the shrinking off."
+  illustrative="Computed live with random weights, not a trained network."
+  invite="Switch the plus sign on"
+>
+  <DepthLab residual startSmall initialDepth={50} initialGain={0.6} />
+</Figure>
 
-<div className="math-display">
+With the plus sign on, the gradient no longer fades, however small the starting weights are. There is a catch, and the third switch shows it. Each block adds a correction to the signal, and 50 corrections add up: set the switch to “Same as other layers” and **the signal and the gradient now grow instead**, to thousands of times their size.
+
+The standard answer is to start each residual layer’s weights small. “Shrunk by √layers” divides them by the square root of the number of layers, which is what the GPT-2 authors did (Radford et al., 2019). With that, the signal and the gradient stay within a small factor of 1 for any starting size.
+
+Here is the real thing: the same 20-layer networks, now with a plus sign.
+
+<Figure
+  width="wide"
+  caption="Five real 20-layer networks of 64 units, trained for three epochs with Adam. The networks with a plus sign start learning straight away and reach 96.5% on new digits, against about 11% (guessing) for the plain ones with default starting weights."
+  invite="Switch to the gradient view"
+>
+  <TrainDeep />
+</Figure>
+
+The gradient in the first layer of the plus-sign network is within a factor of two of the last layer’s, where the plain networks differ by a factor of ten million or more. Residual networks are what made the deep image models possible: He et al. trained networks of 152 layers, and an ensemble of such networks won the ImageNet 2015 classification challenge with 3.57% top-5 error. Every sub-layer of a Transformer is wrapped in one.
+
+<Choice
+  id="a5-flaw"
+  kind="flaw"
+  skill="residual"
+  claim="Residual connections help because they add more parameters to the network."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "The shortcut has no weights. It helps by giving the gradient a route of size 1, not by adding capacity", correct: true },
+    { label: "Nothing: more parameters means more capacity to learn, and that is what the shortcut adds", narrower: "The shortcut is just x added back. How many numbers does it have to learn?" },
+    { label: "They add parameters, but fewer than the layers they replace, so the network ends up smaller", narrower: "The layers are all still there, and the shortcut sits beside them. What changes is not how many numbers there are, but how the signal can travel." },
+  ]}
+>
+
+A residual connection adds no parameters at all: it is just the input, added back. What it adds is a route. The plain network and the plus-sign network in the figures above have exactly the same number of weights.
+
+</Choice>
+
+<p className="sb-next">The gradient no longer fades. But the numbers flowing forward can still drift, and the signal in the residual network above could grow. What keeps them in range?</p>
+
+</Act>
+
+<Act id="keeping-numbers-in-range" n={6} title="Keeping numbers in range" skill="norm" recap="Numbers flowing through many layers drift: some grow, some shrink, and each layer sees inputs of a different size. Normalisation recentres and rescales them. Batch norm averages each feature over the batch; layer norm averages each example over its own features, so it does not depend on the batch; RMSNorm skips the averaging and only divides by the root mean square.">
+
+A plus sign stops the signal from dying. It does not stop the numbers drifting. Small biases pile up, deeper layers see inputs of a different size from shallower ones, and every layer has to keep re-learning what size of numbers to expect. The remedy is to rescale the numbers at every layer boundary.
+
+Try it on the deep network. Start with the plus sign on and 30 layers, with the starting weights at 1.0 and nothing else.
+
+<Figure
+  width="wide"
+  caption="The deep random network with a plus sign around each layer. Switch normalisation on and off, and drag the starting weights."
+  illustrative="Computed live with random weights, not a trained network."
+  invite="Switch normalisation on"
+>
+  <DepthLab residual norm startResidual initialDepth={30} initialGain={1} />
+</Figure>
+
+Without normalisation the signal at the last layer is in the tens of thousands, and the gradient is just as large. With it, both are about 5, and dragging the starting weights changes them by less than a factor of two. Switch off the plus sign too: normalisation on its own keeps a 50-layer network in range here. So what is it doing?
+
+Normalisation does two things to a group of numbers. It **recentres** them, by subtracting their average, and **rescales** them, by dividing by their spread. The result has average 0 and spread 1 whatever it started as. What differs between kinds is which numbers count as a group. Here are four digits in a batch, with six features each.
+
+<Pick
+  id="a6-batch"
+  skill="norm"
+  kind="try"
+  multi
+  prompt="The highlighted number is the value of feature f3 for digit 2. Batch norm averages a feature over the batch. Click every other number that goes into the average for this cell."
+  figure={<NormGrid focus={[1, 2]} />}
+  answer={["0-2", "2-2", "3-2"]}
+  answerText="the other three numbers in column f3: the same feature, for the other digits in the batch."
+  narrower="Batch norm looks at one feature across the different digits in the batch. Which cells belong to the same feature?"
+  hint="Click cells, then Check."
+>
+
+Batch norm takes one feature at a time and averages it over the batch: that is a column. (Ioffe and Szegedy, 2015.)
+
+</Pick>
+
+<Pick
+  id="a6-layer"
+  skill="norm"
+  kind="try"
+  multi
+  prompt="Layer norm looks at one digit at a time. Click every other number that goes into the average for the highlighted cell."
+  figure={<NormGrid focus={[1, 2]} />}
+  answer={["1-0", "1-1", "1-3", "1-4", "1-5"]}
+  answerText="the other five numbers in the row for digit 2: all of the features of the same digit."
+  narrower="Layer norm uses one digit on its own and averages over its features. Which cells belong to the same digit?"
+  hint="Click cells, then Check."
+>
+
+Layer norm takes one example and averages over all its features: that is a row. (Ba et al., 2016.) No other digit is involved.
+
+</Pick>
+
+Now see all three compute, on the same grid.
+
+<Figure
+  width="wide"
+  caption="The same four digits and six features under batch norm, layer norm and RMSNorm. The outlined group is the set of numbers that are averaged together. Switch the kind, and try a batch of one digit."
+  illustrative="Made-up numbers."
+  invite="Switch the kind of norm"
+>
+  <NormCompute />
+</Figure>
+
+Batch norm with a batch of one is worthless: the average of one number is that number, so everything comes out zero. That alone rules it out for a language model generating one word at a time.
+
+It is also the reason batch norm behaves differently when training and testing. During training it uses the batch’s own averages, which need a big batch to be steady. At test time there may be no batch, so it uses running averages saved during training. Layer norm has neither problem: each example is normalised using only itself, in training and at test time, with a batch of 1 or 1,000. That is why Transformers use it.
+
+**RMSNorm** (Zhang and Sennrich, 2019) drops the recentring and only divides by the root mean square. It is cheaper to compute, the paper reports running time 7% to 64% lower across models, and it matched layer norm in their tests. LLaMA (Touvron et al., 2023) uses it.
+
+<Choice
+  id="a6-one"
+  kind="apply"
+  skill="norm"
+  prompt="A batch norm layer is given a batch containing one single digit. What does it output, at each feature?"
+  choices={[
+    { label: "Zero, because the number minus the average of one number is zero", correct: true },
+    { label: "The number unchanged, because there is nothing to average it with", narrower: "The average of a single number is the number itself. Subtract it from the number: what is left?" },
+    { label: "The average over all six features of the digit", narrower: "That would be layer norm. Batch norm uses one feature at a time, over the digits in the batch. How many digits are there?" },
+  ]}
+>
+
+With one digit the group for each feature has one member, so its average is itself and the recentred value is 0. It is the grid in the figure with “1 digit” selected.
+
+</Choice>
+
+Normalisation also adds a learned scale $\gamma$ and shift $\beta$ per feature, so the network can undo it if it helps.
+
+<Deep label="The three formulas" kind="maths">
+
+**Batch norm** (for one feature, over the batch $B$):
 
 $$\hat{x} = \frac{x - \mu_B}{\sqrt{\sigma_B^2 + \epsilon}}$$
 
-</div>
-
-Then apply learned scale ($\gamma$) and shift ($\beta$) parameters so the network can undo the normalization if needed.
-
-Batch Norm was revolutionary for CNNs but breaks down for sequences: the statistics depend on the batch, which means behavior differs between training and inference. It also requires large batch sizes to estimate stable statistics.
-
-### Layer Normalization
-
-**Layer Norm** (Ba et al., 2016) normalizes across the feature dimension instead: for each individual example, compute mean and variance across all its features.
-
-<div className="math-display">
+**Layer norm** (for one example, over its $d$ features):
 
 $$\hat{x}_i = \frac{x_i - \mu_L}{\sqrt{\sigma_L^2 + \epsilon}}$$
 
-</div>
-
-This is batch-size independent. A sequence of 1 or 1,000 examples gets normalized the same way. During autoregressive generation, where you process exactly one token at a time, this property is non-negotiable. Every Transformer block uses Layer Norm.
-
-The original paper applied it after each sub-layer ("Post-LN"): $\text{LayerNorm}(x + \text{sublayer}(x))$. Modern implementations typically use "Pre-LN": $x + \text{sublayer}(\text{LayerNorm}(x))$. Pre-LN is more stable for very deep networks because the normalization happens before the transformation, not after the residual addition.
-
-### RMSNorm
-
-**RMSNorm** (Zhang & Sennrich, 2019) drops the mean-centering step entirely, normalizing only by root mean square:
-
-<div className="math-display">
+**RMSNorm** (no recentring):
 
 $$\hat{x}_i = \frac{x_i}{\sqrt{\frac{1}{d}\sum_j x_j^2 + \epsilon}}$$
 
-</div>
+$\epsilon$ is a tiny number that stops a division by zero. The output is then $\gamma \hat{x} + \beta$.
 
-Cheaper to compute (no mean subtraction), and empirically just as effective. Llama 2 and most modern LLMs use RMSNorm in place of full Layer Norm.
+</Deep>
 
-## Putting the Pattern Together
+<Choice
+  id="a6-cb"
+  role="callback"
+  skill="dropout"
+  kind="connect"
+  prompt="Dropout and batch norm are both switched by model.train() and model.eval(). What do they have in common?"
+  choices={[
+    { label: "Both have learned weights that have to be frozen when testing, so they need eval mode", narrower: "Dropout has no learned weights at all. What does dropout use in training that it does not have, or does not want, at test time?" },
+    { label: "Each depends on something only present in training: a random mask, or the batch’s averages", correct: true },
+    { label: "Both need gradients, which are not computed at test time, so they behave differently", narrower: "Both of them can be run in either mode with gradients off. What is it about their output that depends on the mode?" },
+  ]}
+>
 
-Each technique so far solves a specific failure mode. The Transformer architecture wires them into a single repeating block that handles all of them simultaneously:
+Dropout uses a random mask in training and switches it off at test time (Act 3). Batch norm uses the averages of the batch in training and saved running averages at test time. Forgetting `model.eval()` leaves the random mask or the batch averages in place, and the test results come out noisy and wrong.
 
-```
+</Choice>
+
+<p className="sb-next">Every piece is now in place. In which order do they go?</p>
+
+</Act>
+
+<Act id="the-block" n={7} title="The block" skill="block" recap="The modern block is x + dropout(layer(norm(x))): normalise, do the work, drop units while training, add the input back. Normalising protects against drifting numbers, dropout against memorising, the added input against a fading gradient, and weight decay in the optimiser keeps the weights small. Stacked many times, this is the block inside every Transformer.">
+
+Each tool so far protects against one failure. Now to build one block that has all of them. Four pieces, with the layer itself standing for whatever work is being done: attention, or a feed-forward layer. Their order matters.
+
+<Sort
+  id="a7-order"
+  skill="block"
+  prompt="Put the four steps of one block in order, from first to last."
+  items={[
+    { id: "norm", label: "Normalise the input" },
+    { id: "layer", label: "The layer (attention or feed-forward)" },
+    { id: "drop", label: "Dropout" },
+    { id: "add", label: "Add the input back" },
+  ]}
+  start={["add", "layer", "norm", "drop"]}
+  narrower="The input should be in a good range before any work is done on it. And the step that adds the original input back has to come after everything it is being added to."
+/>
+
+Here is the block, one step at a time.
+
+<Steps
+  figure={<BlockFlow />}
+  caption="One block, with what each piece protects against. The curved line is the input x, carried around the block to be added back."
+>
+<Step>
+
+**The input.** A vector for every position comes up from the layer below. Call it $x$. It will also be carried around the block, untouched, for the end.
+
+</Step>
+<Step>
+
+**Normalise.** Layer norm recentres and rescales $x$ before anything is done to it, so each layer always sees numbers of a steady size. Act 6.
+
+</Step>
+<Step>
+
+**The layer.** Attention, or a feed-forward layer. This is where the work is done: in a language model, the first post’s multiply, add and bend, or the attention of the next posts.
+
+</Step>
+<Step>
+
+**Dropout.** While training, switch off random units of the layer’s output, the same way as in Act 3. At test time it does nothing. Act 3.
+
+</Step>
+<Step>
+
+**Add the input back.** The carried-around $x$ is added to the result, so $y = x + \text{dropout}(\text{layer}(\text{norm}(x)))$. The gradient has its route of size 1. Act 5.
+
+</Step>
+<Step>
+
+**Repeat, and tax the weights.** The same block is stacked many times. Weight decay sits outside the block, in the optimiser, and shrinks every weight a little at every step. Act 2.
+
+</Step>
+</Steps>
+
+The norm comes first, inside the branch, so the carried-around $x$ is never normalised. The 2017 Transformer put it the other way, after the addition: $\text{LayerNorm}(x + \text{sublayer}(x))$, called post-norm. Modern models mostly use the order above, pre-norm. Xiong et al. (2020) showed that with the norm inside the branch the gradients are well behaved at the start of training, and a warm-up of the learning rate is no longer needed.
+
+In one line, the pattern (without the dropout) is:
+
+<Deep label="The pattern in one line" open>
+
+```python
 output = x + sublayer(LayerNorm(x))
 ```
 
-**LayerNorm** stabilizes the input statistics before each transformation. **The residual connection** ensures gradients flow directly backward regardless of what the sublayer does. **Dropout** is applied inside the sublayer to regularize. And **weight decay** in the optimizer prevents any of the weights from growing large enough to dominate.
+</Deep>
 
-Let's build this pattern from scratch on our digit classifier - two residual blocks that mirror the structure of a Transformer FFN:
+The network of this post, built that way, is this:
+
+<Deep label="The digit classifier with two residual blocks">
 
 ```python
 class DeepDigitClassifier(nn.Module):
@@ -242,32 +987,226 @@ class DeepDigitClassifier(nn.Module):
 
         return self.output(x)
 
-# Train with AdamW + cosine schedule
-# Result: 98.1% accuracy - our best yet
+# Train with AdamW (lr 0.001, weight decay 0.01) and a cosine schedule, 5 epochs:
+# test accuracy 98.2% (mean of 3 runs)
 ```
 
-This is structurally identical to what happens inside every Transformer block, repeated twice per block (once after attention, once after the FFN). The pattern appears twice per block because both sub-layers can drift and both benefit from regularization.
+</Deep>
 
-Here is what each technique is actually doing in production systems:
+This is the structure of a Transformer block, with a feed-forward layer as the layer, and each block does this twice: once around attention and once around the feed-forward layer. How much did it buy? Here is the scoreboard of the course so far: the network from the first post, trained on all 60,000 digits for five epochs, with each change added to the one before.
 
-| Technique | What it prevents | How it works |
-|-----------|-----------------|-------------|
-| Weight decay | Overfitting | Shrinks weights toward zero each step |
-| Dropout | Overfitting, co-adaptation | Randomly disables neurons during training |
-| Gradient clipping | Exploding gradients | Caps gradient norm at a threshold |
-| Residual connections | Vanishing gradients | Adds skip connections around layers |
-| Layer Norm / RMSNorm | Activation drift | Normalizes features per-example |
+<Figure
+  caption={<>Test accuracy on the 10,000 test digits after five epochs, each row adding one change to the row above, as the mean of three runs. The first four rows are the runs from the <a href="/blog/optimizers">Optimizers post</a>; the last row is measured for this post. Differences of a few tenths of a point, like the small drop from AdamW to the cosine schedule, are within run-to-run noise.</>}
+>
+  <Ladder />
+</Figure>
 
-Every modern Transformer uses all five simultaneously. They are not optional extras - they are load-bearing infrastructure. Remove any one and training either overfits, diverges, or stalls.
+The largest jump is the first, from SGD to Adam (6 points). The next largest is the last, the block, 1.3 points above the row before it. AdamW’s weight decay and the cosine schedule move the score by less than half a point here, and the second one lowers it: five epochs on a small network is too short a run to say more than that.
 
-### How far we have come
+Here are the five tools in one table. Each one fixes something the others do not. In the simulations of Act 6, normalising alone kept the numbers in range, yet He et al. found that plain networks got worse as they were made deeper even with normalisation, and the plus sign was their answer.
 
-| Step | What changed | Test accuracy |
-|------|--------------|---------------|
-| Basic network + SGD | Baseline | 93.6% |
-| Swapped to Adam | Better optimizer | 97.4% |
-| AdamW + weight decay | Decoupled regularization | 97.6% |
-| + cosine LR schedule | Smoother convergence | 97.8% |
-| + dropout + LayerNorm + residuals | This post | 98.1% |
+<Figure caption="The five tools and the failure each protects against. Each tool links to its act.">
+  <Toolbox />
+</Figure>
 
-From 93.6% to 98.1% without changing the network size or the data. Every technique in these posts contributed. The next question is: how do we apply all of this to language, where the input is a sequence of tokens rather than a fixed image? Continue to [Language Modeling & Recurrent Networks](/blog/language-modeling).
+Most large language models stack blocks of this kind. They differ in the details: RMSNorm or layer norm, the norm before or after, and how much dropout, which is often little or none when the training data is big enough that no example is seen twice. The edge case at the end of the post is about that.
+
+Back to the fading gradient and the plus sign, as two unannounced questions.
+
+<Choice
+  id="a7-cb-fade"
+  role="callback"
+  skill="fading"
+  kind="predict"
+  prompt="Take the deep random network of Act 4, with 50 layers and starting weights of 0.8, with no plus sign and no normalisation. Roughly how much of the output’s gradient reaches layer 1?"
+  choices={[
+    { label: "About as much as at the output, because the signal has nowhere else to go", narrower: "Each layer multiplies the gradient by about 0.8. What is 0.8 multiplied by itself 50 times, more or less than 1?" },
+    { label: "A tiny fraction, because each layer multiplies it by a number a little below 1", correct: true },
+    { label: "More than at the output, because the weights add up", narrower: "Without a plus sign nothing is added. The gradient passes through each layer, and is multiplied at each. Does that grow a gradient when the factors are below 1?" },
+  ]}
+>
+
+0.8 fifty times is about 0.00001. That is the fade of Act 4.
+
+</Choice>
+
+<Choice
+  id="a7-cb-res"
+  role="callback"
+  skill="residual"
+  kind="explain"
+  prompt="Which step of the block gives the gradient a route that always has size 1?"
+  choices={[
+    { label: "Adding the input back", correct: true },
+    { label: "Normalising the input", narrower: "Normalising rescales x, but every route still goes through the layer. Which step creates a route that skips the layer?" },
+    { label: "Dropout", narrower: "Dropout switches off units, and only while training. Which step creates a route past the layer?" },
+  ]}
+>
+
+The added $x$ is a route around the layer, and a route with only the identity on it multiplies by 1 at every block (Act 5).
+
+</Choice>
+
+This block is what the next posts stack. In the language-modeling post the network reads text instead of pictures, and in the attention post the layer in the middle is attention. The original Transformer stacked six of these blocks for the encoder and six for the decoder.
+
+<p className="sb-next">One last question, for the curious: what happens if dropout sits right before the norm?</p>
+
+</Act>
+
+## One more, for the curious
+
+Dropout is meant to go inside a layer’s branch, just before the add. What happens if you put it directly before a layer norm?
+
+<Figure
+  width="wide"
+  caption="The hidden units of the dropout-trained network on the 7, after dropout (with the survivors scaled up) and then a layer norm. Draw masks and compare the two grids."
+  illustrative="Computed live on the real activations of the trained network."
+  invite="Draw a new mask"
+>
+  <DropNormLab />
+</Figure>
+
+<Choice
+  id="edge-dropnorm"
+  role="edge"
+  kind="edge"
+  skill="norm"
+  prompt="Dropout scales the surviving units up by 1/(1 − p), and then a layer norm follows. What does the scale-up do, and what does the norm not fix?"
+  choices={[
+    { label: "The norm removes the noise and the scale-up together, so dropout has no effect before a norm at all", narrower: "Look at the right-hand grid: are the switched-off units where they would be without dropout? What has the norm divided out, and what has it left?" },
+    { label: "The norm undoes the scale-up, but the noise from the random mask is left: training sees a different pattern from testing", correct: true },
+    { label: "The scale-up survives the norm, so the numbers arrive twice as big in training as in testing", narrower: "Layer norm divides by the spread of the numbers it is given. If everything is doubled, what happens to the spread?" },
+  ]}
+>
+
+A layer norm divides by the spread of its input, so multiplying the whole vector by a constant changes nothing: the 1/(1 − p) scale-up is undone, to less than one part in ten thousand. What remains is the pattern: the switched-off units all land on one value, and the survivors are shifted and stretched by the average of the whole vector, which is itself random.
+
+The grid the next layer sees in training is then a noisy cousin of the one it sees at test time (their similarity is about 0.6 for a 50% mask here), and it is not clear that this noise is the kind that prevents memorising.
+
+One reason many recent recipes for very large language models use little or no dropout: when a huge dataset is read once, there is little to memorise, and Liu, Bauer and Manning (2025) found that models pretrained without dropout did best. Where data is repeated, dropout still matters.
+
+</Choice>
+
+## Check yourself
+
+One question for each act, in mixed order, then two that need several acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-norm"
+    skill="norm"
+    prompt="A language model generates text one word at a time, so each forward pass handles a single sequence. Which normalisation still works, and why?"
+    choices={[
+      { label: "Batch norm, because it can use the running averages", narrower: "During generation the batch may contain one sequence. What does batch norm compute its average over, and how many examples is that?" },
+      { label: "Neither: normalisation needs many examples to be meaningful", narrower: "Layer norm averages over the features of one example. How many examples does that need?" },
+      { label: "Layer norm, because it uses only the numbers of the one example it is given", correct: true },
+  ]}
+  />
+  <NumberAnswer
+    id="f-decay"
+    skill="decay"
+    prompt="A weight is 2.0. The learning rate is 0.5 and the decay is 0.02. The gradient is zero. What is the weight after one step?"
+    answer={1.98}
+    tolerance={0.005}
+    label="Weight after 1 step"
+    hints={{
+      "1.99": "The shrink is 1 − lr × decay. Work out lr × decay first: 0.5 × 0.02.",
+      "1.96": "That would be two steps, or twice the shrink. lr × decay is 0.5 × 0.02 = 0.01, so the factor is 0.99.",
+    }}
+    narrower="The weight is multiplied by 1 − lr × decay. Work out lr × decay first."
+  />
+  <Choice
+    id="f-fade"
+    skill="fading"
+    prompt="A gradient of 1 is multiplied by 0.8 at each of 30 layers on its way back. About how much is left?"
+    choices={[
+      { label: "About 0.1%", correct: true },
+      { label: "About 24%, a quarter of it", narrower: "That is 0.8 multiplied by itself 6 times. There are 30 layers: keep going." },
+      { label: "About 1.2%, about one part in eighty", narrower: "That is about 20 layers of 0.8, not 30. Go on for ten more." },
+  ]}
+  />
+  <Choice
+    id="f-gap"
+    skill="memorising"
+    prompt="A network reaches 100% on its training digits and 88% on new ones. Its training loss then keeps falling while the loss on new digits creeps up. What should you conclude about the extra epochs?"
+    choices={[
+      { label: "They are helping: the training loss is still falling, and lower loss is better", narrower: "The training loss always falls with more epochs, including when the network is memorising. What does the loss on new digits say?" },
+      { label: "They make no difference either way, since accuracy stays the same", narrower: "The loss on new digits rises in that stretch. Is that no difference?" },
+      { label: "Mostly memorising: what it learns now helps only on digits it has seen", correct: true },
+  ]}
+  />
+  <Choice
+    id="f-drop"
+    skill="dropout"
+    prompt="A dropout layer with p = 0.5 is in PyTorch’s default mode, where it scales the survivors by 2 in training. At test time, with model.eval(), what does it do?"
+    choices={[
+      { label: "It switches off a different random half and averages the results", narrower: "That would give a different answer for the same picture each time. Which mode do you want for a fixed, repeatable result?" },
+      { label: "Nothing: every unit passes through unchanged", correct: true },
+      { label: "It scales everything by 0.5, to make up for the units that are on", narrower: "The scaling by 2 already happened in training, so the sizes already match. What is left to fix at test time?" },
+  ]}
+  />
+  <Choice
+    id="f-res"
+    skill="residual"
+    prompt="A block’s layer has a slope of exactly 0 at some point. With a plus sign around it, what is the block’s slope there?"
+    choices={[
+      { label: "0", narrower: "The slope of the block is the layer’s slope plus 1. What is 0 + 1?" },
+      { label: "It cannot be computed, because the layer’s slope is zero", narrower: "A slope of zero is a perfectly good number, and the sum can be done. What is 0 + 1?" },
+      { label: "1", correct: true },
+  ]}
+  />
+  <Choice
+    id="f-block"
+    skill="block"
+    prompt="Which order is the modern pre-norm block?"
+    choices={[
+      { label: "Normalise, layer, dropout, add the input", correct: true },
+      { label: "Layer, dropout, add the input, normalise", narrower: "That puts the norm last. In the modern block the input is normalised before any work is done on it, inside the branch." },
+      { label: "Add the input, normalise, layer, dropout", narrower: "The input has to be added to the result of the branch, so it has to come after the branch, not before." },
+  ]}
+  />
+  <Choice
+    id="f-deep"
+    skills={["fading", "residual", "norm"]}
+    multi
+    prompt="A 30-layer network’s training loss does not move from 2.30. Which two changes are most likely to fix it?"
+    choices={[
+      { label: "A plus sign around each layer", correct: true },
+      { label: "Normalising before each layer", correct: true },
+      { label: "Dropout of 0.5 in every layer", narrower: "Dropout is for memorising. A loss stuck at 2.30 is a network that has learned nothing at all, not one that memorised. Would switching off units help signals pass through?" },
+      { label: "Weight decay of 1.0", narrower: "Weight decay shrinks weights, which makes the factors in the chain smaller. Would that lift a gradient that has already faded?" },
+    ]}
+  >
+
+Loss stuck at 2.30 means the gradient is not reaching the early layers (Act 4). A plus sign gives it a route of size 1 (Act 5), and normalising keeps each layer’s numbers in range (Act 6). Dropout and weight decay fight memorising, which is a different problem.
+
+  </Choice>
+  <Choice
+    id="f-small"
+    skills={["memorising", "decay", "dropout"]}
+    multi
+    prompt="A 3-layer network reaches 100% on its training digits and 85% on new ones. Which two changes are most likely to help?"
+    choices={[
+      { label: "A plus sign around each layer", narrower: "A 3-layer network is too shallow to have a fading gradient. What problem would the plus sign be solving here?" },
+      { label: "Weight decay", correct: true },
+      { label: "Normalising before each layer", narrower: "Normalising keeps numbers in range in deep stacks. Is the trouble here that numbers are out of range, or that the training set has been memorised?" },
+      { label: "Dropout", correct: true },
+    ]}
+  >
+
+A gap of 15 points between training and new digits is memorising (Act 1). Weight decay (Act 2) and dropout (Act 3) are the two remedies for it. A 3-layer network has no fading gradient to fix.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="norm"
+    prompt="A colleague asks why language models use layer norm rather than batch norm. Which explanation would you give?"
+    choices={[
+      { label: "Layer norm is more accurate than batch norm on text, because words do not come in batches the way images do, so batching the text loses information that the model would otherwise use, and accuracy suffers.", narrower: "Is the reason about accuracy, or about what each one needs in order to be computed? Think about generating one word at a time." },
+      { label: "Layer norm uses only the numbers of one example, so it does not depend on the batch. Batch norm needs many examples and differs at test time, which fails when text is generated one word at a time.", correct: true },
+      { label: "Batch norm is too slow for models with billions of weights, so layer norm is used there instead, as it is much cheaper to compute at that scale and gives about the same results.", narrower: "Speed is not the main reason. What does batch norm need that a single sequence being generated does not have?" },
+  ]}
+  />
+</CheckYourself>

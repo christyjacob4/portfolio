@@ -1,64 +1,342 @@
 ---
 title: "Attention Is All You Need - A Visual Story"
 publishedAt: "2026-03-25"
-summary: "An interactive, visual deep-dive into the Transformer architecture. From RNNs to self-attention, encoders to decoders - play with every diagram to build real intuition."
+summary: "One sentence, two endings, and the question of what a model needs so that every word can look at every other word at once. Build the Transformer piece by piece: predict, drag and click your way through each part, and see why it exists."
 image: "/blog/transformers/cover.jpg"
 published: true
+layout: story
 ---
 
-Every token in a 512-token sequence had to wait for the one before it. That single architectural choice -- sequential processing in RNNs -- was the ceiling on how large and how capable language models could become. The Transformer, introduced in *"Attention Is All You Need"* (Vaswani et al., 2017), removed that ceiling by letting every token communicate directly with every other token, simultaneously.
+<p className="sb-lede">Read these two sentences.</p>
 
-What followed was not incremental progress. Within two years, the architecture had displaced RNNs, LSTMs, and CNNs across virtually every domain in deep learning. Understanding why requires tracing the exact failure modes it fixed.
+<div className="sb-pair">
 
-## Part I: The Problem
+The animal didn’t cross the street because it was too **tired**.
 
-### Why sequences are hard
+The animal didn’t cross the street because it was too **wide**.
 
-Language is sequential. "The cat sat on the mat" has meaning because of its *order*. Shuffle the words and you get nonsense. Any model that processes language needs to understand both the individual tokens and their relationships across positions.
-
-Before transformers, the dominant approach was the **Recurrent Neural Network (RNN)**. The idea was natural: read one token at a time, maintain a hidden state that summarizes everything seen so far, and update that state with each new token.
-
-### The sequential bottleneck
-
-The fundamental problem with RNNs is that token N cannot be processed until tokens 1 through N-1 are finished. This creates two issues:
-
-**1. Vanishing gradients.** As the hidden state passes through dozens or hundreds of steps, gradients shrink exponentially during backpropagation. By the time the gradient signal reaches early tokens, it's effectively zero. The model forgets.
-
-**2. No parallelism.** Each step depends on the previous step's output. You can't split the work across GPU cores. For a 512-token sequence, you wait 512 sequential steps. This made training painfully slow.
-
-LSTMs and GRUs mitigated the gradient problem with gating mechanisms -- dedicated "forget" and "update" gates that control information flow. But they couldn't fix the parallelism problem. Training remained sequential.
-
-The diagram below illustrates the difference. Watch the RNN process tokens one-by-one, while the Transformer handles all tokens simultaneously.
-
-<div className="not-prose my-12">
-  <TokenFlow />
 </div>
 
-The parallelism gap matters more than it might seem. On modern hardware, the difference between sequential and parallel processing isn't just speed -- it determines whether you can train on enough data to make the model capable. Parallelism is what made scale possible. And scale, as it turned out, was what made intelligence emerge.
+Change one word at the end and *it* points somewhere else. Tired things are animals; wide things are streets. You sorted that out without noticing.
 
-## Part II: The Attention Mechanism
+Now picture a model that reads left to right and carries one running summary of what it has read. *It* arrives before the word that decides what *it* means. By the time *tired* shows up, the model has to have kept enough of *animal* to go back to it, and it only gets one pass.
 
-### The core insight
+<Figure
+  width="wide"
+  caption="Toggle the last word and watch what *it* refers to. The sentence pair is the example Google used in 2017 when it announced the Transformer."
+  invite="Switch the ending"
+>
+  <SentencePair />
+</Figure>
 
-The RNN's problem is information compression: it tries to squeeze an entire sequence into a single fixed-size vector. By the time the model processes token 512, most of what happened at token 1 is gone.
+So here is the question this whole post answers: **what would a model need so that every word can look at every other word, all at once?** The answer was published in 2017 as *“Attention Is All You Need”* (Vaswani et al.). We will build it piece by piece, and each piece exists because the one before it broke something.
 
-What if, instead of compressing an entire sequence into a single hidden state vector, we let each token **look directly at every other token** and decide what's relevant?
+<Diagnostic>
+  <Choice
+    id="d1-rnn"
+    skill="ceiling"
+    folds={["the-telephone-game"]}
+    prompt="A model that reads one word at a time has read 500 words. Where is what it knows about word 3?"
+    choices={[
+      { label: "In a separate memory slot kept for each word it has read" },
+      { label: "In one fixed-size vector, rewritten 497 times since", correct: true },
+      { label: "In the embedding table, where each word’s vector is stored" },
+    ]}
+  />
+  <Choice
+    id="d2-dot"
+    skills={["attention", "qkv"]}
+    prompt="Two vectors have a large dot product. What does that tell you?"
+    choices={[
+      { label: "Both of them are very long vectors" },
+      { label: "They are exactly the same vector" },
+      { label: "They point in a similar direction", correct: true },
+    ]}
+  />
+  <Choice
+    id="d3-shuffle"
+    skill="position"
+    prompt="You shuffle the words of a sentence and run self-attention with no position information. What happens to each word’s output vector?"
+    choices={[
+      { label: "It is unchanged, just in the new order", correct: true },
+      { label: "Every one comes out different" },
+      { label: "Attention stops working" },
+    ]}
+  />
+  <Choice
+    id="d4-gpt"
+    skills={["mask", "designs"]}
+    prompt="GPT has no encoder. What did it keep from the 2017 design?"
+    choices={[
+      { label: "The encoder, just under a new name" },
+      { label: "Cross-attention between two stacks" },
+      { label: "The decoder stack, with its mask", correct: true },
+    ]}
+  />
+</Diagnostic>
 
-This is attention. For each token in a sequence, we compute a set of weights over all other tokens, then take a weighted sum. The word "cat" might attend strongly to "sat" (its verb) and weakly to "the" (a generic determiner). These weights are learned, not hardcoded.
+<Act id="the-telephone-game" n={1} title="The telephone game" skill="ceiling" recap="A model that reads one word at a time keeps everything in one box it rewrites at every step, so early words fade; and step N cannot start until step N−1 is done, so it cannot use many processors at once. LSTMs helped the fading, not the waiting.">
 
-### Query, Key, Value
+Before 2017 the usual way to read a sentence was a **recurrent neural network** (RNN). It reads one word at a time and keeps a *hidden state*: a single vector, a fixed-size box, that is meant to summarise everything read so far. Each new word updates the box.
 
-The mechanism works through three learned projections. Every input token embedding gets transformed into three vectors:
+Here is the sentence again, read that way. Before you scroll on, guess.
 
-- **Query (Q)** -- "What am I looking for?" This represents the current token's question to the rest of the sequence.
-- **Key (K)** -- "What do I contain?" This represents what each token offers as a match.
-- **Value (V)** -- "What information do I carry?" This is the actual content that gets aggregated.
+<Estimate
+  id="a1-fade"
+  skill="ceiling"
+  prompt="When the model reaches *tired*, how much of *animal* is still in its box?"
+  min={0}
+  max={1}
+  step={0.01}
+  initial={0.5}
+  answer={0.052}
+  tolerance={0.1}
+  format="percent"
+  bar
+  valueLabel="Share of animal left in the box"
+  minLabel="none of it"
+  maxLabel="all of it"
+  tooHigh="Each new word takes some of the room in the box. Between *animal* and *tired* there are nine more words. If every step keeps about three quarters of what was there, how much is left after nine steps?"
+>
 
-The attention weight between token *i* and token *j* is the dot product of Q_i and K_j, scaled by the square root of the key dimension, then passed through softmax. The output for each token is the weighted sum of all Value vectors.
+In this toy version each step keeps 72% of what the box held, so after nine more words $0.72^9 \approx 5\%$ of *animal* is left. Real models fade at different rates, but the shape is the same: the further back a word is, the less of it survives.
 
-Why three separate projections? Because what a token is *searching for* (Query) is different from what it *advertises* (Key), which is different from the *information* it actually carries (Value). A word like "it" might have a Query that searches for nouns, a Key that says "pronoun", and a Value that carries contextual features.
+</Estimate>
 
-In code, the full computation for a single attention head looks like this:
+<Steps
+  figure={<Telephone />}
+  caption="A model reading one word at a time. Bar height is how much of each word is still in its box."
+  illustrative="Illustrative: a toy model in which each step keeps 72% of what the box held. Real recurrent models vary, but every one of them waits for the step before."
+>
+<Step>
+
+The model reads *The*, then *animal*. Right now *animal* is in the box at full strength.
+
+</Step>
+<Step>
+
+Then *didn’t cross the street*. Each new word takes up room, and every word already inside gets squeezed. *Animal* is down to about a quarter.
+
+</Step>
+<Step>
+
+By the time *it* arrives, about 14% of *animal* is left: the word *it* needs most is the one the box has kept least.
+
+</Step>
+<Step>
+
+At *tired*, about 5%. And notice the counter: step 11 could not begin until step 10 had finished. For a 512-word passage that is 512 steps in a row, and no amount of hardware lets you skip ahead.
+
+</Step>
+<Step>
+
+Now picture the opposite design: every word looks straight at every other word, in one step. Nothing fades, because nothing is passed along, and nothing waits. That is where this post is going.
+
+</Step>
+</Steps>
+
+So there are two problems, and they are different. One is **memory**: squeezing a whole sequence into one box loses the early words, and during training the learning signal fades the same way on its way back through hundreds of steps (the *vanishing gradient*). The other is **waiting**: each step depends on the one before, so the work cannot be split across a GPU’s many cores.
+
+**LSTMs** and **GRUs** fixed much of the first problem. They add *gates*, small learned switches that decide what to forget and what to keep, so useful information survives longer. They did nothing for the second. Step N still needed step N−1.
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="ceiling"
+  claim="The speed problem is only about training time. A slow model is still just as good in the end."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing. Speed only changes how long you wait; the finished model is the same.", narrower: "If training takes ten times as long, how much text can you train on in the same few months?" },
+    { label: "Speed decided how much data a model could learn from, and so how capable it became.", correct: true },
+    { label: "Slow models also use more memory, so they end up worse on long text.", narrower: "Is the claim about memory? Think about what a slow model stops you from doing in a fixed amount of time." },
+  ]}
+>
+
+On modern hardware, the gap between doing steps one after another and doing them all at once is not a convenience. It decides whether you can train on enough data to make the model capable at all. Parallel processing is what made scale possible, and scale turned out to matter more than almost anything else.
+
+</Choice>
+
+<p className="sb-next">What if *it* could skip the box entirely, and look at every word directly?</p>
+
+</Act>
+
+<Act id="looking-instead-of-remembering" n={2} title="Looking instead of remembering" skill="attention" recap="For one word, attention scores every word (query · key), scales the scores by √d, turns them into weights with softmax, and takes the weighted sum of the values. The weights are learned.">
+
+Here is the idea, before any of the machinery. Instead of squeezing the sentence into one box, let each word **look at every other word and decide how much of each to take**. Then mix what it took. That is **attention**.
+
+For *it*, the interesting question is where it should look.
+
+<Pick
+  id="a2-word"
+  skill="attention"
+  prompt="In the *tired* sentence, which word should *it* take the most from?"
+  figure={<PickTheWord />}
+  answer="1"
+  answerText="*animal*. Only an animal can be tired."
+  narrowers={{
+    "6": "If being nearby decided it, what would *it* refer to in the *wide* sentence? The nearby words did not change.",
+    "8": "If being nearby decided it, what would *it* refer to in the *wide* sentence? The nearby words did not change.",
+    "5": "Could a street be tired?",
+    "10": "*Tired* describes whatever *it* is. Which thing in the sentence can be tired?",
+  }}
+  narrower="Which thing in the sentence could be tired?"
+  hint="Click a word."
+>
+
+Nearness has nothing to do with it: *because* and *was* sit right next to *it* in both sentences. What decides it is meaning, and the model has to learn that.
+
+</Pick>
+
+Here are both sentences with attention drawn the way a trained model might draw it. The thicker the arc from *it*, the more *it* takes from that word.
+
+<Figure
+  caption="Attention from *it*, for each ending. Change one word at the end and most of the weight moves from *animal* to *street*."
+  illustrative
+>
+  <BothEndings />
+</Figure>
+
+Nobody told the model that pronouns point at nouns. The weights are **learned**: they start random and settle wherever they make the model’s predictions better. That is why attention can pick up relations nobody wrote down.
+
+Now the machinery. Here is one word’s attention, worked out with numbers small enough to check by hand. Four words from the sentence, three numbers each.
+
+<Steps
+  figure={<AttentionByHand blankId="a2-dot" />}
+  caption="Attention for the word *it*, step by step. Hover a highlighted word in the text to find its number."
+  illustrative="Made-up numbers, chosen so the arithmetic can be checked by hand."
+>
+<Step>
+
+**Embeddings.** Each word starts as a vector, a short list of numbers that stands for its meaning. Ours have three numbers each; the 2017 model used 512.
+
+</Step>
+<Step>
+
+**Three vectors per word.** Each embedding is multiplied by three learned matrices to give three new vectors. The <Point to="hand:q" tone="q">query</Point> is what a word is looking for. The <Point to="hand:k:animal" tone="k">key</Point> is what a word offers to be found by. The <Point to="hand:v:animal" tone="v">value</Point> is what it hands over if it is chosen. We only need the query for *it*.
+
+</Step>
+<Step>
+
+**Scores.** How well does each key fit *it*’s query? Multiply them number by number and add: that is the dot product. For *animal*: 1 × 2 + 2 × 1 + 0 × 1 = <Point to="hand:score:animal">4</Point>. Then every score is divided by $\sqrt{3}$, the square root of the vector size. (Act 3 is about why.)
+
+<NumberAnswer
+  id="a2-dot"
+  skill="attention"
+  kind="try"
+  prompt="The score for *street* is blank. The query is [1, 2, 0] and *street*’s key is [0, 1, 2]. What is their dot product?"
+  answer={2}
+  label="q · k for street"
+  hints={{
+    "4": "That one is *animal*’s. For *street*, multiply 1 × 0, 2 × 1 and 0 × 2, then add.",
+    "3": "Multiply each pair first: 1 × 0, 2 × 1, 0 × 2. Then add the three results.",
+    "5": "Multiply each pair first: 1 × 0, 2 × 1, 0 × 2. Then add the three results.",
+  }}
+  narrower="Multiply the matching numbers (first with first, second with second, third with third), then add the three results."
+>
+
+1 × 0 + 2 × 1 + 0 × 2 = 2, which is 1.15 after dividing by $\sqrt 3$.
+
+</NumberAnswer>
+
+<Choice
+  id="a2-largest"
+  skill="attention"
+  prompt="Before the next step: once the scores go through softmax, which word gets the largest weight?"
+  choices={[
+    { label: "*animal*", correct: true },
+    { label: "*tired*", narrower: "Which score is biggest: 4, 2, 1 or 3? Can softmax change their order?" },
+    { label: "All about the same, since dividing by √3 shrinks the gaps", narrower: "Dividing by √3 makes every score smaller by the same factor. Does that change which one is biggest?" },
+    { label: "*it* itself", narrower: "Look at *it*’s own score in the table: 1. Is that the biggest?" },
+  ]}
+>
+
+Softmax never changes the order of the scores, it only turns them into shares. *Animal* had the biggest score, so it gets the biggest share.
+
+</Choice>
+
+</Step>
+<Step>
+
+**Softmax.** Raise $e$ to the power of each score and divide by the total. Every weight lands between 0 and 1 and the row adds up to exactly 1. *Animal* gets <Point to="hand:weight:animal">0.49</Point>, nearly half; *tired* gets <Point to="hand:weight:tired">0.27</Point>.
+
+</Step>
+<Step>
+
+**Weighted sum.** Multiply each word’s value by its weight and add them up. The result is a <Point to="hand:out" tone="accent">new vector for *it*</Point>, built mostly from *animal* and partly from *tired*. That is attention: no box, no fading, just looking.
+
+</Step>
+</Steps>
+
+All four words can do this at the same time, each with its own query, because no word waits for another. Written for every word at once, the whole thing is one line:
+
+<Deep label="The attention formula" kind="maths" open>
+
+$$
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V
+$$
+
+Each row of $QK^\top$ holds one word’s scores against every key. $d_k$ is the size of the key vectors (3 here, 64 in the paper’s heads).
+
+</Deep>
+
+<p className="sb-next">Two things in that formula need explaining. Why three vectors per word instead of one? And what is the square root doing?</p>
+
+</Act>
+
+<Act id="asking-offering-giving" n={3} title="Asking, offering, giving" skill="qkv" recap="With one vector per word, every word mostly attends to itself, so a word needs separate vectors for what it asks (query), offers (key) and gives (value). Scores grow with the vector size d, so they are divided by √d to stop the softmax collapsing onto one word.">
+
+Try the simplest version first: one vector per word, used for everything. Each word scores every word with a plain dot product of their embeddings, the same four embeddings as before.
+
+<Figure caption="Attention with a single vector per word: each row is one word’s weights over all four. Every row’s largest weight is on the diagonal." illustrative="Made-up numbers (the embeddings from Act 2).">
+  <SingleVectorGrid />
+</Figure>
+
+<Choice
+  id="a3-self"
+  kind="explain"
+  skill="qkv"
+  prompt="With one vector per word, every word gives most of its attention to itself. Why?"
+  choices={[
+    { label: "The model was trained to keep each word’s own meaning, so it holds on to itself", narrower: "Nothing was trained here: these are just dot products of four fixed vectors. Which pair of vectors gives the biggest dot product?" },
+    { label: "A vector is most like itself, so its dot product with itself is usually the largest", correct: true },
+    { label: "The diagonal is where position information is stored, so those scores are boosted", narrower: "There is no position information in these vectors at all. What is special about a vector paired with itself?" },
+  ]}
+>
+
+Asking “who is like me?” with the same vector you are judged by always finds yourself first. That is the reason for three vectors: a **query** for what a word is looking for, a **key** for what it offers, a **value** for what it hands over. *It* can look for a noun that can be tired while advertising itself as a pronoun, and pass along something else again.
+
+</Choice>
+
+Now the square root. Dot products grow with the length of the vectors: add up 512 products instead of 3 and the scores spread much further apart.
+
+<Choice
+  id="a3-scale"
+  skill="qkv"
+  prompt="Switch the scaling off and let the vectors grow from 4 numbers to 512. What happens to one word’s row of weights?"
+  choices={[
+    { label: "It spreads out more evenly", narrower: "Bigger vectors mean scores further apart. What does softmax do with a gap of 2 between two scores? And with a gap of 20?" },
+    { label: "Nothing changes, because softmax always adds up to 1", narrower: "It still adds up to 1. The question is how that 1 is shared out when the scores are far apart." },
+    { label: "It collapses: almost all the weight lands on one word", correct: true },
+  ]}
+>
+
+Softmax exaggerates gaps. Once the scores are tens apart, the top one takes nearly everything.
+
+</Choice>
+
+<Figure
+  caption="One word’s weights over five words as the vector size grows. Drag the size here or in the text below, and switch the scale on and off."
+  illustrative="Illustrative: the scores are fixed random draws given the spread that real dot products of that size have."
+  invite="Drag the size, then switch the scale"
+>
+  <ScaleSlider />
+</Figure>
+
+With vectors of <Scrub name="d" min={4} max={512} initial={16} step={4} label="vector size d" /> numbers and no scaling, the row piles onto one word. That is worse than it looks. When one weight is nearly 1 and the rest nearly 0, small changes to the scores barely change the output, so the learning signal (the gradient) that flows back through the softmax is close to zero. The model stops learning. Dividing by $\sqrt{d}$ keeps the spread of the scores the same whatever the vector size, which is why the row holds steady when the scale is on.
+
+Here is the whole computation in code. It is the same five steps, for every word at once.
+
+<Deep label="The attention function in PyTorch (12 lines)" open>
 
 ```python
 import torch
@@ -82,66 +360,82 @@ def attention(Q, K, V):
     return weights @ V
 ```
 
-The scaling by `d_k ** 0.5` is not cosmetic. Without it, large dot products push the softmax into regions with near-zero gradients, making training unstable. The scale keeps variance consistent regardless of embedding dimension.
+</Deep>
 
-### Step-by-step computation
+<Choice
+  id="a3-flaw"
+  kind="flaw"
+  skill="qkv"
+  claim="The values are just the embeddings, so the V matrix is not needed."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the output could mix the embeddings directly and lose nothing", narrower: "Compare *animal*’s embedding [2, 0, 1] with its value [1, 0, 2] in Act 2. What would the model lose if what a word hands over always had to equal what it is?" },
+    { label: "V is only there so that the output has the same shape as the input", narrower: "Here Q, K and V all have the same shape already. If shape were the only reason, could you drop V whenever the sizes agree?" },
+    { label: "Values are learned separately, so what a word hands over can differ from what it is", correct: true },
+  ]}
+>
 
-Let's trace through the full attention computation for a short sequence: **"I love ML !"**
+Queries and keys decide *where* to look; values decide *what* comes back. Keeping them separate lets the model look for one thing and carry another.
 
-**Step 1 -- Input Embeddings.** Each token is converted into a dense vector. These are the raw representations the model starts with.
+</Choice>
 
-<div className="not-prose my-8">
-  <QKVComputation step={0} />
-</div>
+<p className="sb-next">*It* needs to know what it refers to. It also needs to know that it is the subject, and that *was* is its verb. One row of weights can only point one way at a time.</p>
 
-**Step 2 -- Q, K, V Projection.** Each embedding is multiplied by three learned weight matrices (W_Q, W_K, W_V) to produce Query, Key, and Value vectors. These live in separate subspaces optimized for matching (Q, K) and carrying information (V).
+</Act>
 
-<div className="not-prose my-8">
-  <QKVComputation step={1} />
-</div>
+<Act id="several-questions-at-once" n={4} title="Several questions at once" skill="heads" recap="Multi-head attention runs several attention computations side by side, each on a slice of the vector (512 / 8 = 64 numbers in the paper), so each head can track a different relation. The cost is about the same as one full-size head.">
 
-**Step 3 -- Attention Scores.** We compute the dot product between every Query and every Key, then scale by the square root of the key dimension. High scores mean a strong match between what the Query is looking for and what the Key offers.
+One attention computation produces one row of weights per word, so it can rank the other words along one line only. Language asks several questions at once: who did it, what is being described, which word comes next.
 
-<div className="not-prose my-8">
-  <QKVComputation step={2} />
-</div>
+The fix is to run several attention computations side by side, called **heads**, each with its own query, key and value matrices.
 
-**Step 4 -- Softmax.** The raw scores are passed through softmax row-wise, converting them to probabilities. Each row now sums to 1.0 -- these are the attention weights.
+<NumberAnswer
+  id="a4-size"
+  skill="heads"
+  kind="predict"
+  prompt="The original model has vectors of 512 numbers and 8 heads, and keeps the total size the same. How many numbers does each head work with?"
+  answer={64}
+  label="Numbers per head"
+  hints={{
+    "4096": "That is 512 × 8, which would make each head bigger than the whole. The total stays at 512: share it out.",
+    "512": "If every head had all 512 numbers, the total would be 8 × 512. Split the 512 between the 8 heads.",
+  }}
+  narrower="The 512 numbers are shared out between the heads. How many does each of 8 get?"
+>
 
-<div className="not-prose my-8">
-  <QKVComputation step={3} />
-</div>
+$512 / 8 = 64$. Each head gets a 64-number slice to work in.
 
-**Step 5 -- Weighted Sum.** Finally, we multiply the attention weights by the Value vectors. Each token's output is a weighted combination of all Value vectors, with weights determined by how relevant each token is.
+</NumberAnswer>
 
-<div className="not-prose my-8">
-  <QKVComputation step={4} />
-</div>
+<Choice
+  id="a4-cost"
+  skill="heads"
+  prompt="So do 8 heads cost 8 times as much as one?"
+  choices={[
+    { label: "No. About the same: there are 8 of them, but each is 8 times smaller", correct: true },
+    { label: "Yes: it is 8 separate attention computations", narrower: "Each head works with 64 numbers, not 512. How does one dot product of 64 numbers compare with one of 512?" },
+    { label: "Less, because each head skips the words it does not need", narrower: "Does any head skip a word? Each one still scores every pair of words." },
+  ]}
+>
 
-### Seeing attention weights
+Eight small heads do about the same arithmetic as one big one. You get several kinds of looking for roughly the price of one.
 
-Once computed, the attention weights form a matrix. Each row corresponds to a Query token, each column to a Key token. The matrix reveals which tokens the model considers important for understanding each word.
+</Choice>
 
-Hover over cells to inspect weights, or hover over a row label to see what that word attends to:
+Here is the short sentence under four heads. Each has settled on a different job.
 
-<div className="not-prose my-12">
-  <AttentionMatrix />
-</div>
+<Figure
+  width="wide"
+  caption="The same sentence under four heads. Each row is one word’s weights. Click a head to see its numbers."
+  illustrative="Illustrative: patterns like these are what trained heads tend to show, drawn by hand here."
+  invite="Click a head"
+>
+  <HeadsGrid />
+</Figure>
 
-Notice the patterns: "cat" attends heavily to "sat" (syntactic dependency -- subject-verb). "mat" attends to "on" and "the" (local context). The diagonal shows self-attention -- each token maintains some focus on itself. These patterns emerge purely from training, not from any explicit linguistic rules.
+The heads run independently. Their outputs are then joined end to end (8 × 64 = 512 numbers again) and mixed by one more learned matrix, so what each head found can be combined. The 2017 model used 8 heads of 64; large modern models use 32, 64 or even 128.
 
-## Part III: Multi-Head Attention
-
-A single attention computation captures one type of relationship. But language encodes many relationships simultaneously:
-
-- **Syntactic** -- subject-verb agreement, modifier attachment
-- **Semantic** -- meaning similarity, coreference (what does "it" refer to?)
-- **Positional** -- nearby words are often more relevant
-- **Long-range** -- a pronoun on page 3 might refer to a character introduced on page 1
-
-One head cannot optimize for all of these at once. The Query-Key dot product is a single scalar -- it can only rank relevance along one axis at a time.
-
-**Multi-head attention** addresses this by running multiple attention computations in parallel, each with its own learned Q, K, V projection matrices. If we have *h* heads, each head gets its own W_Q, W_K, W_V of reduced dimension (d_model / h). The heads operate independently, then their outputs are concatenated and projected through a final weight matrix.
+<Deep label="MultiHeadAttention in PyTorch">
 
 ```python
 import torch.nn as nn
@@ -172,23 +466,93 @@ class MultiHeadAttention(nn.Module):
         return self.W_o(out)
 ```
 
-In practice, different heads learn to specialize. One head might track syntactic dependencies. Another might focus on adjacent tokens. A third might capture long-range references. The concatenated output integrates all these perspectives.
+</Deep>
 
-The original Transformer uses 8 attention heads with d_model = 512, giving each head a 64-dimensional subspace. Modern large language models use 32, 64, or even 128 heads.
+<Pick
+  id="a4-rowsum"
+  role="callback"
+  skill="attention"
+  kind="try"
+  prompt="Someone copied one head’s grid by hand and made a mistake: one row could not have come out of attention. Which row?"
+  figure={<RowSumHunt />}
+  answer="3"
+  answerText="the row for *too*. Its weights add up to 1.20, and a row that comes out of softmax always adds up to exactly 1."
+  narrower="Every row that comes out of softmax adds up to the same number. Add up each row."
+  hint="Click a row."
+/>
 
-## Part IV: Positional Encoding
+<p className="sb-next">The model can now ask several questions at once. Something is still missing, and you can find it by trying to break it.</p>
 
-### The order problem
+</Act>
 
-Attention treats its input as a *set*, not a sequence. The dot product between Q and K is symmetric with respect to position -- "cat sat" and "sat cat" would produce identical attention weights. But word order matters enormously in language.
+<Act id="the-shuffle-test" n={5} title="The shuffle test" skill="position" recap="Attention compares words only by their vectors, so shuffling the words just shuffles the outputs: the model cannot see order. Adding a position vector (sines and cosines at many speeds) to each word fixes it.">
 
-The solution: **add positional information to the input embeddings** before feeding them to the transformer.
+Here is the short sentence going through one attention layer. Under each word is its output vector, drawn as a strip of colours. Change the word order and see what happens to the strips.
 
-### Sinusoidal encodings
+<Figure
+  width="wide"
+  caption="Each strip is a word’s output from one attention layer, eight numbers drawn as colours. Drag the words into any order."
+  illustrative="Computed live with small random weights, not a trained model."
+  invite="Drag the words into a new order"
+>
+  <ShuffleTest />
+</Figure>
 
-The original Transformer uses sinusoidal functions at different frequencies. For each position and each dimension of the embedding, a unique value is computed using sine (even dimensions) and cosine (odd dimensions) at geometrically increasing wavelengths.
+The strips travel with their words and do not change at all. Attention scores words by their vectors alone, and a word’s vector is the same wherever it stands. So *The animal was too tired* and *tired too was animal The* come out as exactly the same set of vectors, reordered. The model cannot tell them apart.
 
-The intuition: each dimension encodes position at a different resolution. Low-numbered dimensions oscillate rapidly (like the "seconds hand" of a clock), while high-numbered dimensions change slowly (like the "hours hand"). Together, they give each position a unique fingerprint.
+<Choice
+  id="a5-fix"
+  skill="position"
+  prompt="What is the cheapest fix?"
+  choices={[
+    { label: "Go back to reading one word at a time, so the order is known", narrower: "That brings back the waiting from Act 1. Is there a way to tell each word where it sits without changing how the words are processed?" },
+    { label: "Add a vector to each word that depends on its position", correct: true },
+    { label: "Add more heads, so that some of them can learn the order", narrower: "Every head is blind to order in the same way. What would a head need to be given?" },
+  ]}
+>
+
+Give every position its own vector and add it to the word’s embedding. Now *animal* in position 2 and *animal* in position 5 are different vectors, and attention can tell them apart.
+
+</Choice>
+
+The 2017 paper builds those position vectors out of waves. Think of a clock with many hands. The fastest hand goes round every six or so positions; each hand after it turns a little more slowly, down to hands that take thousands of positions to go round once. A position is the reading of all the hands at once, and no two positions read the same.
+
+<Figure
+  width="wide"
+  caption="The position vector as a set of dials, and underneath, the full pattern for positions 0 to 63 (16 numbers each). Drag the position."
+  invite="Drag the position"
+>
+  <PositionClock />
+</Figure>
+
+Position <Scrub name="pos" min={0} max={63} initial={3} label="position" /> moves every dial at once. The fast dials at the top tell neighbours apart; the slow ones at the bottom tell the start of a long passage from its end. Each dial is a sine and a cosine, and the pattern below is simply all of them for every position.
+
+Run the shuffle test again, this time with the positions added.
+
+<Figure
+  width="wide"
+  caption="The same layer with position vectors added to the words. Now moving a word changes its output."
+  illustrative="Computed live with small random weights, not a trained model."
+  invite="Drag the words again"
+>
+  <ShuffleTest positionsDefault="on" />
+</Figure>
+
+There is a neat property hiding in the waves. The position vector for $p + k$ can be written as a fixed linear function of the vector for $p$, for any offset $k$, because shifting along a wave is a rotation. So the model can learn “the word three to the left” as easily as “the word in position 7”: it can learn relative positions, not just absolute ones.
+
+<Deep label="The sinusoidal position formula" kind="maths">
+
+For position $p$ and dimension pair $i$, with vector size $d$:
+
+$$
+PE_{(p,\,2i)} = \sin\!\left(\frac{p}{10000^{2i/d}}\right), \qquad PE_{(p,\,2i+1)} = \cos\!\left(\frac{p}{10000^{2i/d}}\right)
+$$
+
+Even dimensions use sine, odd dimensions use cosine, and the wavelengths grow geometrically from $2\pi$ up to $10000 \cdot 2\pi$.
+
+</Deep>
+
+<Deep label="sinusoidal_encoding in PyTorch">
 
 ```python
 import torch
@@ -211,50 +575,157 @@ def sinusoidal_encoding(seq_len: int, d_model: int) -> torch.Tensor:
     return pe  # added directly to input embeddings before the first layer
 ```
 
-Explore the pattern below. Hover over any cell to inspect its exact value. Drag the slider to see how the pattern extends across longer sequences.
+</Deep>
 
-<div className="not-prose my-12">
-  <PositionalEncoding />
-</div>
+<Choice
+  id="a5-sure"
+  kind="sure"
+  skill="position"
+  claim="You could just add the position number, 1, 2, 3 and so on, to the embedding."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing; it would work just as well as the sine and cosine waves", narrower: "The numbers in an embedding are small, roughly between −1 and 1. What happens to them when you add 500?" },
+    { label: "A position has to be a whole vector, and a single number is only one value", narrower: "You could add the same number to every one of the 512 dimensions. Would that fix the real problem? Think about how big the number gets at position 500." },
+    { label: "The numbers grow without limit, so far into a passage they drown out the word’s meaning", correct: true },
+  ]}
+>
 
-Notice how the left columns (early positions) show rapid alternation in the top rows (low dimensions), while the bottom rows (high dimensions) change gradually. This multi-frequency representation lets the model learn both local and global position relationships.
+Sines and cosines stay between −1 and 1 forever, so position never drowns out meaning, and position 500 is built from the same kind of numbers as position 5.
 
-A key property: the encoding for position *p+k* can be expressed as a linear function of the encoding at position *p*, for any fixed offset *k*. This means the model can learn relative positions, not just absolute ones.
+</Choice>
 
-## Part V: The Encoder
+<p className="sb-next">Words can now look at each other and know where they stand. But one round of looking is not much. Stack it.</p>
 
-The Transformer encoder processes the entire input sequence in parallel and produces a set of contextual representations -- one vector per token, enriched with information from every other token.
+</Act>
 
-### Encoder block structure
+<Act id="one-block-six-times" n={6} title="One block, six times" skill="block" recap="An encoder block is attention (words exchange information) then a feed-forward network (each word transformed on its own), each wrapped in a shortcut (residual connection) and layer normalisation. The paper stacks 6. Most of the weights are in the feed-forward part.">
 
-Each encoder block contains two sub-layers:
+The encoder is a stack of identical **blocks**: six of them in the paper. Each block does a round of attention and then some thinking, and passes the result up. Before we trace one, a prediction about what holds the stack together.
 
-1. **Multi-Head Self-Attention** -- every token attends to every other token in the input
-2. **Position-wise Feed-Forward Network** -- two linear transformations with a ReLU activation, applied independently to each position
+Every block is wrapped in a **shortcut**, also called a residual connection: the block’s input is added back to its output, so information can skip straight past it.
 
-The feed-forward network is often overlooked but carries most of the model's parameters. Where attention routes information between tokens, the FFN transforms each token's representation in isolation. Recent interpretability work suggests the FFN layers store factual associations -- the "knowledge" of the model -- while attention handles routing and retrieval.
+<Choice
+  id="a6-residual"
+  skill="block"
+  prompt="Take the shortcuts away and stack 6 blocks. During training, what happens to the learning signal by the time it travels back down to the first block?"
+  choices={[
+    { label: "It shrinks to almost nothing", correct: true },
+    { label: "It stays about the same: each block just passes it along", narrower: "On the way back the signal gets multiplied at every block. What happens to a number multiplied by one half six times?" },
+    { label: "It grows, because the six blocks add up", narrower: "Without the shortcut, nothing is added: the signal has to go through every block, one after another, being multiplied each time. Does that usually make it bigger or smaller?" },
+  ]}
+>
 
-Each sub-layer is wrapped with:
-- A **residual connection** -- the input to the sub-layer is added to its output, so gradients flow directly backward without degradation
-- **Layer normalization** -- stabilizes training by normalizing activations
+Without the shortcut the signal has to pass through every block and shrinks (or occasionally blows up) on the way. With it, there is always a direct path back, and each block only has to learn a correction on top of what it was given.
 
-The residual connection is critical. Without it, stacking 6 encoder blocks would cause gradients to vanish or explode before reaching early layers. With it, the gradient can bypass any sub-layer entirely, and the model learns to use each block only when it helps.
+</Choice>
 
-The encoder stacks N of these blocks (N=6 in the original paper). Each block refines the representations further. By the final layer, each token's vector captures rich contextual information from the entire sequence.
+<Figure
+  caption="How much of the learning signal reaches each block. Switch the shortcut on and off."
+  illustrative="Illustrative: without the shortcut the signal is drawn halving at every block."
+  invite="Switch the shortcut"
+>
+  <GradientDepth />
+</Figure>
 
-Hover over each component to understand its role:
+Now trace one word through one block.
 
-<div className="not-prose my-12">
-  <TransformerDiagram />
-</div>
+<Steps
+  figure={<EncoderBlock />}
+  caption="One encoder block. The text steps through its four parts, then counts its weights."
+>
+<Step>
 
-## Part VI: The Decoder
+**Attention.** Every word looks at every other word, with several heads, exactly as in Acts 2 to 4. This is the only place in the block where words exchange information: *tired* picks up something from *animal* here.
 
-The decoder generates output tokens one at a time, autoregressively -- each new token is predicted based on the encoder output and all previously generated tokens.
+</Step>
+<Step>
 
-### Masked self-attention
+**Add and normalise.** The block’s input is added back (the shortcut), then each word’s vector is rescaled to a steady size. This **layer normalisation** keeps the numbers in a range where training is stable.
 
-The decoder has a critical constraint: when generating token N, it must not attend to tokens N+1, N+2, etc., because those tokens **don't exist yet** at generation time. This is enforced by **masking** -- setting attention weights to negative infinity (before softmax) for all future positions, which zeros them out after softmax.
+</Step>
+<Step>
+
+**Feed-forward.** Each word now goes through a small two-layer network on its own, with a ReLU between the layers. No word looks at any other here. If attention is where words talk, this is where each one thinks over what it heard.
+
+</Step>
+<Step>
+
+**Add and normalise again.** Another shortcut, another rescale. Out comes one vector per word, the same shape as what went in, ready for the next block.
+
+</Step>
+<Step>
+
+**Where the weights are.** In the paper’s model, attention has four 512 × 512 matrices (about 1.05 million numbers) and the feed-forward part has two layers of 512 × 2,048 (about 2.1 million). The quiet part holds twice as much.
+
+</Step>
+</Steps>
+
+A useful way to hold this: **attention routes, the feed-forward network transforms**. Attention decides which information moves where; the feed-forward part does something with it, word by word. Recent interpretability work suggests that the feed-forward layers store much of what a model knows, factual associations included, while attention does the routing and looking up.
+
+<Choice
+  id="a6-cb"
+  role="callback"
+  skill="qkv"
+  kind="try"
+  prompt="Inside this block, which part would break first if the vectors grew much longer and the scores were not scaled?"
+  choices={[
+    { label: "The feed-forward network", narrower: "Where in the block are scores turned into weights?" },
+    { label: "The softmax inside attention", correct: true },
+    { label: "Add and normalise", narrower: "Normalising rescales vectors after attention has finished. Where were the scores already squashed before that?" },
+  ]}
+>
+
+Only attention has a softmax over scores, and unscaled scores make it collapse onto one word, as in Act 3.
+
+</Choice>
+
+<p className="sb-next">Everything so far reads. Nothing writes. To write one word at a time, the model must not see the words it has not written yet.</p>
+
+</Act>
+
+<Act id="hiding-the-future" n={7} title="Hiding the future" skill="mask" recap="A decoder writes one word at a time, so each word may only look at earlier words: the mask sets later scores to −∞ before the softmax. Because the answer is known in training, every position can be trained in one pass (teacher forcing). Generating new text is still one word at a time.">
+
+The second half of the Transformer, the **decoder**, writes. It produces the output one word at a time, each new word chosen using the words written so far. Say it is writing *The animal was too tired*.
+
+When it is choosing word 3, words 4 and 5 do not exist yet. If attention let word 3 look at them during training, the model would learn to copy the answer instead of predicting it. So some cells of the attention grid have to be blocked.
+
+<Pick
+  id="a7-mask"
+  skill="mask"
+  kind="try"
+  prompt="The model is writing *was*, the third word. Click every cell in its row that it must not use."
+  figure={<MaskGrid focusRow={2} />}
+  answer={["2-3", "2-4"]}
+  multi
+  answerText="the cells for *too* and *tired*, the two words after *was*. Every row follows the same rule, which makes a triangle."
+  narrower="A word may use itself and every word before it. Which words in the row come after *was*?"
+  hint="Click cells in the highlighted row, then Check."
+/>
+
+Apply the same rule to every row and the blocked cells form a triangle: each word sees itself and everything before it, nothing after.
+
+<Figure caption="The finished mask. Struck cells get a score of −∞ before the softmax, so their weight comes out as exactly 0.">
+  <MaskGrid show="mask" />
+</Figure>
+
+<Choice
+  id="a7-before"
+  role="callback"
+  skill="attention"
+  kind="explain"
+  prompt="The mask sets the blocked *scores* to −∞ before the softmax, instead of setting the *weights* to 0 after it. Why before?"
+  choices={[
+    { label: "Because −∞ is cheaper for the computer than 0", narrower: "Speed is not the reason. If you set some weights to 0 after the softmax, what would the rest add up to?" },
+    { label: "It makes no difference to the result, either way", narrower: "Take a row of weights 0.5, 0.3, 0.2 and set the last one to 0. What do the rest add up to now?" },
+    { label: "So the weights that are left still add up to 1", correct: true },
+  ]}
+>
+
+$e^{-\infty} = 0$, so a blocked word gets weight 0, and the softmax shares the whole 1 out among the words that are allowed. Zeroing weights afterwards would leave a row that adds up to less than 1.
+
+</Choice>
+
+<Deep label="masked_attention in PyTorch">
 
 ```python
 def masked_attention(Q, K, V):
@@ -275,51 +746,38 @@ def masked_attention(Q, K, V):
     return weights @ V
 ```
 
-The diagram below compares encoder self-attention (full visibility) with decoder masked self-attention (causal mask). Click "Generate" to watch tokens appear one by one, with the mask growing as each token is produced:
+</Deep>
 
-<div className="not-prose my-12">
-  <MaskedAttention />
-</div>
+Here is the clever part. During training the whole correct sentence is already known.
 
-### Cross-attention
+<NumberAnswer
+  id="a7-passes"
+  skill="mask"
+  kind="predict"
+  prompt="How many forward passes through the decoder does it take to train on a 20-word target sentence?"
+  answer={1}
+  unit="passes"
+  label="Forward passes"
+  hints={{
+    "20": "That is how many it takes to *write* 20 new words. In training all 20 are already there. With the mask in place, can every position be checked at once?",
+    "19": "That is about how many it takes to *write* the sentence. In training all the words are already there. With the mask in place, can every position be checked at once?",
+  }}
+  narrower="In training the target words are all known in advance, and the mask stops each position from seeing later ones. Do the positions still have to wait for each other?"
+>
 
-The decoder's second attention sub-layer is **cross-attention** -- it attends to the encoder's output. Here, the Queries come from the decoder's current state, but the Keys and Values come from the encoder. This is how the decoder "reads" the source sequence.
+One. Feed in the whole target, shifted one place to the right, and let the mask stop each position from seeing the words after it. Every position predicts its next word in the same pass.
 
-For machine translation, this means: the decoder generating French tokens sends Queries asking "what part of the English input is relevant for the next French word?" and gets back weighted combinations of the English representations.
+</NumberAnswer>
 
-### Decoder block structure
+This is called **teacher forcing**: the decoder is given the correct sentence so far (shifted right by one, starting with a start token) and asked to predict each next word, at every position at once.
 
-Each decoder block has three sub-layers:
+<Figure caption="Teacher forcing for the running example. At each position the decoder sees the row above and must predict the word below it, all positions in one pass.">
+  <ShiftedRows />
+</Figure>
 
-1. **Masked Multi-Head Self-Attention** -- attends to previously generated tokens only
-2. **Multi-Head Cross-Attention** -- attends to encoder output (K, V from encoder)
-3. **Position-wise Feed-Forward Network** -- same as in the encoder
+The loss is the **cross-entropy** between the model’s predicted probabilities and the true next word, computed over every position in one go. This is the payoff of the whole design: an RNN would need a loop over the output words, while a Transformer trains on all of them in parallel.
 
-Each with residual connections and layer normalization. The decoder also stacks N blocks.
-
-After the final decoder block, a linear projection maps to vocabulary size, followed by softmax to get a probability distribution over the next token.
-
-## Part VII: The Full Architecture
-
-Now we can see the complete picture -- encoder and decoder working together. The encoder processes the full input sequence in parallel. Its output feeds into every decoder block via cross-attention. The decoder generates output tokens autoregressively, attending to both its own previous outputs and the encoder's representations.
-
-Hover over any component to learn what it does. Notice the cross-attention arrow -- this is the bridge between understanding the input and generating the output:
-
-<div className="not-prose my-12">
-  <EncoderDecoder />
-</div>
-
-## Part VIII: Training
-
-### Teacher forcing
-
-During training, the decoder doesn't generate tokens autoregressively. Instead, it receives the correct target sequence (shifted right by one position) as input -- a technique called **teacher forcing**. This means every decoder position is trained in parallel, just like the encoder.
-
-The mask ensures that position *i* only sees target tokens 0 through *i-1*, maintaining the autoregressive constraint even during parallel training.
-
-### The loss function
-
-The model is trained with **cross-entropy loss** between the predicted probability distribution (softmax output at each position) and the true next token. The loss is summed across all positions in the target sequence.
+<Deep label="A training step with teacher forcing">
 
 ```python
 # Training loop (simplified) -- shows teacher forcing in practice
@@ -344,11 +802,17 @@ def train_step(model, src, tgt, optimizer):
     return loss.item()
 ```
 
-This is the payoff of the Transformer's design. Training a 6-layer encoder-decoder over a million sentence pairs means running this loop in parallel over all target positions at once. An RNN would need a sequential loop over each output token.
+</Deep>
 
-### Learning rate schedule
+Two more pieces finish the decoder. Each decoder block has a third sub-layer, **cross-attention**, between its masked attention and its feed-forward part. Its queries come from the decoder, but its keys and values come from the encoder’s output. That is how a decoder writing French asks the English sentence “which part matters for my next word?” After the last block, one linear layer and a softmax turn each vector into probabilities over the vocabulary.
 
-The original Transformer uses a custom learning rate schedule: linear warmup for the first few thousand steps, then decay proportional to the inverse square root of the step number. This was critical for stable training.
+Training also needed care. The paper’s learning rate climbs in a straight line for the first 4,000 steps, then falls off as one over the square root of the step number. The warm-up exists because Adam’s running estimates are unreliable while it has seen only a few batches, and a large learning rate in that period can throw the model far from a good start.
+
+<Figure caption="The learning-rate schedule from the paper (vectors of 512, 4,000 warm-up steps), computed from the formula below.">
+  <WarmupChart />
+</Figure>
+
+<Deep label="The warm-up schedule in Python">
 
 ```python
 def transformer_lr(step: int, d_model: int, warmup_steps: int = 4000) -> float:
@@ -360,18 +824,227 @@ def transformer_lr(step: int, d_model: int, warmup_steps: int = 4000) -> float:
     return d_model ** -0.5 * min(step ** -0.5, step * warmup_steps ** -1.5)
 ```
 
-The warmup exists because Adam's variance estimates are unreliable at the start of training when it has seen only a few batches. A high learning rate during this period sends the model far from a good initialization. The warmup buys time for those estimates to stabilize.
+</Deep>
 
-## Part IX: How the Architecture Fractured Into Variants
+<Choice
+  id="a7-flaw"
+  kind="flaw"
+  skill="mask"
+  claim="Because of the mask, a Transformer also generates all its words in parallel when you use it."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the mask is exactly what lets it write every word at the same time", narrower: "To write word 3, what does the model need to have written already?" },
+    { label: "When generating, later words do not exist yet, so it still writes one word at a time", correct: true },
+    { label: "The mask is switched off when generating, so the model can read everything", narrower: "If the mask came off, what would there be to look at beyond the words written so far?" },
+  ]}
+>
 
-The original Transformer was designed for sequence-to-sequence tasks like machine translation, where you have both a source and a target sequence. But once researchers understood what each component was doing, they started removing pieces.
+Training is parallel because the answer is known in advance. Generating is not: every new word has to be chosen before the next can be. Making that loop fast is a whole subject of its own; the [KV caching](/blog/kv-caching) post picks up from here.
 
-**The encoder is optimized for understanding.** It attends bidirectionally -- every token sees every other token. This produces rich representations but cannot generate text, because generation requires a causal mask. BERT (2018) took the encoder alone and pre-trained it by randomly masking input tokens and predicting them from context. The result was a model that excelled at classification, named entity recognition, and question answering -- tasks where you process a full input and produce a label.
+</Choice>
 
-**The decoder is optimized for generation.** GPT (2018) took the decoder alone and pre-trained it with next-token prediction on massive text corpora. No cross-attention needed -- the decoder attends only to its own previous outputs. This is the architecture behind every modern large language model, including GPT-4 and Claude. The encoder-decoder design that was central to the original paper turns out to be unnecessary for general-purpose language models.
+</Act>
 
-**The architecture also left the text domain entirely.** Vision Transformers (ViT, 2020) replaced text tokens with 16x16 image patches, added a positional encoding over patch positions, and fed them through a standard encoder. The model matched or beat convolutional networks on image classification, despite having no spatial inductive bias baked in. Attention learned to model spatial relationships from data alone.
+<Act id="take-it-apart-again" n={8} title="Take it apart again" skill="designs" recap="The 2017 model joins an encoder (reads in both directions) and a decoder (writes, with a mask), linked by cross-attention. BERT (2018) kept only the encoder; GPT (2018) kept only the decoder, the design behind modern large language models.">
 
-What made this branching possible is the Transformer's modularity. Self-attention, cross-attention, feed-forward networks, and residual connections are independent building blocks. The original paper combined them in one way. The field then spent several years discovering which combinations work for which problems -- and found that the individual pieces were more general than the paper's particular assembly suggested.
+Every part of the machine is now familiar. Here it is whole, each part labelled with the act that built it. The 2017 paper used both halves, for translation: the encoder reads the source sentence, the decoder writes the translation, and cross-attention joins them.
 
-The constraint that turned out not to matter was the encoder-decoder split. The constraint that turned out to matter enormously was scale. More layers, more heads, more data, more compute -- and the decoder-only architecture absorbed it all. That scaling behavior, more than any individual architectural choice, is what makes these models do what they do.
+Within about a year the field had started taking it apart again. Move the switch.
+
+<Figure
+  width="wide"
+  caption="The Transformer, labelled by act. Each half is a stack of 6 blocks. Switch between the three designs that came out of it."
+  invite="Move the switch"
+>
+  <DesignSwitch />
+</Figure>
+
+**Encoder only.** Every word sees every other word in both directions, which gives rich vectors but cannot write, because writing needs the mask. BERT (2018) kept just the encoder and trained it by hiding random words and predicting them from both sides. It did well at classification, finding names in text, and answering questions about a passage: tasks where you read everything and produce a label.
+
+**Decoder only.** GPT (2018) kept just the decoder, without cross-attention, and trained it to predict the next word on huge amounts of text. This is the design behind modern large language models, GPT-4 and Claude among them. The encoder-decoder split at the heart of the 2017 paper turned out not to be needed for a general-purpose language model.
+
+<Match
+  id="a8-match"
+  skill="designs"
+  prompt="Put each task with the design that fits it best."
+  targets={[
+    { id: "both", label: "Encoder and decoder", note: "reads one text, writes another" },
+    { id: "encoder", label: "Encoder only", note: "reads, gives vectors or labels" },
+    { id: "decoder", label: "Decoder only", note: "writes, one word at a time" },
+  ]}
+  items={[
+    { id: "review", label: "Tell whether a review is positive", target: "encoder", narrower: "Does labelling a review need any new text written, or one label after reading all of it?" },
+    { id: "translate", label: "Translate a sentence into French", target: "both", narrower: "Translation reads one whole sentence and writes a different one. Which design does both?" },
+    { id: "story", label: "Continue a story", target: "decoder", narrower: "Continuing a story means writing one word after another." },
+    { id: "names", label: "Find the names in a sentence", target: "encoder", narrower: "Finding names means labelling words that are already there, using the words on both sides." },
+  ]}
+/>
+
+The architecture also left text behind. **Vision Transformers** (ViT, 2020) cut an image into 16 × 16 pixel patches, fed the patches in like words, and used a standard encoder. They matched or beat convolutional networks at image classification, with no built-in idea of what is next to what.
+
+<Choice
+  id="a8-vit"
+  role="callback"
+  skill="position"
+  kind="connect"
+  prompt="A Vision Transformer feeds in image patches instead of words. Which act’s idea does it need most, and why?"
+  choices={[
+    { label: "Act 5: a pile of patches has no order unless position is added", correct: true },
+    { label: "Act 7: the mask, so patches cannot see later patches", narrower: "Is a Vision Transformer writing anything one piece at a time? What does an image lose when you cut it into a pile of patches?" },
+    { label: "Act 4: more heads, because images are bigger", narrower: "More heads would not help a model that cannot tell where a patch came from. What is missing from a pile of patches?" },
+  ]}
+>
+
+Shuffle the patches and attention would see the same picture. ViT adds a position vector for each patch’s place in the grid, the same move as Act 5.
+
+</Choice>
+
+What made all this branching possible is that the parts are independent: self-attention, cross-attention, feed-forward networks and shortcuts are building blocks. The 2017 paper put them together one way. The field then spent years finding out which combinations suit which problems, and found the pieces were more general than the paper’s assembly. The split that turned out not to matter was encoder versus decoder. What turned out to matter enormously was scale: more layers, more heads, more data, more compute. The decoder-only design absorbed all of it.
+
+Back to where we started.
+
+<Figure
+  width="wide"
+  caption="The opening sentences again, now with attention drawn from *it*. A head like Head 1 in Act 4 can carry this: change *tired* to *wide*, and the word that fits what *it* is looking for changes, so the weight moves."
+  illustrative
+  invite="Switch the ending"
+>
+  <SentencePair weights />
+</Figure>
+
+You can now read this picture. *It* has a query that looks for something that can be *tired* (or *wide*). Every word’s key answers, all at once, with no box and no waiting. The scores are scaled, softmaxed and used to mix the values, in several heads at once, with positions added so order counts, in six blocks stacked with shortcuts. Change the last word and a different key fits the query best.
+
+</Act>
+
+## One more, for the curious
+
+<Choice
+  id="edge-twice"
+  role="edge"
+  kind="edge"
+  skill="position"
+  prompt="The same word appears twice in one sentence. Can self-attention tell the two copies apart, and what exactly makes them different?"
+  choices={[
+    { label: "Yes, because each copy pays attention to its own, different neighbouring words", narrower: "With positions off, does attention know who a word’s neighbours are? Each copy scores the same set of words with the same vector." },
+    { label: "No: two copies of the same word always come out exactly the same", narrower: "What did adding positions change in the shuffle test?" },
+    { label: "Yes, but only by their position vectors: without them the two copies come out identical", correct: true },
+  ]}
+>
+
+Two copies of a word have the same embedding, so the same query, key and value. Without positions they score every word identically and come out identical. The position vectors are the only difference between them.
+
+</Choice>
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs two acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-search"
+    skill="designs"
+    prompt="You need vectors for search, not text. Which design?"
+    choices={[
+      { label: "Decoder only", narrower: "Do you need anything written? Which design gives a vector for every word after reading the whole input in both directions?" },
+      { label: "Encoder only", correct: true },
+      { label: "Encoder and decoder", narrower: "The decoder’s job is writing. Do you need any writing here?" },
+    ]}
+  />
+  <Choice
+    id="f-softmax"
+    skill="attention"
+    prompt="Three words get scores 3, 1 and 0. After softmax, which gets the most weight, and do the weights add up to 1?"
+    choices={[
+      { label: "The first word, but they add up to 4", narrower: "Softmax divides each e-to-the-score by the total of all of them. What do shares of a total add up to?" },
+      { label: "About a third each", narrower: "Softmax keeps the order of the scores and stretches the gaps. Is a gap of 3 small?" },
+      { label: "The first word, and yes", correct: true },
+    ]}
+  />
+  <NumberAnswer
+    id="f-heads"
+    skill="heads"
+    prompt="A model has vectors of 768 numbers and 12 heads. How many numbers does each head work with?"
+    answer={64}
+    label="Numbers per head"
+    narrower="The vector is shared out between the heads. Divide."
+  />
+  <Choice
+    id="f-lstm"
+    skill="ceiling"
+    prompt="Why did LSTMs not fix the speed problem?"
+    choices={[
+      { label: "Step N still needed step N−1, so words were still handled one at a time", correct: true },
+      { label: "Their gates made every step so slow that the model took longer", narrower: "Even with fast gates, can step 5 start before step 4 has finished?" },
+      { label: "They still forgot early words, which is why the model stayed slow", narrower: "That is the memory problem, which the gates helped with. Is this question about memory or about waiting?" },
+    ]}
+  />
+  <Choice
+    id="f-block"
+    skill="block"
+    prompt="Which part of an encoder block lets information move between words?"
+    choices={[
+      { label: "The feed-forward network", narrower: "The feed-forward part handles each word on its own. Which part has words looking at each other?" },
+      { label: "Attention", correct: true },
+      { label: "Add and normalise", narrower: "That adds each word’s own input back and rescales it. Does any word see another word there?" },
+    ]}
+  />
+  <Choice
+    id="f-scale"
+    skill="qkv"
+    prompt="What goes wrong when the vectors are long and the scores are not scaled?"
+    choices={[
+      { label: "The scores get so small that the model cannot tell the words apart", narrower: "Do dot products of longer vectors get bigger or smaller?" },
+      { label: "Nothing changes, because softmax copes with scores of any size", narrower: "Softmax always gives weights that add up to 1, but how does it share them when scores are 30 apart?" },
+      { label: "The softmax piles nearly all the weight on one word, and learning almost stops", correct: true },
+    ]}
+  />
+  <Pick
+    id="f-draw-mask"
+    skill="mask"
+    prompt="Draw the mask for a four-word sentence: click every cell a word must not use."
+    figure={<MaskGrid tokens={["The", "animal", "was", "tired"]} />}
+    answer={["0-1", "0-2", "0-3", "1-2", "1-3", "2-3"]}
+    multi
+    answerText="every cell to the right of the diagonal: each word may use itself and the words before it."
+    narrower="Go row by row. Each word may use itself and the words before it. Which cells in each row come after the word?"
+    hint="Click cells, then Check."
+  />
+  <Choice
+    id="f-shuffle"
+    skill="position"
+    prompt="With positions switched off, which two sentences come out of attention as the same set of vectors, just reordered?"
+    choices={[
+      { label: "*The animal was too tired* and *The animal was too wide*", narrower: "Those two have different words. Which pair has exactly the same words in a different order?" },
+      { label: "*The animal was too tired* and *tired too was animal The*", correct: true },
+      { label: "No two different sentences ever match", narrower: "Think back to the shuffle test with positions off." },
+    ]}
+  />
+  <Choice
+    id="f-broken"
+    skills={["position", "mask"]}
+    multi
+    prompt="A broken model: it trains, but its translations use the right words in a scrambled order, and its training loss fell to almost zero suspiciously fast. Which two things are wrong?"
+    choices={[
+      { label: "The position vectors are missing", correct: true },
+      { label: "The mask is missing, so in training it could see the answer", correct: true },
+      { label: "It has too few heads", narrower: "Fewer heads means fewer questions asked at once. Would that scramble the order of the words, or let the loss fall to almost zero?" },
+      { label: "The learning rate has no warm-up", narrower: "Without warm-up the first steps of training are unstable. Does unstable training give a loss of almost zero?" },
+    ]}
+  >
+
+Scrambled order is the shuffle test from Act 5: without positions the model cannot see order. A loss that falls to almost zero that fast means it was copying: without the mask from Act 7, each position could see the word it was meant to predict.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="position"
+    prompt="A colleague asks why Transformers need position vectors at all. Which explanation would you give?"
+    choices={[
+      { label: "Without position vectors, attention reads every sentence right to left, so the word order comes out reversed and the meaning is lost.", narrower: "Does attention read in any direction at all? What does it see when the words are shuffled?" },
+      { label: "Attention only compares vectors, so shuffling the words just shuffles the outputs. A position vector makes the same word look different in different places.", correct: true },
+      { label: "Position vectors make attention faster, because the model can skip the words that sit far away from each other and score fewer pairs.", narrower: "Does adding a position vector remove any of the work? Each word still scores every other word." },
+    ]}
+  />
+</CheckYourself>

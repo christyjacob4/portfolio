@@ -1,0 +1,859 @@
+/* Figures for the story version of "Why LLMs Can't Count the Letters".
+   Prefixed tk- and only used inside .story pages. Colours come from the
+   --sb-* palette in src/styles/story.css. */
+
+/* ---------- Shared: rows, labels, pieces --------------------------------- */
+
+.story.prose .tk-row__label {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.15rem 1rem;
+  margin: 0 0 0.55rem;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: var(--sb-muted);
+}
+.story.prose .tk-row__label strong {
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-size: 0.75rem;
+  color: var(--sb-text);
+}
+.story.prose .tk-row__label span {
+  font-family: var(--sb-mono);
+  font-size: 0.75rem;
+  color: var(--sb-muted);
+}
+.tk-row + .tk-row,
+.tk-row--model {
+  margin-top: 0.2rem;
+}
+
+.story.prose ol.tk-pieces,
+.story.prose ul.tk-tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.story.prose .tk-piece {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 84px;
+  margin: 0;
+  padding: 10px 12px 9px;
+  border: 1px solid var(--sb-rule-strong);
+  border-radius: 10px;
+  background: var(--sb-fill);
+  font-size: 1rem;
+  text-align: center;
+}
+.tk-piece__id {
+  font-family: var(--sb-mono);
+  font-size: 1.35rem;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--sb-ink);
+}
+.tk-piece__text {
+  font-family: var(--sb-mono);
+  font-size: 0.8125rem;
+  line-height: 1.3;
+  color: var(--sb-muted);
+}
+.tk-piece__text::before {
+  content: 'stands for ';
+  font-family: var(--sb-sans);
+  color: var(--sb-faint);
+}
+.tk-piece__count {
+  margin-top: 3px;
+  font-family: var(--sb-mono);
+  font-size: 0.75rem;
+  color: var(--sb-muted);
+}
+.tk-piece__count.is-on {
+  color: var(--sb-accent);
+  font-weight: 600;
+}
+.tk-hit {
+  color: var(--sb-accent);
+  font-weight: 700;
+}
+.story.prose .tk-piece.is-approx .tk-piece__id {
+  color: var(--sb-faint);
+}
+
+/* small pieces: number over the text, no caption */
+.story.prose .tk-piece.is-small {
+  min-width: 46px;
+  padding: 6px 7px 5px;
+  gap: 1px;
+  border-radius: 8px;
+}
+.tk-piece.is-small .tk-piece__id {
+  font-size: 0.875rem;
+}
+.tk-piece.is-small .tk-piece__text {
+  font-size: 0.9375rem;
+  color: var(--sb-text);
+}
+.tk-piece.is-small .tk-piece__text::before {
+  content: none;
+}
+.story.prose ol.tk-pieces--dense {
+  gap: 5px;
+}
+
+/* ---------- Two views ---------------------------------------------------- */
+
+.tk-two__controls {
+  display: grid;
+  gap: 0.8rem;
+  margin-bottom: 1.1rem;
+}
+.tk-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tk-chipbtn {
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--sb-rule-strong);
+  border-radius: 999px;
+  background: var(--sb-fill);
+  color: var(--sb-text);
+  font: 500 0.875rem/1 var(--sb-sans);
+  transition:
+    background 0.15s var(--sb-ease),
+    border-color 0.15s var(--sb-ease);
+}
+.tk-chipbtn:hover {
+  border-color: var(--sb-muted);
+  color: var(--sb-ink);
+}
+.tk-chipbtn.is-on {
+  border-color: var(--sb-accent);
+  background: rgba(74, 222, 128, 0.12);
+  color: var(--sb-ink);
+}
+@media (pointer: coarse) {
+  .tk-chipbtn {
+    min-height: 44px;
+  }
+}
+.tk-two__fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8rem 1.2rem;
+}
+.tk-field {
+  display: grid;
+  gap: 4px;
+  font-size: 0.75rem;
+  color: var(--sb-muted);
+}
+.tk-field input {
+  min-height: 44px;
+  width: 12rem;
+  max-width: 100%;
+  padding: 0 12px;
+  border: 1px solid var(--sb-rule-strong);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.3);
+  color: var(--sb-ink);
+  font: 500 1rem/1 var(--sb-mono);
+}
+.tk-field--one input {
+  width: 4rem;
+  text-align: center;
+}
+.tk-field input:focus-visible {
+  outline: 2px solid var(--sb-accent);
+  outline-offset: 2px;
+}
+
+.story.prose .tk-letters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+}
+.tk-letter {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 38px;
+  border: 1px solid var(--sb-rule);
+  border-radius: 6px;
+  background: var(--sb-fill);
+  font-family: var(--sb-mono);
+  font-size: 1.125rem;
+  color: var(--sb-text);
+}
+.tk-letter.is-hit {
+  border-color: var(--sb-accent);
+  background: rgba(74, 222, 128, 0.16);
+  color: var(--sb-accent);
+  font-weight: 700;
+}
+.story.prose .tk-two__arrow {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  margin: 1rem 0 0.9rem;
+  font-size: 0.8125rem;
+  color: var(--sb-muted);
+}
+.tk-two__arrow::before {
+  content: '↓';
+  font-size: 1.25rem;
+  color: var(--sb-ink);
+}
+.tk-reveal {
+  min-height: 40px;
+  margin-top: 0.9rem;
+  padding: 0 14px;
+  border: 1px solid var(--sb-rule-strong);
+  border-radius: 8px;
+  background: none;
+  color: var(--sb-text);
+  font: 500 0.8125rem/1.2 var(--sb-sans);
+}
+.tk-reveal:hover {
+  border-color: var(--sb-muted);
+  color: var(--sb-ink);
+}
+.tk-reveal[aria-pressed='true'] {
+  border-color: var(--sb-accent);
+  color: var(--sb-ink);
+}
+@media (pointer: coarse) {
+  .tk-reveal {
+    min-height: 44px;
+  }
+}
+.story.prose .tk-two__sum {
+  margin: 0.8rem 0 0;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--sb-text);
+}
+.story.prose .tk-note {
+  margin: 0.8rem 0 0;
+  padding-left: 0.8rem;
+  border-left: 2px solid var(--sb-rule-strong);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--sb-muted);
+}
+
+/* ---------- Draw the cuts ------------------------------------------------ */
+
+.tk-cuts__grid {
+  display: grid;
+  gap: 0;
+  row-gap: 4px;
+}
+.tk-cuts__letter {
+  display: grid;
+  place-items: center;
+  height: 48px;
+  border-top: 1px solid var(--sb-rule-strong);
+  border-bottom: 1px solid var(--sb-rule-strong);
+  border-right: 1px solid transparent;
+  background: var(--sb-fill);
+  font-family: var(--sb-mono);
+  font-size: clamp(1rem, 0.5rem + 2.6vw, 1.5rem);
+  color: var(--sb-ink);
+}
+.tk-cuts__letter:first-child {
+  border-left: 1px solid var(--sb-rule-strong);
+  border-radius: 8px 0 0 8px;
+}
+.tk-cuts__letter:last-child {
+  border-right: 1px solid var(--sb-rule-strong);
+  border-radius: 0 8px 8px 0;
+}
+.tk-cuts__letter:nth-child(n) {
+  position: relative;
+}
+.tk-cuts__letter.cut-real {
+  border-right: 3px solid var(--sb-accent);
+}
+.tk-cuts__letter.cut-wrong {
+  border-right: 3px dashed var(--sb-warn);
+}
+.tk-cuts__wrap {
+  position: relative;
+}
+/* The buttons sit over the letter row, each one straddling a gap between two
+   letters and as wide as one letter, so the tap area is far larger than the
+   mark it draws. */
+.tk-cuts__btns {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  gap: 0;
+  padding-inline: calc(100% / (2 * var(--n)));
+}
+.tk-cuts__btn {
+  position: relative;
+  min-height: 48px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+}
+.tk-cuts__btn::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 50%;
+  border-left: 2px dashed var(--sb-muted);
+  transform: translateX(-1px);
+}
+.tk-cuts__btn:hover:not(:disabled),
+.tk-cuts__btn:focus-visible {
+  background: rgba(236, 232, 225, 0.1);
+}
+.tk-cuts__btn:hover:not(:disabled)::before {
+  border-left-color: var(--sb-ink);
+}
+.tk-cuts__btn.is-on {
+  background: rgba(236, 232, 225, 0.14);
+}
+.tk-cuts__btn.is-on::before {
+  top: 0;
+  bottom: 0;
+  border-left: 4px solid var(--sb-ink);
+  transform: translateX(-2px);
+}
+.tk-cuts__btn:disabled::before {
+  display: none;
+}
+.story.prose .tk-cuts__hint {
+  margin: 0.7rem 0 0;
+  font-size: 0.8125rem;
+  color: var(--sb-muted);
+}
+.story.prose ol.tk-pieces--cuts {
+  margin-top: 1rem;
+}
+
+/* ---------- Three ways --------------------------------------------------- */
+
+.tk-three {
+  display: grid;
+  gap: 1.15rem;
+}
+.story.prose ul.tk-tiles {
+  gap: 4px;
+}
+.story.prose .tk-tile {
+  display: inline-grid;
+  place-items: center;
+  min-width: 26px;
+  height: 34px;
+  margin: 0;
+  padding: 0 6px;
+  border: 1px solid var(--sb-rule-strong);
+  border-radius: 6px;
+  background: var(--sb-fill);
+  font-family: var(--sb-mono);
+  font-size: 0.9375rem;
+  color: var(--sb-ink);
+}
+.story.prose .tk-tile.is-space {
+  color: var(--sb-faint);
+  border-style: dashed;
+}
+.story.prose ul.tk-tiles.is-letters {
+  gap: 3px;
+}
+.story.prose .is-letters .tk-tile {
+  min-width: 22px;
+  padding: 0 3px;
+}
+.story.prose .is-pieces .tk-tile,
+.story.prose .is-words .tk-tile {
+  height: 40px;
+  padding: 0 11px;
+  font-size: 1rem;
+}
+.story.prose .is-pieces .tk-tile {
+  border-color: var(--sb-accent);
+  background: rgba(74, 222, 128, 0.1);
+}
+.tk-three__dict {
+  padding: 0.85rem 1rem;
+  border-left: 2px solid var(--sb-rule-strong);
+}
+.story.prose .tk-three__big {
+  margin: 0 0 0.2rem;
+  font-family: var(--sb-mono);
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--sb-ink);
+}
+.story.prose .tk-three__small {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--sb-text);
+}
+.tk-three__small strong {
+  color: var(--sb-ink);
+}
+.tk-bar {
+  display: grid;
+  grid-template-columns: 7.2rem minmax(0, 1fr);
+  grid-template-areas: 'name track' '. val';
+  gap: 2px 0.8rem;
+  align-items: center;
+  margin-bottom: 0.7rem;
+}
+.tk-bar__name {
+  grid-area: name;
+  font-size: 0.875rem;
+  color: var(--sb-text);
+}
+.tk-bar.is-on .tk-bar__name {
+  font-weight: 600;
+  color: var(--sb-ink);
+}
+.tk-bar__track {
+  grid-area: track;
+  height: 16px;
+  border-radius: 4px;
+  background: var(--sb-fill);
+}
+.tk-bar__fill {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--sb-muted);
+  transition: width 0.4s var(--sb-ease);
+}
+.tk-bar.is-on .tk-bar__fill {
+  background: var(--sb-accent);
+}
+.tk-bar__val {
+  grid-area: val;
+  font-family: var(--sb-mono);
+  font-size: 0.75rem;
+  color: var(--sb-text);
+}
+
+/* ---------- Sealed box --------------------------------------------------- */
+
+.tk-box {
+  display: grid;
+  gap: 0.85rem;
+}
+.tk-box__stage {
+  opacity: 0.86;
+  transition: opacity 0.4s var(--sb-ease);
+}
+.tk-box__stage.is-on {
+  opacity: 1;
+}
+.story.prose .tk-box__label {
+  margin: 0 0 0.4rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--sb-muted);
+}
+.tk-box__stage.is-on .tk-box__label {
+  color: var(--sb-text);
+}
+.tk-box__piece {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.8rem;
+}
+.tk-box__text {
+  padding: 6px 12px;
+  border: 1px solid var(--sb-rule-strong);
+  border-radius: 8px;
+  font-family: var(--sb-mono);
+  font-size: 1.125rem;
+  color: var(--sb-text);
+}
+.tk-box__arrow {
+  font-size: 0.8125rem;
+  color: var(--sb-muted);
+}
+.tk-box__arrow::after {
+  content: ' →';
+}
+.tk-box__id {
+  padding: 4px 12px;
+  border: 1px solid var(--sb-accent);
+  border-radius: 8px;
+  background: rgba(74, 222, 128, 0.1);
+  font-family: var(--sb-mono);
+  font-size: 1.35rem;
+  font-weight: 600;
+  color: var(--sb-ink);
+}
+.story.prose ul.tk-box__table {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.story.prose .tk-box__row {
+  display: grid;
+  grid-template-columns: 5.6rem minmax(0, 1fr);
+  gap: 0.6rem;
+  margin: 0;
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-family: var(--sb-mono);
+  font-size: 0.75rem;
+  color: var(--sb-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.tk-box__row.is-pick {
+  background: rgba(74, 222, 128, 0.14);
+  color: var(--sb-ink);
+  outline: 1px solid var(--sb-accent);
+}
+.tk-box__rowdots {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tk-box__vec {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+@container (min-width: 460px) {
+  .tk-box__vec {
+    grid-template-columns: repeat(8, minmax(0, 1fr)) auto;
+  }
+}
+.tk-box__cell {
+  min-height: 40px;
+  padding: 0;
+  border: 1px solid var(--sb-rule);
+  border-radius: 6px;
+  color: var(--sb-ink);
+  font: 500 0.75rem/1 var(--sb-mono);
+}
+.tk-box__cell.is-strong {
+  color: #06120a;
+  font-weight: 600;
+}
+.tk-box__cell.is-hover,
+.tk-box__cell:hover {
+  border-color: var(--sb-ink);
+}
+.tk-box__more {
+  grid-column: 1 / -1;
+  font-size: 0.75rem;
+  color: var(--sb-muted);
+}
+@container (min-width: 460px) {
+  .tk-box__more {
+    grid-column: auto;
+    align-self: center;
+  }
+}
+.story.prose .tk-box__read {
+  min-height: 2.6em;
+  margin: 0.5rem 0 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--sb-text);
+}
+.tk-box__lost {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.8rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px dashed rgba(239, 106, 79, 0.7);
+  border-radius: 8px;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  color: var(--sb-text);
+}
+.tk-box__letters {
+  display: inline-flex;
+  gap: 3px;
+  font-family: var(--sb-mono);
+  font-size: 1.125rem;
+  color: var(--sb-warn);
+  text-decoration: line-through;
+}
+
+/* ---------- Experiment bars ---------------------------------------------- */
+
+.tk-exp__controls {
+  display: grid;
+  gap: 0.6rem;
+  margin-bottom: 1.1rem;
+  justify-items: start;
+}
+.story.prose ul.tk-exp__bars {
+  display: grid;
+  gap: 0.95rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.story.prose .tk-xbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 4.2rem;
+  grid-template-areas: 'name val' 'ex ex' 'track track';
+  align-items: baseline;
+  gap: 2px 0.6rem;
+  margin: 0;
+}
+.tk-xbar__name {
+  grid-area: name;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--sb-ink);
+}
+.story.prose .tk-xbar__ex {
+  grid-area: ex;
+  padding: 0;
+  background: none;
+  font-family: var(--sb-mono);
+  font-size: 0.75rem;
+  color: var(--sb-muted);
+  overflow-wrap: anywhere;
+}
+.tk-xbar__track {
+  grid-area: track;
+  align-self: center;
+  height: 18px;
+  margin-top: 3px;
+  border-radius: 4px;
+  background: var(--sb-fill);
+}
+.tk-xbar__fill {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--sb-muted);
+  transition: width 0.6s var(--sb-ease);
+}
+.tk-xbar.is-best .tk-xbar__fill {
+  background: var(--sb-accent);
+}
+.tk-xbar.is-hidden .tk-xbar__val {
+  color: var(--sb-muted);
+}
+.tk-xbar.is-bad .tk-xbar__fill {
+  background: var(--sb-warn);
+}
+.tk-xbar__val {
+  grid-area: val;
+  text-align: right;
+  font-family: var(--sb-mono);
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--sb-ink);
+}
+.tk-xbar--rare {
+  grid-template-areas: 'name val' 'ex ex' 'track track';
+}
+.tk-xbar__letter {
+  font-family: var(--sb-mono);
+  font-size: 1.25rem;
+}
+.story.prose .tk-xbar__freq {
+  font-family: var(--sb-sans);
+  font-size: 0.8125rem;
+}
+
+/* ---------- Formats ------------------------------------------------------ */
+
+.tk-fmt {
+  display: grid;
+  gap: 1rem;
+}
+.story.prose .tk-fmt__text {
+  margin: 0;
+  font-family: var(--sb-mono);
+  font-size: 1rem;
+  line-height: 1.5;
+  color: var(--sb-ink);
+  overflow-wrap: anywhere;
+}
+.story.prose .tk-fmt__verdict {
+  margin: 0;
+  padding-left: 0.8rem;
+  border-left: 2px solid var(--sb-warn);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--sb-text);
+}
+.story.prose .tk-fmt__verdict.is-good {
+  border-left-color: var(--sb-accent);
+}
+.tk-fmt__verdict strong {
+  color: var(--sb-ink);
+}
+.tk-spell {
+  display: grid;
+  gap: 0.2rem;
+}
+
+/* ---------- Fixes -------------------------------------------------------- */
+
+.tk-fix {
+  display: grid;
+  gap: 1rem;
+}
+.story.prose .tk-fix__list {
+  display: grid;
+  gap: 0;
+  margin: 0;
+}
+.story.prose .tk-fix__list > div {
+  display: grid;
+  grid-template-columns: 9.5rem minmax(0, 1fr);
+  gap: 0.2rem 1rem;
+  padding: 0.7rem 0;
+  border-top: 1px solid var(--sb-rule);
+}
+.story.prose .tk-fix__list dt {
+  margin: 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--sb-muted);
+}
+.story.prose .tk-fix__list dd {
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--sb-text);
+}
+.tk-fix__list .is-good dt {
+  color: var(--sb-accent);
+}
+.tk-fix__list .is-cost dt {
+  color: var(--sb-warn);
+}
+@container (max-width: 480px) {
+  .story.prose .tk-fix__list > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---------- Read and write ----------------------------------------------- */
+
+.tk-rw {
+  display: grid;
+  gap: 1.3rem;
+}
+.tk-rw__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tk-rw__chip {
+  display: inline-grid;
+  place-items: center;
+  min-width: 34px;
+  height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--sb-rule-strong);
+  border-radius: 8px;
+  background: var(--sb-fill);
+  font-family: var(--sb-mono);
+  font-size: 1rem;
+  color: var(--sb-ink);
+}
+.tk-rw__chip.is-letter {
+  border-color: var(--sb-accent);
+  background: rgba(74, 222, 128, 0.1);
+}
+.story.prose .tk-rw__note {
+  margin: 0.55rem 0 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--sb-muted);
+}
+
+@container (min-width: 560px) {
+  .story.prose .tk-xbar {
+    grid-template-columns: 14rem minmax(0, 1fr) 4.2rem;
+    grid-template-areas: 'name track val' 'ex track val';
+    column-gap: 1rem;
+    align-items: center;
+  }
+  .tk-xbar__track {
+    margin-top: 0;
+    height: 22px;
+  }
+}
+
+@container (max-width: 400px) {
+  .tk-bar {
+    grid-template-columns: 5.6rem minmax(0, 1fr);
+  }
+  .story.prose .tk-piece {
+    min-width: 72px;
+    padding: 8px 9px;
+  }
+}
+
+@container (max-width: 440px) {
+  .tk-box {
+    gap: 0.5rem;
+  }
+  .story.prose .tk-box__label {
+    margin-bottom: 0.3rem;
+  }
+  .story.prose .tk-box__row.is-far {
+    display: none;
+  }
+  .tk-box__vec {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 3px;
+  }
+  .tk-box__cell {
+    min-height: 40px;
+    font-size: 0.75rem;
+    letter-spacing: -0.05em;
+  }
+  .tk-box__more {
+    display: none;
+  }
+  .story.prose .tk-box__read {
+    min-height: 2.9em;
+    margin-top: 0.35rem;
+  }
+  .tk-box__lost {
+    padding: 0.45rem 0.7rem;
+    gap: 0.2rem 0.6rem;
+    font-size: 0.8125rem;
+  }
+}
+
+.story.prose .tk-row--model .tk-fmt__verdict {
+  margin-top: 0.9rem;
+}

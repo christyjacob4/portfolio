@@ -1,32 +1,124 @@
 ---
 title: "Speculative Decoding - Making LLMs Think Faster"
 publishedAt: "2026-04-03"
-summary: "How speculative decoding breaks the autoregressive bottleneck by drafting cheap tokens and verifying them in parallel, achieving 2-3x speedups with mathematically identical output."
+summary: "A small, weaker model drafts five words, a large one checks them all at once, and the output is exactly what the large model would have written alone, only two to three times sooner. Predict, drag and click your way through why that is possible, and why the rule that makes it exact is so particular."
 image: "/blog/speculative-decoding/cover.jpg"
 published: true
+layout: story
 ---
 
-Every token an LLM generates requires a full forward pass through the entire model. A 70-billion parameter model. For one token. Then it does it again. And again. Hundreds or thousands of times, sequentially, to produce a single response.
+<p className="sb-lede">Put a weaker model in front of a better one.</p>
 
-In the [KV caching post](/blog/kv-caching), we fixed the quadratic blowup of recomputing keys and values. That was a necessary optimization. But even with a perfectly cached model, the fundamental bottleneck remains: **autoregressive generation is sequential**. The model cannot start producing token $t+1$ until token $t$ exists, because token $t+1$'s probability distribution depends on the entire preceding context including $t$.
+The large model’s answer does not change. Not a little, not on average: it says the same words with the same probabilities, and you can prove it. It just arrives two to three times sooner.
 
-This post is about a technique that breaks that bottleneck without changing the model, without retraining, and without any approximation. The output is **mathematically identical** to standard decoding. The technique is called **speculative decoding** (Leviathan et al., 2023; Chen et al., 2023), and it is one of the most elegant ideas in modern LLM inference.
+Here is one sentence being written both ways. The large model alone needs one full pass for every word. With a small model drafting ahead, the large model makes one pass for the whole round.
 
-## The Bottleneck: Why Inference is Memory-Bound
+<Figure
+  caption="The same four words, written two ways, on one clock. The timings are the ones used later in this post for a 70B model (40 ms a pass) and a 7B draft (4 ms a step)."
+>
+  <OpeningRace />
+</Figure>
 
-Let's revisit why generating tokens is slow. During the decode phase, at each step, the model:
+How can a worse model speed up a better one without changing what it says? **Two facts make it possible**, and the first is a surprise about what a GPU is doing while a large model writes a single word. This post assumes only that a language model gives a probability for every possible next token and writes one token at a time. It is called **speculative decoding** (Leviathan et al., 2023; Chen et al., 2023).
 
-1. Takes one token embedding as input
-2. Passes it through every layer (projections, attention, FFN)
-3. Produces logits over the vocabulary
-4. Samples or selects one token
-5. Repeats
+<Diagnostic>
+  <Choice
+    id="d1-positions"
+    skill="round"
+    prompt="A model has a 20-token prompt in hand. In one forward pass, for which positions can it give next-token probabilities?"
+    choices={[
+      { label: "Only the last one" },
+      { label: "Every one of the 20", correct: true },
+      { label: "None until it has written a token" },
+    ]}
+  />
+  <Choice
+    id="d2-memory"
+    skill="waiting"
+    folds={["a-gpu-mostly-waiting"]}
+    prompt="A 70B model is writing one token. What mostly limits how fast the pass goes?"
+    choices={[
+      { label: "The arithmetic" },
+      { label: "Moving data between GPUs over the network" },
+      { label: "Reading the weights out of memory", correct: true },
+    ]}
+  />
+  <Choice
+    id="d3-ratio"
+    skill="accept"
+    folds={["the-rule"]}
+    prompt="The small model gave token X a probability of 0.9. The large model gives it 0.6. Should X always be kept?"
+    choices={[
+      { label: "Yes, 0.6 is still likely enough" },
+      { label: "No: keep it with probability 0.6 ÷ 0.9", correct: true },
+      { label: "Never, the models disagree" },
+    ]}
+  />
+  <Choice
+    id="d4-allfive"
+    skill="tokens"
+    folds={["how-many-per-round"]}
+    prompt="Each drafted token is accepted 80% of the time, and five are drafted. What is the chance all five are accepted?"
+    choices={[
+      { label: "About 33%", correct: true },
+      { label: "80%" },
+      { label: "About 16%" },
+    ]}
+  />
+</Diagnostic>
 
-For a model like Llama 2 70B, each forward pass involves loading roughly 140 GB of model weights from GPU memory (HBM) into the compute units. But the actual arithmetic -- a matrix-vector multiply for each weight matrix -- is tiny. The compute-to-memory ratio is abysmal.
+<Act id="a-gpu-mostly-waiting" n={1} title="A GPU that is mostly waiting" skill="waiting" recap="Writing one token with a large model means reading every weight out of memory, and the arithmetic on them takes under 1% as long (an estimate: about 70 ms of reading against 0.45 ms of sums for a 70B model on an A100). Because the reading is the cost, a pass over several positions takes about as long as a pass over one, until the arithmetic catches up at roughly 150 positions.">
 
-This is what it means to be **memory-bound**: the GPU spends most of its time waiting for data to arrive from memory, not performing calculations. The arithmetic intensity (FLOPs per byte loaded) during single-token decode is far below what the hardware can handle.
+Every token a large model writes needs a full forward pass through the whole network. For a 70-billion-parameter model that means reading about 140 GB of weights out of the GPU’s memory, for one token, and then doing it all again for the next. Hundreds of times to write one answer.
 
-Here are the numbers for Llama 2 70B on an A100-80GB:
+The arithmetic on those weights is small by comparison. Before you look at the numbers, guess.
+
+<Choice
+  id="a1-busy"
+  skill="waiting"
+  prompt="A 70B model writes one token on a GPU built for this. For how much of that time are the GPU’s arithmetic units actually busy?"
+  choices={[
+    { label: "About half of it", narrower: "Half would mean reading and arithmetic take equal time. Each token needs two operations per weight, but 140 GB of weights has to travel for them. Which of those two jobs sounds bigger?" },
+    { label: "About a fifth of it", narrower: "Work it out the way the figure below does: how long to read 140 GB at 2 TB per second, and how long to do 140 billion operations at 312 trillion per second?" },
+    { label: "Well under 1% of it", correct: true },
+  ]}
+>
+
+Under 1%. The estimate below gives 0.6%. The GPU spends the rest of the pass waiting for weights to arrive.
+
+</Choice>
+
+Here is the arithmetic, for one A100 GPU and a 70B model stored in 16-bit numbers. This is a back-of-envelope estimate, so treat the exact figures as rough. Slide the number of positions the pass handles.
+
+<Figure
+  width="wide"
+  caption="One forward pass of a 70B model on an A100 (about 2 TB/s of memory bandwidth, 312 trillion operations per second). The pass takes as long as the slower of the two bars. Drag the number of positions."
+  invite="Drag the number of positions"
+>
+  <StepTimeBar />
+</Figure>
+
+At one position, 70 ms of reading against 0.45 ms of sums: the GPU is **memory-bound**, meaning the memory, not the arithmetic, sets the speed. Now slide to six positions and back. The pass does not get longer.
+
+<Choice
+  id="a1-six"
+  kind="explain"
+  skill="waiting"
+  prompt="The weights are being read out of memory anyway. What does it cost to have them handle six positions instead of one?"
+  choices={[
+    { label: "Almost nothing extra: the same weights serve all six", correct: true },
+    { label: "About six times as long, since there is six times the work", narrower: "Six times the arithmetic is 6 × 0.45 ms. Compare that with the 70 ms the reading takes. Which one sets the time?" },
+    { label: "Twice as long: once to read, once to compute", narrower: "Reading and computing overlap: while some weights are being used, the next are arriving. Does the pass take the sum of the two, or the larger?" },
+  ]}
+>
+
+Reading is the cost, and it is paid once per pass however many positions use the weights. Six positions means six small sums on each weight as it goes by, which is 2.7 ms of arithmetic hidden inside 70 ms of reading.
+
+</Choice>
+
+That is the first fact, and you already met it in the diagnostic: **a pass over many positions costs about the same as a pass over one.** It is also why training can score every position of a sentence at once. A model with a 20-token prompt in hand gets next-token probabilities for all 20 positions from one pass, and that is exactly what a checker needs.
+
+<Deep label="The decode-step estimate in Python" open>
 
 ```python
 # Llama 2 70B decode step analysis
@@ -43,216 +135,505 @@ time_compute = 2 * 70e9 / compute_flops         # ~0.45 ms
 utilization = time_compute / time_memory         # 0.6%
 ```
 
-The GPU's compute units are utilized at **less than 1%** during autoregressive generation. This is why generating 100 tokens takes roughly the same wall-clock time whether you generate them one at a time or verify all 100 in a single batch. The forward pass is dominated by weight loading, and you load the same weights regardless of how many tokens you process.
+These are estimates: they ignore the attention over the cache, the activations and any communication between GPUs. The estimate above is for a single A100. The later examples use assumed round numbers: 40 ms for one large pass and 4 ms for one draft step.
+
+</Deep>
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="waiting"
+  claim="Checking 1,000 tokens in one pass costs the same as checking one."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the weights are read once, so the cost never changes whatever the number of tokens", narrower: "Slide the figure to 300 positions. What happens to the arithmetic bar, and which bar sets the time now?" },
+    { label: "Only up to a point: around 150 positions the arithmetic takes over", correct: true },
+    { label: "The pass grows with every extra token from the first one", narrower: "Slide the figure from 1 to 6 positions and look at the pass time. Did it change?" },
+  ]}
+>
 
-This is the key insight that makes speculative decoding possible:
+Each position costs 0.45 ms of arithmetic. At 156 positions that adds up to the 70 ms of reading, and beyond that the arithmetic is the limit. Checking a handful of tokens is free. Checking a thousand is not. Keep that crossover in mind: it comes back in Act 8.
 
-> **Verification is (nearly) free.** Processing $K$ tokens in one forward pass costs almost the same as processing 1 token, because the bottleneck is loading weights, not computing with them.
+</Choice>
 
-## The Core Idea: Draft Then Verify
+<p className="sb-next">If checking six tokens costs the same as writing one, what could we put in front of the checker to give it six tokens to check?</p>
 
-Speculative decoding exploits this asymmetry with a beautifully simple two-phase approach:
+</Act>
 
-**Phase 1 -- Draft:** A small, fast "draft" model generates $K$ candidate tokens autoregressively. Because it's small (say, 1B parameters vs 70B), it runs 10-50x faster per token.
+<Act id="guess-then-check" n={2} title="Guess, then check" skill="round" recap="A small draft model writes K tokens one after another. The large model scores all K positions in one pass, then the tokens are checked from the left. Everything before the first rejection is kept, the rejected token is replaced by one from the large model, and the tokens after it are thrown away. A round always yields at least one token, and K + 1 if every draft is accepted.">
 
-**Phase 2 -- Verify:** The large "target" model processes all $K$ candidate tokens in a single forward pass. It computes the target probability for each token position and decides whether to accept or reject each draft.
+Now put the free checking to work. A small, fast **draft model** guesses the next several tokens. Then the large **target model** scores all of them in one pass.
 
-If all $K$ tokens are accepted, we've generated $K$ tokens for the cost of $K$ cheap draft steps plus one expensive target step -- instead of $K$ expensive target steps. If some are rejected, we still make progress: we keep all tokens up to the first rejection and sample a correction from the target model.
+Here is a round on our running sentence. The context so far is *The quick brown fox*, and the draft model has written five tokens, with its confidence in each. Where do you think the first one will be rejected?
+
+<Pick
+  id="a2-first"
+  skill="round"
+  prompt="The large model is about to check these five tokens from the left. Which one do you expect to be the first it disagrees with?"
+  figure={<DraftGuess />}
+  answer="3"
+  answerText="*sleepy*, the token the draft was least sure of (50%). A draft is likeliest to differ from the large model where it is least confident. You will see the numbers in a moment."
+  narrowers={{
+    "0": "The draft was 65% sure of *jumps*, but that is not its lowest confidence. Which drafted token is it least sure of?",
+    "1": "The draft gave *over* 70%. Look for the token it was least sure of.",
+    "2": "*the* got 90% from the draft, the highest of all. Which one has the lowest?",
+    "4": "*dog* has 80%, and anyway a token can only be rejected after the ones before it were checked. Which earlier token has the lowest confidence?",
+  }}
+  hint="Click a token."
+/>
+
+<Steps
+  figure={<RoundTrace />}
+  caption="One round, step by step. q is the draft model’s probability for the token it wrote, p is the large model’s probability for the same token in the same place. Timings are assumed round numbers: 4 ms per draft step, 40 ms per large pass."
+  illustrative="The probabilities and the random draws are made up for this one round."
+>
+<Step>
 
-<div className="not-prose my-8">
-  <SpeculativeDecodingDemo />
-</div>
+**The draft writes.** The small model produces five tokens one after another, 4 ms each: *jumps over the sleepy dog*, 20 ms in all. It is cheap, but it can only go one token at a time.
 
-Let's trace through a concrete example. Suppose we're generating the sentence "The quick brown fox jumps over" with $K = 4$:
-
-**Standard decoding (4 target forward passes):**
-1. Target model: context = "The" → generates "quick" (40ms)
-2. Target model: context = "The quick" → generates "brown" (40ms)
-3. Target model: context = "The quick brown" → generates "fox" (40ms)
-4. Target model: context = "The quick brown fox" → generates "jumps" (40ms)
-5. Total: **160ms for 4 tokens**
-
-**Speculative decoding (K=4 draft steps + 1 target verification):**
-1. Draft model generates 4 candidates: "quick", "brown", "fox", "jumped" (4 × 2ms = 8ms)
-2. Target model verifies all 4 in one pass (40ms)
-3. First 3 accepted, "jumped" rejected → sample correction "jumps"
-4. Total: **48ms for 4 tokens** (3.3x speedup!)
-
-The draft model got 3 out of 4 right. We accepted those, rejected the wrong one, and sampled the correct token from the target model as a bonus. We got 4 tokens for the price of 48ms instead of 160ms.
-
-## The Math: Modified Rejection Sampling
-
-The magic of speculative decoding is not just that it's fast -- it's that the output distribution is **exactly identical** to standard decoding from the target model. Not approximately. Exactly. Let's see why.
-
-### Setup
-
-Let $p(x | x_{<t})$ be the target model's distribution at position $t$, and $q(x | x_{<t})$ be the draft model's distribution. For brevity, I'll write $p(x)$ and $q(x)$.
-
-The draft model samples a token $x \sim q$. We want to decide whether to accept this sample as if it came from $p$.
-
-### The Acceptance Rule
-
-For each draft token $x$, compute:
-
-<div className="math-display">
-
-$$\text{Accept with probability} \quad \min\left(1, \frac{p(x)}{q(x)}\right)$$
-
-</div>
-
-This means:
-
-- **If $p(x) \geq q(x)$:** Always accept. The draft model assigned *less* probability to this token than the target would, so the draft is "under-confident" here. Accepting always is fine.
-- **If $p(x) < q(x)$:** Accept with probability $\frac{p(x)}{q(x)} < 1$. The draft model is "over-confident" about this token relative to the target. We randomly reject it to correct the bias.
-
-This is a form of **rejection sampling**, a classic technique in statistics for sampling from a target distribution using proposals from an easier distribution.
-
-<div className="not-prose my-8">
-  <AcceptanceRate />
-</div>
-
-### What Happens on Rejection?
-
-When we reject a draft token at position $i$, we discard tokens $i, i+1, \ldots, K$ (all remaining drafts after the rejection point) and sample a single token from the **recovery distribution**:
-
-<div className="math-display">
-
-$$p'(x) = \frac{\max(0, \; p(x) - q(x))}{\sum_{x'} \max(0, \; p(x') - q(x'))}$$
-
-</div>
-
-This is the normalized "residual" distribution: it contains exactly the probability mass that the draft model *under-represented*. Tokens where $p(x) > q(x)$ get positive mass; tokens where $p(x) \leq q(x)$ get zero mass.
-
-The recovery distribution ensures we fill in exactly the probability that rejection sampling "missed." Together, the accept + recovery process produces samples from the exact target distribution $p$.
-
-### Working Through an Example
-
-Let's say the vocabulary is `{A, B, C}` and the distributions at some position are:
-
-| Token | $p(x)$ (target) | $q(x)$ (draft) | Accept prob | $\max(0, p-q)$ |
-|-------|:-------:|:-------:|:-----------:|:-----------:|
-| A     | 0.5     | 0.3     | 1.0         | 0.2         |
-| B     | 0.3     | 0.5     | 0.6         | 0.0         |
-| C     | 0.2     | 0.2     | 1.0         | 0.0         |
-
-Suppose the draft samples **B** ($q(B) = 0.5$). The acceptance probability is $\min(1, 0.3/0.5) = 0.6$.
-
-- With probability 0.6: Accept B.
-- With probability 0.4: Reject B and sample from $p'$.
-
-The recovery distribution $p'$ is:
-
-<div className="math-display">
-
-$$p'(A) = \frac{0.2}{0.2} = 1.0, \quad p'(B) = 0, \quad p'(C) = 0$$
-
-</div>
-
-If we reject B, we always sample A. This makes sense: the draft over-represents B and under-represents A, so when we reject, we correct by sampling A.
-
-Let's verify the overall probability of producing each token:
-
-<div className="math-display">
-
-$$\Pr[\text{output} = A] = q(A) \cdot 1 + q(B) \cdot 0.4 \cdot 1.0 + q(C) \cdot 1 \cdot 0 \quad \text{[wait, this needs more care]}$$
-
-</div>
-
-Actually, let me be more careful. For a single position, the probability of outputting token $x$ is:
-
-<div className="math-display">
-
-$$\Pr[\text{output} = x] = \underbrace{q(x) \cdot \min\left(1, \frac{p(x)}{q(x)}\right)}_{\text{accept draft } x} + \underbrace{\sum_{x' \neq x} q(x') \cdot \left(1 - \min\left(1, \frac{p(x')}{q(x')}\right)\right) \cdot p'(x)}_{\text{reject some } x', \text{then sample } x \text{ from } p'}$$
-
-</div>
-
-For token A:
-- Accept A directly: $q(A) \cdot \min(1, p(A)/q(A)) = 0.3 \cdot 1.0 = 0.3$
-- Reject B, sample A from $p'$: $q(B) \cdot (1 - 0.6) \cdot 1.0 = 0.5 \cdot 0.4 \cdot 1.0 = 0.2$
-- Reject C, sample A from $p'$: $q(C) \cdot (1 - 1.0) \cdot p'(A) = 0$
-- Total: $0.3 + 0.2 = 0.5 = p(A)$ ✓
-
-For token B:
-- Accept B directly: $q(B) \cdot \min(1, p(B)/q(B)) = 0.5 \cdot 0.6 = 0.3$
-- Sample B from $p'$: $p'(B) = 0$, so no contribution
-- Total: $0.3 = p(B)$ ✓
-
-For token C:
-- Accept C directly: $q(C) \cdot \min(1, p(C)/q(C)) = 0.2 \cdot 1.0 = 0.2$
-- Sample C from $p'$: $p'(C) = 0$, so no contribution
-- Total: $0.2 = p(C)$ ✓
-
-The output distribution matches the target exactly. This is not a coincidence -- it's a mathematical guarantee.
-
-## Why It's Lossless: The Proof
-
-Let's prove this in general. For any token $x$ in the vocabulary:
-
-<div className="math-display">
-
-$$\Pr[\text{output} = x] = q(x) \cdot \min\left(1, \frac{p(x)}{q(x)}\right) + p'(x) \cdot \sum_{x'} q(x') \cdot \max\left(0, 1 - \frac{p(x')}{q(x')}\right)$$
-
-</div>
-
-**Case 1:** $p(x) \leq q(x)$ (draft is over-confident)
-
-The first term gives $q(x) \cdot \frac{p(x)}{q(x)} = p(x)$.
-
-Since $p(x) \leq q(x)$, we have $p'(x) = \max(0, p(x) - q(x)) / Z = 0$.
-
-So $\Pr[\text{output} = x] = p(x) + 0 = p(x)$. ✓
-
-**Case 2:** $p(x) > q(x)$ (draft is under-confident)
-
-The first term gives $q(x) \cdot 1 = q(x)$.
-
-For the second term, we need $p'(x) = (p(x) - q(x)) / Z$ where $Z = \sum_{x'} \max(0, p(x') - q(x'))$.
-
-The total rejection probability is:
-
-<div className="math-display">
-
-$$\sum_{x'} q(x') \cdot \max\left(0, 1 - \frac{p(x')}{q(x')}\right) = \sum_{x': q(x') > p(x')} (q(x') - p(x'))$$
-
-</div>
-
-Now, since $\sum p(x') = \sum q(x') = 1$:
-
-<div className="math-display">
-
-$$\sum_{x': q(x') > p(x')} (q(x') - p(x')) = \sum_{x': p(x') > q(x')} (p(x') - q(x')) = Z$$
-
-</div>
-
-(The total surplus where $q > p$ must equal the total deficit where $p > q$, because both distributions sum to 1.)
-
-So the second term becomes $\frac{p(x) - q(x)}{Z} \cdot Z = p(x) - q(x)$.
-
-Total: $q(x) + (p(x) - q(x)) = p(x)$. ✓
-
-**Both cases yield $p(x)$.** The output distribution is exactly the target distribution, regardless of how good or bad the draft model is. A bad draft model just means more rejections (slower speed), not different output.
-
-## Expected Speedup: How Many Tokens Per Step?
-
-The expected number of accepted tokens depends on the acceptance rate. Define $\alpha_i$ as the acceptance probability of the $i$-th draft token (which depends on how aligned $p$ and $q$ are at that position).
-
-For simplicity, assume a constant acceptance rate $\alpha$ across positions. The probability that the first $i$ tokens are all accepted is $\alpha^i$. The expected number of accepted tokens per speculation step is:
-
-<div className="math-display">
-
-$$\mathbb{E}[\text{accepted tokens}] = \sum_{i=1}^{K} \alpha^i = \frac{\alpha(1 - \alpha^K)}{1 - \alpha}$$
-
-</div>
-
-Plus the bonus token (either the $(K+1)$-th from the target when all are accepted, or the recovery token when one is rejected):
-
-<div className="math-display">
-
-$$\mathbb{E}[\text{total tokens per step}] = \frac{\alpha(1 - \alpha^K)}{1 - \alpha} + 1$$
-
-</div>
-
-Let's compute this for various acceptance rates with $K = 5$:
+</Step>
+<Step>
+
+**The large model scores.** In one pass, 40 ms, the large model gives its own probability *p* for the token at each of the five positions. (The same pass also scores a sixth position after the last draft token, which we will need in a moment.) This works because it was fed all five tokens at once and a pass gives probabilities at every position.
+
+</Step>
+<Step>
+
+**Check from the left.** Take each draft token in turn. For now, read the verdicts as given: the next act is about the rule behind them. *jumps*, *over* and *the* are kept.
+
+</Step>
+<Step>
+
+**First disagreement.** The fourth token, *sleepy*, is rejected. The draft liked it more than the large model did (0.50 against 0.30). The fifth token, *dog*, is thrown away without being judged, even though it would have been fine on its own.
+
+</Step>
+<Step>
+
+**A correction.** The rejected spot is not left empty: one token is drawn from the large model to fill it, here *lazy*. The round produced four tokens, *jumps over the lazy*, in 60 ms. The large model alone needs 160 ms for the same four.
+
+</Step>
+</Steps>
+
+<Choice
+  id="a2-dropped"
+  kind="explain"
+  skill="round"
+  prompt="The fifth token, *dog*, would have been accepted on its own: the large model gave it 0.85. Why is it thrown away?"
+  choices={[
+    { label: "Only one token can be kept once a rejection has happened", narrower: "Three tokens were kept before the rejection. Is *dog* being dropped because of a limit on how many tokens a round may keep?" },
+    { label: "The large model’s 0.85 is too low for it to be kept", narrower: "0.85 is higher than the draft’s own 0.80. Is it the number that sinks *dog*, or something about what came before it?" },
+    { label: "It was written to follow *sleepy*, which has now been replaced", correct: true },
+  ]}
+>
+
+*Dog* was a guess about what follows *the sleepy*. The sentence now reads *the lazy*, a different context, so the large model’s 0.85 no longer applies. Everything after the first rejection was written for a sentence that no longer exists.
+
+</Choice>
+
+<NumberAnswer
+  id="a2-bonus"
+  skill="round"
+  kind="apply"
+  prompt="Suppose all five draft tokens had been kept. The pass also scored a sixth position, after the last draft token. How many tokens would the round produce?"
+  answer={6}
+  unit="tokens"
+  label="Tokens in the round"
+  hints={{
+    "5": "That is the five drafts. The large model scored one more position, after the fifth token, and it can draw a token from it. Count that one too.",
+    "1": "That is what the large model writes alone. With five drafts kept, how many tokens are already on the page?",
+  }}
+  narrower="Count the five kept draft tokens, then the extra position the large model scored beyond them."
+>
+
+Six: five drafts and a free sixth token from the large model’s scoring of the last position. So a round yields at least 1 token (a rejection at the first position still brings its correction) and at most K + 1.
+
+</NumberAnswer>
+
+<p className="sb-next">“Kept if the large model agrees” needs a precise meaning. The obvious one is wrong.</p>
+
+</Act>
+
+<Act id="the-rule" n={3} title="The rule" skill="accept" recap="A drafted token x is kept with probability min(1, p/q), where p and q are the large and small models’ probabilities for it. If the large model likes it at least as much (p ≥ q) it is always kept. Otherwise it is kept with probability p/q. Over all tokens, a proposal is kept with probability equal to the overlap of the two charts. The obvious rule, keep the token only if it is the large model’s top choice, gives the wrong output when sampling.">
+
+The obvious rule is to keep a drafted token when it is the one the large model would have picked. Here is a version of it, stated as a claim.
+
+<Choice
+  id="a3-flaw"
+  kind="flaw"
+  skill="accept"
+  claim="Keep a drafted token if it is the large model’s most likely token here. If it is not, write the large model’s most likely token instead. The output is always what the large model prefers."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the output is always the large model’s favourite token", narrower: "A model that samples gives its second choice real probability. If the large model says one token 50% of the time and another 30% of the time, how often does this rule write the 30% one?" },
+    { label: "It can never write the 30% token, which the large model does say", correct: true },
+    { label: "It is too slow, because the large model has to run twice per token", narrower: "The large model runs once per round either way. Is the problem the time the rule takes, or what it writes?" },
+  ]}
+>
+
+The rule collapses every position onto one token. The large model, when sampling, would say *lazy* half the time, *sleepy* 30% of the time and *old* 20% of the time. This rule says *lazy* every time.
+
+</Choice>
+
+<Figure
+  caption="Three tokens at the fourth position of our sentence. Blue: what the large model says (probabilities of 0.5, 0.3 and 0.2). Red: what the top-token rule writes."
+  illustrative="Made-up probabilities for this example."
+>
+  <GreedyFlaw />
+</Figure>
+
+The top-token rule is correct in one case: when the large model is asked for its single best token every time, which is called temperature 0. We come back to that at the end. When the model **samples**, drawing tokens in proportion to their probabilities, the output must keep that spread, and the rule has to protect it.
+
+The rule that does is this. Let *q* be the draft model’s probability for the token it proposed, and *p* the large model’s for the same token. **Keep it with probability `min(1, p / q)`.**
+
+- If *p* is at least *q*, the large model likes the token at least as much as the draft did. Always keep it.
+- If *p* is less than *q*, the draft over-rates the token. Keep it with probability *p*/*q*, which is less than 1.
+
+<Pick
+  id="a3-which"
+  skill="accept"
+  kind="apply"
+  prompt="The draft proposes one of these three tokens. Click the one the large model can reject."
+  figure={<RuleBars showAccept={false} />}
+  answer="1"
+  answerText="*sleepy*. Its p (0.30) is less than its q (0.50), so the draft over-rates it. *Lazy* has p above q, and *old* has p equal to q, so both are always kept when proposed."
+  narrowers={{
+    "0": "*lazy* has p = 0.50 and q = 0.30. Is p smaller than q there?",
+    "2": "*old* has p = 0.20 and q = 0.20. Is p smaller than q there, or equal?",
+  }}
+  hint="Click a token."
+/>
+
+<NumberAnswer
+  id="a3-prob"
+  skill="accept"
+  kind="apply"
+  prompt="The draft proposed *sleepy*: q = 0.50, p = 0.30. What is the probability that it is kept?"
+  answer={0.6}
+  tolerance={0.005}
+  label="Probability kept"
+  hints={{
+    "0.3": "That is p on its own. The rule divides it by q.",
+    "0.5": "That is q. The rule is min(1, p ÷ q).",
+    "0.2": "That is q minus p. The rule divides p by q.",
+    "1.67": "That is q ÷ p, the wrong way round. A probability cannot be more than 1.",
+  }}
+  narrower="Divide the large model’s probability by the draft’s: p ÷ q."
+>
+
+0.30 ÷ 0.50 = 0.6. With probability 0.4 *sleepy* is rejected. That is exactly what happened in the round of Act 2: *sleepy* was rejected, and the draw there (0.74) landed above 0.6.
+
+</NumberAnswer>
+
+<NumberAnswer
+  id="a3-overall"
+  skill="accept"
+  kind="apply"
+  prompt="The draft picks its token at random from its own probabilities (0.30, 0.50, 0.20). Over all three tokens, how often is its proposal kept?"
+  answer={0.8}
+  tolerance={0.005}
+  label="Probability kept"
+  hints={{
+    "0.6": "That is the chance for *sleepy* alone. Weigh each token by how often the draft proposes it: *lazy* 0.30, *sleepy* 0.50, *old* 0.20.",
+    "1": "Is every proposal always kept? *Sleepy* is proposed half the time and kept only 60% of the time.",
+  }}
+  narrower="Multiply each token’s chance of being proposed by its chance of being kept, then add the three."
+>
+
+0.30 × 1 + 0.50 × 0.6 + 0.20 × 1 = 0.8. It is also the overlap of the two charts: add up the smaller of *p* and *q* for each token (0.30 + 0.30 + 0.20). This 0.8 is the acceptance rate, called α. A draft that matches the large model better has more overlap and a higher α.
+
+</NumberAnswer>
+
+<Figure
+  caption="Probabilities and acceptance for each token. Switch the draft model: the closer its chart is to the large model’s, the bigger the kept share at the bottom."
+  illustrative="All the probabilities are made up for this position."
+  invite="Switch the draft model"
+>
+  <RuleBars adjustable />
+</Figure>
+
+<Choice
+  id="a3-sure"
+  kind="sure"
+  skill="accept"
+  claim="A token the draft model under-rates, like *lazy* (draft 0.30, large model 0.50), gets penalised by the rule."
+  prompt="Is that right?"
+  choices={[
+    { label: "No: it is always kept when proposed, just proposed too rarely", correct: true },
+    { label: "Yes: it is the token where the two models differ most", narrower: "When the draft proposes *lazy*, what is its chance of being kept? Look at p ÷ q." },
+    { label: "No: the rule treats all three tokens in the same way", narrower: "Does the rule treat *lazy* (p above q) the same as *sleepy* (p below q)? Compare their chances of being kept." },
+  ]}
+>
+
+When the draft proposes *lazy* it is always kept, so the rule does not push it down. But the draft proposes *lazy* only 30% of the time, while the large model says it 50% of the time. The shortfall of 0.20 has to be paid back some other way. That is the next act.
+
+</Choice>
+
+<Deep label="The acceptance rule, in symbols" kind="maths">
+
+For a drafted token $x$ with draft probability $q(x)$ and target probability $p(x)$:
+
+$$
+\text{keep } x \text{ with probability } \min\left(1, \frac{p(x)}{q(x)}\right)
+$$
+
+This is a form of **rejection sampling**, an old statistical technique for sampling from one distribution using proposals from an easier one. The chance that a proposal is kept at all is
+
+$$
+\alpha = \sum_x q(x) \min\left(1, \frac{p(x)}{q(x)}\right) = \sum_x \min\big(p(x), q(x)\big)
+$$
+
+which is the overlap of the two charts.
+
+</Deep>
+
+<p className="sb-next">When a token is rejected, something has to be written in its place. What should it be?</p>
+
+</Act>
+
+<Act id="paying-back-the-difference" n={4} title="Paying back the difference" skill="exact" recap="After a rejection, draw from the leftover distribution: for each token take max(0, p − q), the extra the large model wanted over what the draft offered, then rescale to add up to 1. The kept tokens and the leftover draws together give each token exactly the large model’s probability p, whatever the draft is. A worse draft only means more rejections, not a different output.">
+
+A rejection means the draft had too much of one token. The draft over-produces *sleepy* and under-produces *lazy*. Whatever is written after a rejection should help put that right.
+
+<Choice
+  id="a4-draw"
+  skill="exact"
+  prompt="After *sleepy* is rejected, which token should be drawn in its place to make the final output match the large model?"
+  choices={[
+    { label: "One drawn from the large model’s probabilities p, as usual", narrower: "Try the total for *sleepy*: it is kept 0.30 of the time on its own, and then it can be drawn again after rejections of itself. Would its total stay at 0.30 or go above it?" },
+    { label: "Always the large model’s single most likely token", narrower: "That is the rule from the start of the last act. What happens to *sleepy* and *old* if the fix-up always writes *lazy*?" },
+    { label: "One drawn from tokens the draft offered too little of", correct: true },
+  ]}
+>
+
+The draft already over-supplies *sleepy*, so *sleepy* should not be drawn again. *Lazy* is under-supplied, so it should get the extra. In general the rule is to draw only from tokens where the large model wanted more than the draft offered.
+
+</Choice>
+
+That set of tokens is called the **leftover**. Build it in four steps.
+
+<Steps
+  figure={<LeftoverBuilder />}
+  caption="Building the leftover distribution for the fourth position, step by step."
+  illustrative="Made-up probabilities for this example."
+>
+<Step>
+
+**Both distributions.** The large model’s *p* and the draft’s *q* for each token. Each column adds up to 1.
+
+</Step>
+<Step>
+
+**Subtract.** For each token, *p* minus *q*: how much more the large model wanted it than the draft offered. *Lazy* is +0.20 and *sleepy* is −0.20. The surplus and the shortfall must match, because both columns add up to 1.
+
+</Step>
+<Step>
+
+**Keep the positives.** A negative number means the draft already gave the token too much. It gets nothing in the fix-up, so it is set to 0. Here only *lazy* is left, with 0.20.
+
+</Step>
+<Step>
+
+**Rescale.** The kept numbers add up to 0.20, not 1, so divide each by 0.20. Now *lazy* has probability 1.00. After *sleepy* is rejected, here, the replacement is always *lazy*, as it was in our round.
+
+</Step>
+</Steps>
+
+Do the same on numbers where more than one token is left over.
+
+<Figure
+  caption="Different probabilities for three tokens, A, B and C. The large model wants more of A and B than the draft offered. The last column is yours to fill in."
+  illustrative="Made-up probabilities for the exercise."
+>
+  <LeftoverBuilder set="apply" blankId="a4-apply" />
+</Figure>
+
+<NumberAnswer
+  id="a4-apply"
+  skill="exact"
+  kind="apply"
+  prompt="Using the table above, what is the leftover probability of token A?"
+  answer={0.75}
+  tolerance={0.005}
+  label="Leftover for A"
+  hints={{
+    "0.3": "0.30 is A’s p − q, but the leftover is rescaled so the kept numbers add up to 1. What do 0.30 and 0.10 add up to?",
+    "0.5": "That is p for A. The leftover starts from p − q, keeps the positive ones, and divides by their total.",
+    "0.1": "That is B’s kept number, not A’s. A’s is p − q = 0.30, divided by the total of the kept numbers.",
+  }}
+  narrower="Keep only the positive p − q (A: 0.30, B: 0.10, C is negative so it is 0). Divide A’s by the total of the kept ones."
+>
+
+The kept numbers are 0.30 (A), 0.10 (B) and 0 (C). They add up to 0.40. A gets 0.30 ÷ 0.40 = 0.75, B gets 0.25, and C, which the draft already over-supplies, gets nothing.
+
+</NumberAnswer>
+
+Now the check that matters. Take any token and ask how it can come out of a round. There are exactly two ways: the draft proposes it and it is kept, or something is rejected and the token is drawn from the leftover. Stack those two pieces and see what the total is.
+
+<Figure
+  width="wide"
+  caption="Each token’s final probability as two pieces. The blue tick is the large model’s p. With the leftover, the pieces always stack to the tick, for every draft. Switch to plain p and watch the totals miss."
+  illustrative="All the probabilities are made up for this position."
+  invite="Switch the draft, then the fix-up"
+>
+  <Bookkeeping />
+</Figure>
+
+For *sleepy* with the example draft: it is proposed 50% of the time and kept 60% of the time, giving 0.30. It cannot be drawn from the leftover, because its leftover is 0. Total 0.30, which is *p*. For *lazy*: kept when proposed gives 0.30, and the rejections (0.20 of all rounds) draw *lazy* every time, giving 0.20. Total 0.50. Again *p*.
+
+<Choice
+  id="a4-plain"
+  kind="flaw"
+  skill="exact"
+  claim="After a rejection, just draw a fresh token from the large model’s own probabilities p. It is simpler, and just as exact."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "It re-draws tokens the draft already over-supplies", correct: true },
+    { label: "Nothing: tokens drawn from p come out distributed as p, so the total is p", narrower: "The drawn tokens are only part of the total. Tokens that survive the check already contribute, and they favour the tokens the draft likes. Look at *sleepy* in the figure above with plain p: does its total match the tick?" },
+    { label: "It needs a second large-model pass to draw each token", narrower: "The large model’s p for every position is already in hand from the single check pass. Is the problem the cost of the draw, or which tokens it favours?" },
+  ]}
+>
+
+With the example draft and plain *p*, *sleepy* comes out 0.36 of the time, not 0.30: it is kept 0.30 of the time and then drawn again 0.06 of the time after other rejections. The leftover leaves a token out of the fix-up exactly when the draft already has too much of it.
+
+</Choice>
+
+Those are the totals worked out by hand. The next figure runs the real rule thousands of times and counts what comes out, so you can see the guarantee rather than take it on trust.
+
+<Figure
+  width="wide"
+  caption="Draw many positions with the acceptance rule and count which token is written. Blue is the large model, amber is the draft alone, green is what the method wrote. Try each draft, then switch the fix-up to plain p."
+  illustrative="Computed live with a seeded random-number generator. The counts differ a little from the exact figures, which is ordinary sampling noise."
+  invite="Draw 10,000 times"
+>
+  <ExactnessLab />
+</Figure>
+
+Whatever draft you pick, the green bars settle on the blue ticks and not on the amber bars. Even the poor draft, which mostly says *old*, produces the large model’s distribution: it only gets rejected much more often. **A bad draft costs speed, never accuracy.** That is the sense in which the output is exact.
+
+<Choice
+  id="a4-never"
+  role="callback"
+  skill="accept"
+  kind="apply"
+  prompt="Which tokens can never be drawn from the leftover?"
+  choices={[
+    { label: "Tokens where the large model’s p is below 0.5", narrower: "The leftover depends on the gap p − q, not on how big p is. Take *old* (p = 0.20, q = 0.20): its p is small. Is it the size of p or the sign of p − q that matters?" },
+    { label: "Tokens the draft offered at least enough of (q ≥ p)", correct: true },
+    { label: "Tokens the draft model never proposes", narrower: "A token the draft gave probability 0 would have p − q = p, which is positive. Does the leftover exclude it?" },
+  ]}
+>
+
+The leftover keeps only max(0, p − q), which is 0 whenever q is at least p. These are the tokens the draft over-rates: the acceptance rule already trims them by rejecting them sometimes, so the fix-up never offers them again.
+
+</Choice>
+
+<Deep label="Why it is exact: the proof" kind="maths">
+
+For any token $x$, the probability of ending a position with $x$ is the sum of the two pieces:
+
+$$
+\Pr[\text{output} = x] = q(x)\min\left(1,\frac{p(x)}{q(x)}\right) + p'(x)\sum_{x'} q(x')\max\left(0, 1-\frac{p(x')}{q(x')}\right)
+$$
+
+where the leftover is $p'(x) = \max(0, p(x)-q(x)) / Z$ with $Z = \sum_{x'} \max(0, p(x')-q(x'))$.
+
+**Case 1: $p(x) \le q(x)$.** The first piece is $q(x) \cdot p(x)/q(x) = p(x)$. The leftover $p'(x)$ is 0, so the second piece adds nothing. Total: $p(x)$.
+
+**Case 2: $p(x) > q(x)$.** The first piece is $q(x)$. The total rejection probability is $\sum_{x': q(x') > p(x')} (q(x') - p(x'))$. Both distributions add up to 1, so the surplus where $q > p$ equals the shortfall where $p > q$, which is $Z$. The second piece is therefore $\frac{p(x)-q(x)}{Z} \cdot Z = p(x) - q(x)$. Total: $q(x) + p(x) - q(x) = p(x)$.
+
+Either way the total is $p(x)$, whatever the draft $q$ is.
+
+Worked on the example, token by token: *lazy* gets $0.3 + 0.2 = 0.5$, *sleepy* gets $0.3$, *old* gets $0.2$.
+
+</Deep>
+
+<p className="sb-next">The output is now exact whatever the draft. So how many tokens does a round give, and how much does that speed things up?</p>
+
+</Act>
+
+<Act id="how-many-per-round" n={5} title="How many per round" skill="tokens" recap="If each draft token is accepted with probability α, the chance the first i are all accepted is α^i, so a round yields 1 + α + α² + … + α^K tokens on average. A round costs K draft steps plus one large pass, so the speed-up is tokens × T_target ÷ (K × T_draft + T_target). Raising K helps until the extra drafts are rarely used: the speed-up peaks and then falls.">
+
+Say each drafted token is accepted 80% of the time, the rate in our example. Tokens are checked from the left, so a token only counts if all the ones before it were accepted too.
+
+<Choice
+  id="a5-second"
+  skill="tokens"
+  prompt="What is the chance that the second drafted token ends up in the output?"
+  choices={[
+    { label: "80%, the same as the first", narrower: "The second token is judged only if the first was accepted. How likely is it that both are accepted?" },
+    { label: "96%, because it gets a second chance", narrower: "A token does not get a second chance: once the first one is rejected, the rest are thrown away. Does that make the second token more or less likely to count?" },
+    { label: "64%: the first must be accepted, then the second", correct: true },
+  ]}
+>
+
+0.8 × 0.8 = 0.64. The third counts with chance 0.8³ = 0.51, and so on: each token needs all the ones before it. The diagnostic’s five-in-a-row is 0.8⁵ = 0.33.
+
+</Choice>
+
+So the first *i* tokens all arrive with probability α<sup>i</sup>. Add the token the large model always supplies (the correction or the bonus) and a round gives, on average, 1 + α + α² + … + α<sup>K</sup> tokens.
+
+<Figure
+  caption="The chance that each token of a round arrives. The first bar is the token the large model always supplies. Each amber bar is α times the one before. The bars add up to the expected tokens per round."
+  invite="Drag α and K"
+>
+  <SurvivalBars />
+</Figure>
+
+<NumberAnswer
+  id="a5-sum"
+  skill="tokens"
+  kind="apply"
+  prompt="With α = 0.5 and K = 5 drafted tokens, how many tokens does a round give on average? (Add the series, including the first token.)"
+  answer={1.97}
+  tolerance={0.01}
+  label="Tokens per round"
+  hints={{
+    "0.97": "That is 0.5 + 0.25 + 0.125 + 0.0625 + 0.03125, the draft tokens only. The large model also supplies a token in every round.",
+    "2.5": "That is 5 × 0.5, which treats each token as independent. The second only counts if the first was accepted: use 0.5, 0.25, 0.125 and so on.",
+    "3": "Add the series: 1 + 0.5 + 0.25 + 0.125 + 0.0625 + 0.03125.",
+  }}
+  narrower="Add 1 (the large model’s own token) and then 0.5, 0.25, 0.125, 0.0625 and 0.03125."
+>
+
+1 + 0.5 + 0.25 + 0.125 + 0.0625 + 0.03125 = 1.97. A poor draft gets about two tokens from each round.
+
+</NumberAnswer>
+
+Tokens per round is half the story. A round also costs time: K draft steps plus one large pass. So
+
+$$
+\text{speed-up} = \frac{\text{tokens per round} \times T_{\text{target}}}{K \times T_{\text{draft}} + T_{\text{target}}}
+$$
+
+where T<sub>target</sub> is the large model’s time for one pass and T<sub>draft</sub> is the small model’s time for one step. Here is the whole calculation. Before you drag anything, predict.
+
+<Choice
+  id="a5-k"
+  skill="tokens"
+  prompt="Keep α at 0.8, with a 4 ms draft step and a 40 ms large pass. Raise K from 5 to 20. What happens to the speed-up?"
+  choices={[
+    { label: "It keeps growing: more drafts, more tokens", narrower: "Tokens per round cannot grow forever: with α = 0.8 they cannot pass 1 ÷ (1 − 0.8) = 5. What keeps growing with K regardless?" },
+    { label: "It peaks around K = 6, then falls", correct: true },
+    { label: "It levels off at a ceiling", narrower: "Tokens per round do level off. But each extra draft step still costs 4 ms. What happens to the speed-up when the tokens stop growing and the time keeps growing?" },
+  ]}
+>
+
+The tokens per round level off near 5 but the round keeps getting 4 ms longer for each extra draft token. At K = 5 the speed-up is 2.46, at K = 6 it peaks at 2.47, and at K = 20 it has fallen to 1.65. Drafting further than the draft can be trusted wastes time.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="The speed-up for every K from 1 to 20, with your settings. The green dot is your K; the amber ring is the best K. At the start, α = 0.8, 4 ms draft steps and 40 ms large passes give about 2.5×."
+  illustrative="Computed live from the formula above. The target time is fixed at 40 ms."
+  invite="Drag K, then α and the draft step"
+>
+  <SpeedupCalculator />
+</Figure>
+
+Two things pull in opposite directions as K grows: more chances to accept (but each later one is less likely to survive) and more draft time. The peak is where they balance.
+
+<Deep label="Expected tokens per round, in Python (with the real output)">
 
 ```python
 def expected_tokens(alpha, K):
@@ -267,87 +648,124 @@ for alpha in [0.5, 0.7, 0.8, 0.9, 0.95]:
     tokens = expected_tokens(alpha, K=5)
     print(f"  alpha={alpha:.2f}: {tokens:.2f} tokens/step")
 
-# Output:
+# Output (run to check):
 #   alpha=0.50: 1.97 tokens/step
-#   alpha=0.70: 3.16 tokens/step
-#   alpha=0.80: 3.97 tokens/step
-#   alpha=0.90: 4.87 tokens/step
-#   alpha=0.95: 5.23 tokens/step
+#   alpha=0.70: 2.94 tokens/step
+#   alpha=0.80: 3.69 tokens/step
+#   alpha=0.90: 4.69 tokens/step
+#   alpha=0.95: 5.30 tokens/step
 ```
 
-At 80% acceptance rate, we get nearly 4 tokens per verification step. If the draft model is 20x faster than the target, the speedup is significant.
+At 80% acceptance a round gives about 3.7 tokens.
 
-The overall speedup formula:
+$$
+\mathbb{E}[\text{tokens}] = 1 + \sum_{i=1}^{K} \alpha^i = 1 + \frac{\alpha(1-\alpha^K)}{1-\alpha}
+\qquad
+\text{Speed-up} = \frac{\mathbb{E}[\text{tokens}]\cdot T_{\text{target}}}{K \cdot T_{\text{draft}} + T_{\text{target}}}
+$$
 
-<div className="math-display">
+This takes the same acceptance rate α at every position. In practice it varies from position to position.
 
-$$\text{Speedup} = \frac{\mathbb{E}[\text{tokens per step}] \cdot T_{\text{target}}}{K \cdot T_{\text{draft}} + T_{\text{target}}}$$
+</Deep>
 
-</div>
+<p className="sb-next">The speed-up depends on α and on the draft step. Both come from the choice of draft model. How should it be chosen?</p>
 
-where $T_{\text{target}}$ is the target model's forward pass latency and $T_{\text{draft}}$ is the draft model's per-token latency.
+</Act>
 
-<div className="not-prose my-8">
-  <SpeedupCalculator />
-</div>
+<Act id="choosing-the-guesser" n={6} title="Choosing the guesser" skill="drafter" recap="A good draft model is fast, accurate and shares the large model’s tokenizer. Speed and accuracy pull against each other, so the best draft is rarely the fastest or the most accurate one. Each draft has its own best K: a poor draft should draft only a few tokens.">
 
-## Choosing the Draft Model
+A draft model has to be three things at once. **Fast**, or the drafting costs more than it saves. **Accurate**, so its α is high. **Compatible**, meaning it uses the same tokenizer as the large model. Fast and accurate pull in opposite directions.
 
-The choice of draft model is critical. You need a model that is simultaneously:
+Here are three candidates for the 70B model, with 40 ms passes. Which one would you pick?
 
-1. **Fast:** The whole point is that $K$ draft steps are cheaper than $K$ target steps
-2. **Accurate:** Higher acceptance rate means more tokens per verification step
-3. **Compatible:** Must use the same tokenizer and vocabulary as the target model
+<Choice
+  id="a6-pick"
+  skill="drafter"
+  kind="apply"
+  prompt="Which draft model gives the best speed-up once each has its best K?"
+  choices={[
+    { label: "Llama 2 7B: neither the fastest nor the most accurate", correct: true },
+    { label: "The large draft: 90% agreement is the highest, and agreement is what matters", narrower: "At 12 ms per draft step, five drafts cost 60 ms, more than the large model’s own pass. Try it in the calculator below (pick “Large draft”) and find its best speed-up." },
+    { label: "The tiny model: it is fastest, so drafting is nearly free", narrower: "At 60% agreement the tiny model gets about 2.4 tokens from a K = 5 round. Pick it in the calculator, find its best K, and compare." },
+  ]}
+>
 
-These requirements create a fundamental tension. A more capable draft model has a higher acceptance rate but runs slower. A tiny draft model is lightning fast but might get rejected constantly.
+The 7B model wins at 2.47×, with K = 6. The large draft reaches only 1.87× (best K = 5): it is accurate but each step is slow. The tiny model reaches 2.01× (best K = 5): it is quick but wrong too often. Open the table in the calculator below to see all three.
 
-### Same Tokenizer Requirement
+</Choice>
 
-This is a hard constraint. If the draft model uses a different tokenizer, the tokens don't correspond, and verification is impossible. In practice, this usually means the draft model must be from the same model family.
+<Figure
+  width="wide"
+  caption="Three candidate draft models against a 40 ms large model. Pick one and move K to find its best speed-up. The table appears once you have answered."
+  illustrative="The acceptance rates and draft speeds are assumed, not measured. Llama 2 7B drafting for Llama 2 70B is a real pairing; the other two rows are made up to show the trade-off."
+  invite="Pick a draft model, then move K"
+>
+  <SpeedupCalculator candidates revealId="a6-pick" initialAlpha={0.6} initialDraft={1.5} />
+</Figure>
 
-Common pairings:
+<NumberAnswer
+  id="a6-bestk"
+  skill="drafter"
+  kind="apply"
+  prompt="For the Llama 2 7B draft (α = 0.8, 4 ms) with the 40 ms 70B model, which K gives the biggest speed-up?"
+  answer={6}
+  label="Best K"
+  hints={{
+    "8": "Try it: at K = 8 a round takes 8 × 4 + 40 = 72 ms and gives about 4.3 tokens. Compare the speed-up with K = 6.",
+    "5": "K = 5 gives 2.46. Check K = 6 and K = 7 as well.",
+    "10": "That is the draft’s speed ratio, not a draft length. Try the calculator: where does the curve peak?",
+  }}
+  narrower="Use the calculator with α = 0.8 and a 4 ms draft step. Find the peak of the curve."
+>
 
-| Target Model | Draft Model | Speed Ratio | Typical $\alpha$ |
-|:------------|:-----------|:-----------:|:----------------:|
-| Llama 2 70B | Llama 2 7B | ~10x | 0.7-0.85 |
-| GPT-4 | GPT-3.5 | ~5-8x | 0.6-0.8 |
-| Codex 175B | Codex 12B | ~12x | 0.8-0.9 (code) |
-| Gemma 2 27B | Gemma 2 2B | ~8x | 0.65-0.8 |
+K = 6, a speed-up of 2.47×. The curve is flat near the top: K = 5 gives 2.46, K = 7 gives 2.45.
 
-Note that code generation tends to have higher acceptance rates -- code is more predictable than natural language, with boilerplate, common patterns, and strict syntax.
+</NumberAnswer>
 
-### The Speed-Accuracy Tradeoff
+A draft with a lower α wants a shorter K. With α = 0.5 and the same speeds, the best K is only 2, for a 1.46× speed-up. When most drafts will be rejected anyway, speculate a little and stop.
 
-```python
-def optimal_K(alpha, draft_ms, target_ms, max_K=20):
-    """Find the draft length K that maximizes speedup."""
-    best_K, best_speedup = 1, 0
-    for K in range(1, max_K + 1):
-        tokens = expected_tokens(alpha, K)
-        time = K * draft_ms + target_ms
-        speedup = (tokens * target_ms) / time
-        if speedup > best_speedup:
-            best_K, best_speedup = K, speedup
-    return best_K, best_speedup
+<Choice
+  id="a6-token"
+  kind="explain"
+  skill="drafter"
+  prompt="Why must the draft and large model use the same tokenizer?"
+  choices={[
+    { label: "Otherwise the draft model would run too slowly to help", narrower: "Speed is not the issue. Think about what the large model does with the drafted tokens: it scores them. What does a token ID refer to?" },
+    { label: "Only a shared tokenizer lets the two models share weights", narrower: "Draft models are separate networks with their own weights. What do they have to agree on for p and q to be about the same token?" },
+    { label: "Token IDs mean different things to a different tokenizer", correct: true },
+  ]}
+>
 
-# Llama 2 70B (40ms) + Llama 2 7B (4ms), alpha=0.8
-K, speedup = optimal_K(0.8, draft_ms=4, target_ms=40)
-print(f"Optimal K={K}, speedup={speedup:.2f}x")
-# Optimal K=8, speedup=2.71x
+*p*(x) and *q*(x) only make sense if x is the same token in both vocabularies. With different tokenizers the draft’s token 4,012 could be a different piece of text from the large model’s token 4,012. In practice the draft usually comes from the same model family.
 
-# With a worse draft model (alpha=0.5)
-K, speedup = optimal_K(0.5, draft_ms=4, target_ms=40)
-print(f"Optimal K={K}, speedup={speedup:.2f}x")
-# Optimal K=3, speedup=1.47x
-```
+</Choice>
 
-Key insight: with a bad draft model, the optimal $K$ is small. You should only speculate a few tokens ahead because most will be rejected anyway. With a strong draft model, you can speculate further and reap bigger rewards.
+<Choice
+  id="a6-cb"
+  role="callback"
+  skill="tokens"
+  kind="apply"
+  prompt="A weak draft: α = 0.5, a 4 ms step, drafting K = 3 tokens for a 40 ms large model. What speed-up does it give?"
+  choices={[
+    { label: "About 1.4×", correct: true },
+    { label: "About 1.9×, the tokens per round", narrower: "1.9 is the tokens per round (1 + 0.5 + 0.25 + 0.125 = 1.875). The speed-up divides the round’s time by what plain decoding would take for them. How long is the round?" },
+    { label: "About 3.8×", narrower: "That is 1.875 × 2, which does not match the formula. Divide the time for 1.875 tokens alone (1.875 × 40 ms) by the time of the round (3 × 4 + 40 ms)." },
+  ]}
+>
 
-### Beyond Small Models: Alternative Drafters
+Tokens: 1.875. Round: 3 × 4 + 40 = 52 ms. Speed-up: 1.875 × 40 ÷ 52 = 1.44.
 
-The draft model doesn't have to be a smaller neural network. Several alternatives exist:
+</Choice>
 
-**N-gram models:** A simple lookup table that predicts the next token based on the previous $n$ tokens. Essentially free to evaluate. Works surprisingly well for repetitive text, code, and common phrases. The acceptance rate is lower, but the near-zero cost compensates.
+The draft does not have to be a neural network at all. Here are a few others, from simplest to most elaborate.
+
+**N-gram models** look at the last few tokens and predict whichever token followed them most often before. They cost almost nothing to run and do surprisingly well on repetitive text and code.
+
+**Retrieval-based drafters** look up similar text in a database and propose what came next there, the idea behind REST (He et al., 2023).
+
+**Quantized copies of the large model** store its weights in fewer bits (for example 4-bit): the same tokenizer and architecture, much faster, a little less accurate.
+
+<Deep label="An n-gram drafter in Python">
 
 ```python
 class NGramDrafter:
@@ -369,26 +787,128 @@ class NGramDrafter:
         return None  # Fall back to target model
 ```
 
-**Retrieval-based drafters:** Look up similar contexts in a database and predict the most likely continuation. This is the idea behind REST (He et al., 2023).
+</Deep>
 
-**Quantized versions of the target:** Aggressively quantize the target model (e.g., from fp16 to int4) and use the quantized version as the drafter. Same architecture, same tokenizer, much faster, but somewhat less accurate.
+<Deep label="Finding the best K in Python (with the real output)">
 
-## Medusa: No Separate Draft Model Needed
+```python
+def optimal_K(alpha, draft_ms, target_ms, max_K=20):
+    """Find the draft length K that maximizes speedup."""
+    best_K, best_speedup = 1, 0
+    for K in range(1, max_K + 1):
+        tokens = expected_tokens(alpha, K)
+        time = K * draft_ms + target_ms
+        speedup = (tokens * target_ms) / time
+        if speedup > best_speedup:
+            best_K, best_speedup = K, speedup
+    return best_K, best_speedup
 
-What if we could eliminate the draft model entirely? **Medusa** (Cai et al., 2024) does exactly this by adding multiple lightweight "prediction heads" directly to the target model.
+# Llama 2 70B (40ms) + Llama 2 7B (4ms), alpha=0.8
+K, speedup = optimal_K(0.8, draft_ms=4, target_ms=40)
+print(f"Optimal K={K}, speedup={speedup:.2f}x")
+# Optimal K=6, speedup=2.47x
 
-### The Idea
+# With a worse draft model (alpha=0.5)
+K, speedup = optimal_K(0.5, draft_ms=4, target_ms=40)
+print(f"Optimal K={K}, speedup={speedup:.2f}x")
+# Optimal K=2, speedup=1.46x
+```
 
-Standard LLMs have a single prediction head: the final linear layer that maps the last hidden state to vocabulary logits. This head predicts the *next* token.
 
-Medusa adds $K$ additional heads, each trained to predict tokens further into the future:
+</Deep>
 
-- Head 1: predicts token $t+1$ (same as the original head)
-- Head 2: predicts token $t+2$ given hidden state at position $t$
-- Head 3: predicts token $t+3$ given hidden state at position $t$
-- ...and so on
+A common real pairing is Llama 2 70B with Llama 2 7B, about ten times faster. This post assumes an acceptance rate of 0.8 for it, a plausible figure rather than a measured one.
 
-Each head is a small MLP (typically 1-2 layers) that operates on the same hidden state. The overhead of running $K$ extra heads is minimal compared to the rest of the model.
+<p className="sb-next">Every one of these needs a second model sitting in memory. Could the large model draft for itself?</p>
+
+</Act>
+
+<Act id="no-second-model" n={7} title="No second model" skill="nomodel" recap="Medusa adds extra small heads to the large model, each guessing a token further ahead from the same hidden state. Several candidates per head form a tree, and a tree attention mask (each token sees only its own ancestors) lets the large model check every path in one pass. Self-speculative decoding instead drafts with some of the model’s own layers, skipping some or exiting early.">
+
+A second model costs memory, and it has to be trained or found. The large model has already worked out a rich picture of the sentence at its last token, called the **hidden state**. Perhaps a guess about later tokens can come from that.
+
+<Choice
+  id="a7-head"
+  skill="nomodel"
+  prompt="You want guesses for the next three tokens, without a second model. What is the cheapest way to get them from the large model?"
+  choices={[
+    { label: "Run the large model three times, once for each of the three tokens we want", narrower: "That is ordinary decoding. It costs three full passes. Is there something smaller you could attach to the model’s existing hidden state?" },
+    { label: "Add small heads that read the same hidden state", correct: true },
+    { label: "Run only the very last layer three times over, feeding its output back in", narrower: "The last layer alone has no new tokens to read. What small piece could you add that reads the hidden state the model already has and predicts a later token?" },
+  ]}
+>
+
+That is **Medusa** (Cai et al., 2024). The model’s own output layer is the head for the next token. Medusa adds extra heads, each a small network that reads the same hidden state and guesses one position further. They cost very little to run next to the whole model.
+
+</Choice>
+
+Each head gives a probability for every token. Taking only the single best guess from each would give one chain. Instead, Medusa keeps the top few candidates from each head and forms a **tree** of possible continuations. Here is an example on the first words of our sentence: the next token from the model’s own head, the two after that from two added heads, two candidates each.
+
+<Steps
+  figure={<MedusaTree />}
+  caption="Guessing three positions at once without a second model. The probabilities are made up for this example."
+  illustrative="Made-up candidate probabilities, not read from a trained model."
+>
+<Step>
+
+**Three guesses.** For the context *The*, the model’s own head guesses the next token and each added head guesses one position further: the second token and the third. Each head offers two candidates with its probability.
+
+</Step>
+<Step>
+
+**A tree.** Any candidate from one head can be followed by any candidate from the next, so 2 × 2 × 2 gives eight full paths. They share their beginnings, so there are 14 distinct tokens in all. Checking them one path at a time would need eight passes.
+
+</Step>
+<Step>
+
+**A mask for the tree.** The tokens go into the large model together. If every token could see every other, a token on one path would be influenced by tokens on another. So the mask lets each token see only its own ancestors: the tokens on the path from the root down to itself. Tap a row to see what that token may look at.
+
+</Step>
+<Step>
+
+**One pass.** All 14 tokens are checked in one pass. If the large model agrees with the path *quick brown fox*, all three tokens are kept, plus one more from the large model, and the other branches are dropped. The longest agreeing path wins.
+
+</Step>
+</Steps>
+
+<Choice
+  id="a7-cb"
+  role="callback"
+  skill="round"
+  kind="apply"
+  prompt="How many forward passes of the large model does it take to check all eight paths of the tree?"
+  choices={[
+    { label: "Eight, one per path", narrower: "Act 1: a pass can handle many positions for about the price of one. How many tokens are in the whole tree, and can they go into one pass?" },
+    { label: "Three, one per head", narrower: "The heads are tiny and run alongside the main model. What does the large model need to do to give a probability at every one of the 14 positions?" },
+    { label: "One", correct: true },
+  ]}
+>
+
+One. All 14 tokens go through together, and the mask keeps the paths apart. That is the same trick as the plain round: many positions, one read of the weights.
+
+</Choice>
+
+<Choice
+  id="a7-connect"
+  kind="connect"
+  skill="nomodel"
+  prompt="The tree mask has holes in it: a token cannot see tokens on other branches. What does that have in common with the causal mask that hides the future?"
+  choices={[
+    { label: "Both are learned during training, then fixed", narrower: "Neither mask is learned: each follows from a simple rule about which tokens may see which. What is the rule for the causal mask, and what is it for the tree?" },
+    { label: "In both, a token sees only the tokens that lead up to it", correct: true },
+    { label: "Both hide each token from itself as well", narrower: "In both masks a token can see itself. What does the causal mask let a token see, and what does the tree mask let a token see?" },
+  ]}
+>
+
+In a sentence, the tokens that lead up to a token are all the earlier ones, which gives a triangle. In the tree, the tokens that lead up to a token are its ancestors on its own path. Same rule, different shape: a causal mask with holes.
+
+</Choice>
+
+Training the heads is cheap. In the simplest version, Medusa-1, the large model’s weights are frozen and only the small heads are trained, on the same data, with the target labels shifted so that each head learns to guess its own distance ahead.
+
+A caution on exactness. The Medusa paper checks candidates with its own “typical acceptance” scheme, chosen to raise the acceptance rate while keeping the output quality high, and not with the exact rule of Acts 3 and 4. So with Medusa as published the output is not guaranteed to match the large model’s distribution. Drafting a tree from a separate small model and checking it with the exact rule is possible, but it is a different method.
+
+<Deep label="Medusa heads in PyTorch">
 
 ```python
 class MedusaHead(nn.Module):
@@ -426,22 +946,11 @@ class MedusaModel(nn.Module):
         return outputs.logits, medusa_logits
 ```
 
-### Tree Attention: Exploring Multiple Candidates
+In this listing `self.base` produces the next-token logits, and head k of `medusa_heads` guesses the token k + 2 places after the position it reads, as in the training listing below.
 
-Here's where it gets clever. Each Medusa head provides a probability distribution over the vocabulary. Rather than greedily picking one token per head, Medusa takes the **top-$k$ candidates** from each head and forms a **tree** of possible continuations.
+</Deep>
 
-For example, with 3 heads and top-2 candidates each:
-- Head 1 suggests: `{"quick": 0.45, "lazy": 0.30}`
-- Head 2 suggests: `{"brown": 0.60, "red": 0.25}`
-- Head 3 suggests: `{"fox": 0.72, "dog": 0.18}`
-
-This creates a tree with up to $2 \times 2 \times 2 = 8$ candidate paths. Using a specially constructed **tree attention mask**, the target model can verify all paths simultaneously in a single forward pass.
-
-<div className="not-prose my-8">
-  <TreeAttention />
-</div>
-
-The tree attention mask is the key innovation. In standard causal attention, token $i$ can attend to tokens $1, 2, \ldots, i$. In tree attention, each node in the tree can attend to its ancestors in the tree (its path from root to self) but not to nodes on other branches. This prevents information leaking between candidate paths.
+<Deep label="Building the tree attention mask">
 
 ```python
 def build_tree_attention_mask(tree_candidates):
@@ -471,11 +980,9 @@ def build_tree_attention_mask(tree_candidates):
     return mask
 ```
 
-The beauty of tree attention is that it transforms a sequential search (try path 1, then path 2, then path 3...) into a parallel verification. The model loads its weights once, processes all candidate paths, and determines which tokens to accept -- all in one pass.
+</Deep>
 
-### Medusa Training
-
-The Medusa heads are trained on the same data as the base model, but with an offset in the target labels:
+<Deep label="Medusa training loss">
 
 ```python
 def medusa_training_loss(model, input_ids, labels):
@@ -504,17 +1011,42 @@ def medusa_training_loss(model, input_ids, labels):
     return loss
 ```
 
-Crucially, the base model weights are **frozen** during Medusa training. Only the lightweight heads are trained, typically requiring a few hours on a single GPU. This makes Medusa much cheaper to adopt than training a separate draft model from scratch.
+</Deep>
 
-## Self-Speculative Decoding: The Model Drafts for Itself
+There is a second way to draft without a second model: let the large model draft for itself, using some of its own layers. Two papers do it differently.
 
-Medusa requires training additional heads. **Self-speculative decoding** (Zhang et al., 2023) takes a different approach: use the target model itself as the drafter by performing **early exit**.
+**Draft & Verify** (Zhang et al., 2023) drafts by skipping a chosen set of the model’s intermediate layers, then lets the full model verify, so the output is identical. It needs no extra training and no extra memory.
 
-The idea is simple. A 70B model has, say, 80 transformer layers. The representations at layer 20 already encode a lot of information about the next token. If we attach a lightweight prediction head to layer 20, we get a "cheap" draft model that:
+**LayerSkip** (Elhoushi et al., 2024) drafts by exiting at an early layer and verifies with the remaining layers, reusing the work already done. It needs a special training recipe, with layer dropout and an early-exit loss, so that early layers make good guesses.
 
-- Uses the same tokenizer (trivially)
-- Shares most of the computation with the target model
-- Requires no separate model in memory
+The figure shows the early-exit idea. A 70B model has, say, 80 layers. Stopping after layer 20 gives a draft step that costs about a quarter of a full pass.
+
+<Figure
+  caption="The draft stops at an early layer. Moving the exit later makes the draft more accurate but costs more of a full pass."
+  illustrative="Illustrative arithmetic: it assumes a draft step takes the same share of a full pass as its share of layers, and ignores the small head."
+  invite="Drag the exit layer"
+>
+  <LayerStack />
+</Figure>
+
+<Choice
+  id="a7-exit"
+  kind="sure"
+  skill="nomodel"
+  claim="The best place to exit is as late as possible, because later layers agree with the full model more often."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "A later exit costs nearly a full pass per draft token, so the saving disappears", correct: true },
+    { label: "Nothing: more layers always means a better draft", narrower: "Move the exit to layer 60 in the figure. What share of a full pass does one draft step cost now, and what does that do to the round’s time?" },
+    { label: "Later layers agree with the full model less often than early ones", narrower: "Layers build on each other, so a later layer is usually closer to the final answer. What is the cost of using it?" },
+  ]}
+>
+
+Exit too early and the acceptance rate falls. Exit too late and a draft step costs almost as much as a full pass, so there is nothing to save. Where the balance sits depends on the model and how it was trained.
+
+</Choice>
+
+<Deep label="An early-exit drafter in Python (a sketch)">
 
 ```python
 class SelfSpeculativeDecoder:
@@ -538,84 +1070,83 @@ class SelfSpeculativeDecoder:
         return self.model(input_ids, kv_cache=kv_cache)
 ```
 
-The tradeoff is that the draft quality depends on which layer we exit at. Exit too early and the acceptance rate plummets. Exit too late and we save little computation. Research suggests that exiting around 25-40% of the way through the model provides a good balance.
 
-## Practical Speedups: When Does It Actually Help?
+This is a simplified sketch of early-exit drafting with a separate small head on layer 20. LayerSkip trains the model so that its own output head already works at early layers, so no extra head is needed.
 
-Speculative decoding sounds great in theory. In practice, the speedup depends heavily on the workload.
+</Deep>
 
-### Best Case: Predictable Text
+<p className="sb-next">All of this assumed the GPU was waiting for memory. Is that always true?</p>
 
-When the text is highly predictable -- code, boilerplate, common phrases, formatted data -- the draft model matches the target model well, acceptance rates are high, and speedups of **2-3x** are common.
+</Act>
 
-```python
-# Code completion: highly predictable
-prompt = "def fibonacci(n):\n    if n <= 1:\n        return"
-# Draft model easily predicts: " n\n    return fibonacci(n-1) + fibonacci(n-2)"
-# Acceptance rate: ~85-95%
-# Speedup: 2.5-3.5x
+<Act id="when-it-helps" n={8} title="When it helps" skill="when" recap="Speculative decoding helps when drafts are accepted often (predictable text such as code and structured output) and when the GPU is waiting on memory (small batches). Creative or reasoning-heavy text, or a large batch where the arithmetic already fills the GPU, leaves little or nothing to gain.">
 
-# JSON/structured output: very predictable
-prompt = '{"name": "Alice", "age": 30, "address": {'
-# Draft model predicts keys, braces, quotes easily
-# Acceptance rate: ~90-95%
-# Speedup: 3-4x
-```
+Two things decide whether this is worth it: whether the draft guesses well, which depends on the text, and whether the GPU has spare time to check the guesses, which depends on how busy it already is. Start with the text.
 
-### Worst Case: Creative/Diverse Text
+<Match
+  id="a8-match"
+  skill="when"
+  kind="apply"
+  prompt="Which of these texts will the draft model guess well, so the speed-up is large?"
+  targets={[
+    { id: "large", label: "Large gain", note: "acceptance of 85% or more" },
+    { id: "small", label: "Small gain", note: "acceptance of 60% or less" },
+  ]}
+  items={[
+    { id: "json", label: "JSON with the same fields in every record", target: "large", narrower: "In a long run of JSON records the keys, braces and quotes repeat. Is that easy or hard for a small model to guess?" },
+    { id: "code", label: "Finishing a function with obvious boilerplate", target: "large", narrower: "Code has strict syntax and common patterns. Would a small model usually agree with the large one on the next token?" },
+    { id: "story", label: "A surreal short story", target: "small", narrower: "In creative writing many word choices are possible. How often would two different models pick the same one?" },
+    { id: "proof", label: "A step-by-step maths proof", target: "small", narrower: "Each step of a derivation depends on a hard decision. Could a small model reliably guess what the large one will write?" },
+  ]}
+/>
 
-When the text is creative, unusual, or requires reasoning, the draft model's predictions diverge from the target, acceptance rates drop, and the overhead of running the draft model eats into the speedup.
+<Figure
+  width="wide"
+  caption="The speed-up the formula of Act 5 gives across a rough acceptance range for each kind of text (K = 5, 4 ms draft step, 40 ms large pass)."
+  illustrative="The acceptance ranges are rough guesses for each kind of text, not measurements."
+>
+  <WorkloadBars />
+</Figure>
 
-```python
-# Creative writing: less predictable
-prompt = "Write a surreal poem about quantum mechanics:"
-# Draft model often disagrees with target on word choice
-# Acceptance rate: ~40-60%
-# Speedup: 1.2-1.5x (still positive, but modest)
+Predictable text means a high α, and α is what the whole formula turns on. Note the maths proof: at the low end of its range the formula gives less than 1×, meaning that drafting five tokens each round would be slower than not drafting at all. A shorter K would soften that, but the gain stays small.
 
-# Reasoning/math: hard to predict
-prompt = "Prove that there are infinitely many primes:"
-# Each logical step is hard to predict
-# Acceptance rate: ~30-50%
-# Speedup: 1.0-1.3x (barely worth it)
-```
+Now the second question. So far one user was being served. What if the server handles many requests together, a **batch**? The weights are read once and shared across every request, which is a good use of the reading, but the arithmetic grows with the batch. Drag the batch size.
 
-### Batch Size Matters
+<Figure
+  width="wide"
+  caption="The speed-up of speculative decoding over plain decoding as the number of requests served together grows, for K = 5, α = 0.8 and a draft a tenth the size, using Act 1’s estimate for the large model."
+  illustrative="A model, not a measurement: it uses only the estimate of Act 1 and ignores attention over the cache and communication between GPUs. Real servers hit limits earlier."
+  invite="Drag the batch size"
+>
+  <BatchWall />
+</Figure>
 
-This is the most important practical consideration. Speculative decoding shines at **batch size 1** (single user, single request), where decode is heavily memory-bound. As batch size increases:
+<Choice
+  id="a8-batch"
+  role="callback"
+  skill="waiting"
+  kind="explain"
+  prompt="Why does serving a big batch take the gain away?"
+  choices={[
+    { label: "The draft model gets much slower as it serves more requests", narrower: "Both models serve the whole batch. The figure’s dip comes from the large model’s check pass. What was making that pass free in Act 1?" },
+    { label: "The acceptance rate falls steadily as the batch gets bigger", narrower: "Nothing about the batch changes how well the draft guesses. Look at the check pass in the figure: what changes as the batch grows?" },
+    { label: "The arithmetic fills the waiting time, so discarded checks cost time", correct: true },
+  ]}
+>
 
-1. The target model's forward pass becomes more compute-bound (processing many sequences)
-2. The cost of verification increases proportionally to the number of candidate tokens
-3. The draft model's overhead is no longer negligible
+In Act 1 the extra positions in a check were free because the GPU was waiting for the weights. A large batch fills that waiting time with real work. Once the arithmetic is the limit, each rejected draft token has used compute that something else could have used.
 
-```python
-# Batch size impact on speculative decoding speedup
-# (approximate, varies by hardware and model)
+</Choice>
 
-batch_sizes = [1, 2, 4, 8, 16, 32]
-speedups =    [2.8, 2.4, 2.0, 1.5, 1.2, 1.0]
+In this model the gain holds until each check carries about 156 positions (batch × (K + 1), so a batch of about 26) and then falls, passing below 1× somewhere between a batch of 64 and 128: speculating is then slower than plain decoding.
 
-# At batch size 32, speculative decoding barely helps
-# because the GPU is already well-utilized
-```
+Real servers hit limits earlier, because each request also reads its own attention cache, which grows with the batch, and the model leaves that out. The direction is what to take away: **speculative decoding trades spare compute for speed, and a busy GPU has none.** It pays most for a single user, an interactive assistant or a device that serves one request at a time.
 
-In production serving systems with continuous batching (like vLLM), the effective batch size is often large enough that speculative decoding provides diminished returns. The technique is most impactful for:
+Back to the opening question.
 
-- Interactive single-user applications (chatbots, coding assistants)
-- Latency-sensitive applications where throughput matters less
-- Edge/mobile deployment where batch size is always 1
+**How can a worse model speed up a better one without changing what it says?** Checking several tokens costs the large model about what writing one costs, because it is limited by reading its weights. And the acceptance rule, with the leftover draw after a rejection, makes the checked output follow the large model’s distribution exactly, whatever the draft says, so the draft can only change how many tokens each pass buys, never which tokens come out.
 
-### Temperature and Sampling
-
-Speculative decoding works with any sampling strategy -- greedy, temperature sampling, top-$k$, top-$p$ (nucleus). The key is that both the draft and target models must use the **same sampling parameters**.
-
-At **temperature 0** (greedy decoding), the acceptance rule simplifies: a draft token is accepted if and only if it matches the target's argmax. There's no probabilistic acceptance -- it's binary.
-
-At **higher temperatures**, both distributions become flatter, which actually helps alignment. The acceptance rate tends to increase with temperature because both models assign more uniform probabilities, making their distributions more similar.
-
-## Full Implementation
-
-Here's a complete PyTorch implementation of speculative decoding:
+<Deep label="Full implementation of speculative decoding in PyTorch">
 
 ```python
 import torch
@@ -735,13 +1266,16 @@ def speculative_decode(
     return generated
 ```
 
-### KV Cache Management
+The three phases are the three steps of Act 2, the acceptance test is Act 3’s rule, and the `recovery_dist` is Act 4’s leftover. It resets both caches after every round for simplicity, which a real implementation does not do (see below).
 
-The trickiest part of implementation is managing the KV caches for both models. When tokens are rejected:
+</Deep>
 
-1. **Target model cache:** Must be truncated to remove entries for rejected tokens. In the simplified code above, we reset it entirely, but in practice you'd slice the cache tensors.
+<Deep label="KV cache management during rejection">
 
-2. **Draft model cache:** Must be completely reset or rebuilt, because the draft model's internal state diverged from the accepted sequence at the point of rejection.
+When tokens are rejected, the key-value caches of both models have to be brought back in step. This is where a textbook implementation and a production one differ. (The [KV caching](/blog/kv-caching) post explains what the cache holds.)
+
+1. **Target model cache:** Must be truncated to remove entries for rejected tokens. In the simplified code above, we reset it entirely, but in practice you would slice the cache tensors.
+2. **Draft model cache:** Must be completely reset or rebuilt, because the draft model’s internal state diverged from the accepted sequence at the point of rejection.
 
 ```python
 def truncate_kv_cache(kv_cache, keep_length):
@@ -758,48 +1292,159 @@ def truncate_kv_cache(kv_cache, keep_length):
     return truncated
 ```
 
-Efficient cache management is what makes the difference between a textbook implementation and a production-ready one. Systems like vLLM and TensorRT-LLM have sophisticated cache management specifically optimized for speculative decoding.
+Serving systems such as vLLM and TensorRT-LLM have cache management built specifically for this.
 
-## Advanced Variants
+</Deep>
 
-The field has evolved rapidly since the original speculative decoding papers. Here is a survey of the major variants.
+<Deep label="Advanced variants: a short survey">
 
-### Staged Speculative Decoding
+**Staged speculative decoding.** Use a cascade: an extremely fast n-gram drafter, a medium neural drafter, then the large model. Each stage filters candidates and reduces the work the large model needs to do.
 
-Instead of one draft model, use a cascade: an extremely fast "level-0" drafter (n-gram model), a medium-speed "level-1" drafter (small neural network), and the target model for verification. Each stage filters candidates, reducing the work the target model needs to do.
+**Tree drafts with a separate draft model.** Instead of one chain of K tokens, the draft model proposes a tree, like Medusa but from a second model. The large model checks all paths with tree attention, which raises the chance that at least one long path is accepted.
 
-### Speculative Decoding with Tree Drafts
+**Online speculative decoding** (Liu et al.). The draft model is fine-tuned while serving so it matches the large model on the queries actually arriving. As it improves, the acceptance rate goes up.
 
-Instead of generating a single chain of $K$ tokens, the draft model generates a tree of candidates (similar to Medusa but using a separate draft model). The target model verifies all paths using tree attention. This increases the probability that at least one long path is fully accepted.
+**SpecInfer** (Miao et al.). Several draft models, possibly of different designs, form an ensemble that proposes a wider variety of candidates. One check pass covers the candidates from all of them.
 
-### Online Speculative Decoding (Liu et al., 2024)
+**Lookahead decoding** (Fu et al.). No draft model at all: guess every position of the next K tokens at once, run a pass, and see which positions agree with themselves from one iteration to the next (Jacobi iteration), repeating until they settle.
 
-The draft model is continuously fine-tuned during serving to better match the target model's behavior on the current distribution of queries. As the draft model improves, acceptance rates increase over time.
+</Deep>
 
-### SpecInfer (Miao et al., 2024)
+<p className="sb-next">There is one case where the obvious rule of Act 3 was right. When?</p>
 
-Combines multiple draft models (of different architectures) into an ensemble, boosting the diversity of candidate tokens. The target model's single verification pass checks candidates from all draft models.
+</Act>
 
-### Lookahead Decoding (Fu et al., 2024)
+## One more, for the curious
 
-Eliminates the draft model entirely by exploiting Jacobi iteration. The idea: guess all $K$ tokens simultaneously, run a forward pass, and check which positions converged. Repeat until all positions agree. Provably generates from the correct distribution.
+At temperature 0 the large model is not sampling: it always writes its single most likely token. That is the one case where Act 3’s “obvious” rule looked right.
 
-## Summary
+<Choice
+  id="edge-greedy"
+  role="edge"
+  kind="edge"
+  skill="exact"
+  prompt="At temperature 0 the large model’s p puts probability 1 on its top token and 0 on every other. What does the acceptance rule with the leftover reduce to, and is the method still exact?"
+  choices={[
+    { label: "It becomes “keep it if it is the top token, else write the top token”, and is still exact", correct: true },
+    { label: "It stops being exact, because p ÷ q can exceed 1 there", narrower: "A ratio above 1 just means the token is always kept (the min with 1). Does that break exactness in Act 4’s proof, which covered every p and q?" },
+    { label: "It reduces to keeping every draft token, since p is never below 1 for the top token", narrower: "A draft token that is not the top token has p = 0. What does the rule do with p ÷ q = 0?" },
+  ]}
+>
 
-Speculative decoding is a rare case of getting something for nothing. The output is mathematically identical to standard decoding -- same distribution, same quality, same everything -- but faster.
+With p equal to 1 on the top token *t* and 0 elsewhere: if the draft proposed *t*, then p ÷ q is at least 1 and it is kept. If it proposed anything else, p is 0, so it is rejected. The leftover max(0, p − q) is positive only on *t*, so the replacement is always *t*. The result is exactly greedy decoding, only faster. The proof of Act 4 holds for every p and q, and a one-hot p is one of them.
 
-The key ideas:
+</Choice>
 
-1. **Single-token decode is memory-bound.** The GPU loads all model weights for tiny matrix-vector multiplies. Most compute capacity is wasted.
+## Check yourself
 
-2. **Verification is almost free.** Processing $K$ tokens costs roughly the same as processing 1 token, because the bottleneck is weight loading, not arithmetic.
+One question for each act, in mixed order, then one that needs three acts at once, and last, how you would explain the idea to a colleague. They count towards your map.
 
-3. **Draft-then-verify exploits the asymmetry.** A cheap draft model proposes candidates; the expensive target model verifies in parallel.
+<CheckYourself>
+  <Choice
+    id="f-accept"
+    skill="accept"
+    prompt="The draft gives a token q = 0.4 and the large model gives it p = 0.1. What happens when the draft proposes it?"
+    choices={[
+      { label: "It is always kept, since the large model gave it some probability", narrower: "The rule keeps it with probability min(1, p ÷ q). What is 0.1 ÷ 0.4?" },
+      { label: "It is kept with probability 0.25", correct: true },
+      { label: "It is kept with probability 0.4", narrower: "0.4 is q. The rule divides p by q." },
+    ]}
+  />
+  <Choice
+    id="f-drafter"
+    skill="drafter"
+    prompt="You have a draft model that is twice as fast as another but accepts less often. What decides which is better?"
+    choices={[
+      { label: "Always the faster one, because drafting is the cost", narrower: "A faster draft with a poor acceptance rate gives fewer tokens per round. Which two numbers does the speed-up formula combine?" },
+      { label: "Always the more accurate one, because accepted tokens are the gain", narrower: "A more accurate draft that is slow makes every round longer. Which two numbers does the speed-up formula combine?" },
+      { label: "Compute the speed-up of each with its own best K, and take the larger", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-waiting"
+    skill="waiting"
+    prompt="Why can the large model check five drafted tokens in about the time it takes to write one?"
+    choices={[
+      { label: "The checking is done by the small model instead", narrower: "The large model scores the drafted tokens. Where does the time of a pass go when it handles one position?" },
+      { label: "A pass mostly reads the weights, and five positions share them", correct: true },
+      { label: "Five positions need less arithmetic than a single one", narrower: "Five positions need five times the arithmetic of one. Is the arithmetic what sets the pass time?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-tokens"
+    skill="tokens"
+    prompt="With α = 0.7 and K = 5, about how many tokens does a round give? (Run the formula: 1 + 0.7 + 0.7² + …)"
+    answer={2.94}
+    tolerance={0.02}
+    label="Tokens per round"
+    narrower="Add 1 (the large model’s token) and then 0.7, 0.49, 0.343, 0.2401 and 0.16807."
+  />
+  <Choice
+    id="f-exact"
+    skill="exact"
+    prompt="You swap in a much worse draft model. What happens to the output distribution?"
+    choices={[
+      { label: "It stays the same, but more drafted tokens are rejected, so it is slower", correct: true },
+      { label: "It gets worse in proportion to how bad the draft is", narrower: "Act 4’s proof held for any q. What did the leftover draw pay back, for every draft?" },
+      { label: "It moves halfway towards the draft model’s distribution", narrower: "In the lab of Act 4, the green bars settled on the large model’s ticks even for the poor draft. Which distribution did they match?" },
+    ]}
+  />
+  <Choice
+    id="f-tree"
+    skill="nomodel"
+    prompt="In the tree of guesses, the token *dog* sits on the path *quick*, *red*, *dog*. Which tokens can it look at in the check pass?"
+    choices={[
+      { label: "Every token listed before it, including *brown* and *fox* on the other branch", narrower: "That would let one path be influenced by another. What does the tree mask allow a token to see?" },
+      { label: "Only itself", narrower: "A token needs the tokens that lead up to it to be scored in context. Which tokens lead up to *dog* on its path?" },
+      { label: "*quick*, *red* and itself: the tokens on its own path", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-round"
+    skill="round"
+    prompt="A round drafts 5 tokens. The third is rejected. How many tokens does the round produce?"
+    choices={[
+      { label: "3: the two kept and one correction", correct: true },
+      { label: "2: the two before the rejection", narrower: "The rejected spot is filled by a token from the large model. Count it too." },
+      { label: "5, since the pass checked all five", narrower: "Tokens after the first rejection were written for a sentence that no longer exists. How many survive?" },
+    ]}
+  />
+  <Choice
+    id="f-when"
+    skill="when"
+    prompt="Which setting gains the most from speculative decoding?"
+    choices={[
+      { label: "A server answering 256 requests at once with creative writing", narrower: "Two things work against it here: high batch size and hard-to-guess text. Does the GPU have spare time, and does the draft guess well?" },
+      { label: "A chat assistant completing code for one user", correct: true },
+      { label: "A reasoning model working through a hard proof for a batch of 32", narrower: "Reasoning text is hard for a small model to guess, and a batch of 32 already uses some of the GPU. Does either help?" },
+    ]}
+  />
+  <Choice
+    id="f-mixed"
+    skills={["tokens", "drafter", "when"]}
+    multi
+    prompt="A deployment gets a speed-up of only 1.1×. Its acceptance rate is 0.45, it drafts K = 8 tokens, its draft model is ten times faster than the large one, and it serves a batch of 16. The formula of Act 5 predicts about 1.0×. Which changes would help?"
+    choices={[
+      { label: "Cut K from 8 to about 2 or 3", correct: true },
+      { label: "Find a draft model that agrees with the large model more often", correct: true },
+      { label: "Raise K to 16 so the draft looks further ahead", narrower: "At α = 0.45 the chance that token 9 even gets judged is 0.45 to the 8th power, under 1%. What does a longer draft add, other than draft time?" },
+      { label: "Accept more draft tokens by lowering the bar in the acceptance rule", narrower: "What did Acts 3 and 4 show about changing the rule? What happens to the output distribution?" },
+    ]}
+  >
 
-4. **Modified rejection sampling guarantees losslessness.** The accept/reject/recovery mechanism produces samples from the exact target distribution.
+With α = 0.45 and K = 8 a round gives 1.82 tokens and takes 1.8 large-pass times (8 × 0.1 + 1), so the speed-up is 1.01. Most of the drafting is wasted: the best K for those numbers is 2, which gives 1.38×. A draft that agrees more often would help more still: at α = 0.8 and K = 8 the same formula gives 2.4×. The batch of 16 matters too, since it leaves the GPU less spare time, but in the Act 8 model it is not yet the main problem at that size.
 
-5. **The speedup scales with prediction quality.** Predictable text (code, boilerplate) sees 2-3x speedup. Creative text sees 1.2-1.5x. Batch size 1 benefits most.
-
-The technique has rapidly moved from research to production. As of early 2026, speculative decoding (or its variants like Medusa) is deployed in virtually every major LLM serving system: vLLM, TensorRT-LLM, HuggingFace TGI, and proprietary systems at OpenAI, Google, and Anthropic.
-
-The autoregressive bottleneck may be fundamental to how language models work, but speculative decoding proves that the *cost* of that bottleneck is not. We can decode sequentially while still keeping our GPUs busy.
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="exact"
+    prompt="A colleague asks how a worse model can speed up a better one without changing what it says. Which explanation would you give?"
+    choices={[
+      { label: "The small model handles only the easy tokens and the large model writes the hard ones itself, which is why the hard tokens are always right and the easy ones rarely matter.", narrower: "Does the method decide which tokens are easy? It checks every drafted token against the large model by probability. Does that match this explanation?" },
+      { label: "The small model’s mistakes are small enough to ignore, so the output ends up very close to the large model’s, though never quite identical to it.", narrower: "Is the output close, or exactly the same? What did the lab show for the poor draft?" },
+      { label: "Five guesses are checked in one pass for the price of one. Keeping each with probability min(1, p/q) and drawing from the leftover after a rejection gives the large model’s exact probabilities.", correct: true },
+    ]}
+  />
+</CheckYourself>

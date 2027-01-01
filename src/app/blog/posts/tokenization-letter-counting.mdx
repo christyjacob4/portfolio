@@ -1,19 +1,166 @@
 ---
 title: "Why LLMs Can't Count the Letters in 'Mississippi'"
 publishedAt: "2026-04-04"
-summary: "A model with a trillion parameters, trained on most of human knowledge, fails a question any eight-year-old can answer. The cause is not stupidity — it is that the model never sees individual letters at all."
+summary: "A model that can write a compiler gets a question an eight-year-old can answer wrong. The cause is not stupidity. The model is never handed letters, only numbered pieces of words. Cut words the way a tokenizer does, look inside the model's input, and read the experiment that settles it."
 published: false
+layout: story
 ---
 
-Ask any language model how many s's are in the word *mississippi*. There are four. A reasonable human takes about three seconds to count them. GPT-3 would tell you two. Early GPT-4 would confidently say three. Even current models get it wrong more often than you'd expect from something that can write working compilers and derive differential equations.
+<p className="sb-lede">How many <em>s</em>’s are in <em>mississippi</em>?</p>
 
-The failure feels strange — almost insulting — given everything these models *can* do. But it is not a reasoning failure. It is not a knowledge gap. It is a consequence of a specific engineering decision made years ago that the model has no way to undo at inference time: the word *mississippi* is never processed as eleven characters. It is processed as two.
+<NumberAnswer
+  id="o-count"
+  role="practice"
+  skill="pieces"
+  kind="try"
+  prompt="Count them. How many s’s are in *mississippi*?"
+  answer={4}
+  label="Number of s’s"
+  narrower="Go letter by letter: m, i, s, s, i, s, s, i, p, p, i. Tick off each s."
+>
 
-## What the Model Actually Sees
+Four. It took you about three seconds, and you did it by looking at the letters.
 
-When you type "mississippi" into a GPT-4-family model, the first thing that happens has nothing to do with neural networks. A preprocessing step called the **tokenizer** runs before any weights are touched. The tokenizer converts your text into a sequence of integers, each corresponding to a chunk of text called a token.
+</NumberAnswer>
 
-Here is what that looks like in practice, using OpenAI's `tiktoken` library with the `cl100k_base` encoding (the one used by GPT-4 and GPT-4o):
+A language model that can write a working compiler will sometimes get this wrong. The failure is well known: the paper we will read later opens by noting that GPT-4 struggles with simple tasks like counting the *r*’s in a word, and it uses *strawberry* as its example. It feels strange, even insulting. So why?
+
+<Choice
+  id="o-why"
+  role="practice"
+  skill="sealed"
+  kind="predict"
+  prompt="Before reading on, which explanation do you think is closest?"
+  choices={[
+    { label: "It is bad at counting, and cannot keep a tally", narrower: "Models do step-by-step arithmetic and write long programs. If counting itself were the weak spot, would the way the word is written matter? Hold that thought for Act 4." },
+    { label: "It never learned how words are spelled", narrower: "Models read a huge amount of text, and some of it spells words out. Hold that question: what would it need, as input, to use what it knows about spelling?" },
+    { label: "It cannot see the letters at all", correct: true },
+  ]}
+>
+
+That is the one this post argues for, and it is neither stupidity nor a bug. The model is never handed the letters. Here is what it is handed instead.
+
+</Choice>
+
+<Figure
+  caption="The word *mississippi* twice. Above, what you see. Below, what a GPT-4-style model receives: two pieces, each one a number. The numbers come from the cl100k_base tokenizer that GPT-4 uses."
+>
+  <TwoViews fixed />
+</Figure>
+
+So here is the question this post answers: **if the model is given numbered pieces instead of letters, does that explain why it cannot count them?** Like a detective, we will look at the evidence in order: what the model is handed, why it was built that way, why it cannot look inside, and an experiment that settles it.
+
+<Diagnostic>
+  <Choice
+    id="d1-pieces"
+    skill="pieces"
+    folds={["what-arrives"]}
+    prompt="You send the word “mississippi” to a GPT-4-style model. How many separate things does it receive?"
+    choices={[
+      { label: "Eleven, one for each letter" },
+      { label: "Two", correct: true },
+      { label: "One, the whole word" },
+    ]}
+  />
+  <Choice
+    id="d2-sealed"
+    skill="sealed"
+    folds={["the-sealed-box"]}
+    prompt="Inside the model, each piece of text becomes what?"
+    choices={[
+      { label: "A list of numbers, found by looking up the piece’s number", correct: true },
+      { label: "Its letters, stored in order so the model can read them back" },
+      { label: "A small picture of the word" },
+    ]}
+  />
+  <Choice
+    id="d3-spaced"
+    skill="workarounds"
+    folds={["workarounds-explained"]}
+    prompt="Which is more likely to be counted correctly: “mississippi” or “m i s s i s s i p p i”?"
+    choices={[
+      { label: "The plain word" },
+      { label: "Neither: they are the same letters, so the same result" },
+      { label: "The one with spaces", correct: true },
+    ]}
+  />
+</Diagnostic>
+
+<Act id="what-arrives" n={1} title="What arrives" skill="pieces" recap="Before any of the model runs, a separate program called the tokenizer cuts text into pieces and replaces each with a number. Mississippi becomes two pieces, miss and issippi, numbered 1869 and 27126. The model receives only the numbers.">
+
+When you type a word into a chatbot, the first thing that happens has nothing to do with a neural network. A separate program, the **tokenizer**, cuts your text into chunks called **tokens** (we will say *pieces*). It then swaps each piece for a number from its dictionary. Only those numbers go into the model.
+
+Where would you cut *mississippi*? Decide before you see the real cut.
+
+<Pick
+  id="a1-cut-miss"
+  skill="pieces"
+  kind="predict"
+  multi
+  prompt="The tokenizer cuts *mississippi* into a few pieces. Click the cuts you expect, then Check."
+  figure={<DrawCuts word="mississippi" />}
+  answer={["3"]}
+  answerText="one cut, after the fourth letter: *miss* and *issippi*. It is not the syllable break (mis-sis-sip-pi)."
+  narrower="The tokenizer keeps chunks that are common in English text whole. Is there an ordinary English word at the start of *mississippi*? Where does it end?"
+  hint="Click the cuts you expect, then Check."
+>
+
+The real cut is after the fourth letter: **miss** and **issippi**. *Miss* is an ordinary English word, so it has a piece of its own. The tokenizer does not care about syllables, and it knows nothing about meaning. It cuts wherever its dictionary has a chunk.
+
+</Pick>
+
+Try a longer one.
+
+<Pick
+  id="a1-cut-straw"
+  skill="pieces"
+  kind="predict"
+  multi
+  prompt="And *strawberry*, the word the paper’s introduction mentions. Where are the cuts?"
+  figure={<DrawCuts word="strawberry" />}
+  answer={["2", "4"]}
+  answerText="after *str* and after *aw*: *str*, *aw*, *berry*. The cut does not fall where *straw* ends."
+  narrower="Find the chunk that is a word on its own. What is left at the front, and how is that likely to be cut?"
+  hint="Click the cuts you expect, then Check."
+>
+
+**str**, **aw**, **berry**. You might have cut *straw* and *berry*, the two words it is made from. The tokenizer does not know the word is made of those two.
+
+</Pick>
+
+Now play with it. Each piece has a number, and that number is all the model receives.
+
+<Figure
+  width="wide"
+  caption="Pick a word or type your own, and choose a letter to count. The numbers are the real ones for the words on the buttons and the other words this page carries. Press the button to look inside the pieces: you can, the model cannot."
+  invite="Pick a word, then look inside"
+>
+  <TwoViews />
+</Figure>
+
+Notice the pieces are not the same length. *Mississippi* is two pieces, *strawberry* is three, *hippopotamus* is four, and a common word like *banana* stays whole.
+
+<NumberAnswer
+  id="a1-banana"
+  skill="pieces"
+  kind="apply"
+  prompt="Common words are kept whole. How many pieces does *banana* become?"
+  answer={1}
+  label="Pieces"
+  hints={{
+    "6": "That is the number of letters. Does the tokenizer cut between every letter of a common word?",
+    "3": "Three is the number of syllables (ba-na-na). The tokenizer does not count syllables. Is *banana* a word it has seen many times?",
+  }}
+  narrower="The tokenizer keeps common words whole. Is *banana* common enough to have an entry of its own?"
+>
+
+One piece, number 88847. The model still receives only that number. A single piece does not mean the model can see the letters inside it. Act 3 shows why.
+
+</NumberAnswer>
+
+Here is the code behind those numbers, for anyone who wants to run it.
+
+<Deep label="Cut five words with OpenAI’s tiktoken library">
 
 ```python
 import tiktoken
@@ -35,59 +182,307 @@ banana               -> ['banana']
 attention            -> ['attention']
 ```
 
-*Mississippi* becomes two tokens: `miss` and `issippi`. Not eleven characters. Two chunks, each treated as an atomic unit by every subsequent operation in the network.
+`cl100k_base` is the tokenizer GPT-4 uses. The numbers in the figures above are the values of `tokens` for each word.
 
-Try it yourself — change the word and see what the tokenizer does to it:
+</Deep>
 
-<div className="not-prose my-8">
-  <TokenizerVisualizer targetChar="s" />
-</div>
+One detail: inside a sentence, *mississippi* usually has a space before it, and the space joins the first piece. <Note>In the question “How many s’s are in mississippi?” the pieces are “␣miss” (number 3194, with the space) and “issippi” (27126).</Note> The word on its own is *miss*, number 1869. The same letters can arrive as different numbers.
 
-Notice a few things. `banana` is a single token — any model will count its letters correctly because there is only one thing to look at. `attention` is also one token. But `hippopotamus` becomes four tokens (`hip`, `pop`, `ot`, `amus`), which means counting the letters `p` or `o` requires the model to mentally decompose four different atomic units. That is the source of the failure.
+<p className="sb-next">Why would anyone cut words into odd pieces like this, when letters are right there?</p>
 
-## Why Tokenization Works This Way
+</Act>
 
-The tokenizer was not designed to make character counting easy. It was designed to make training efficient.
+<Act id="why-cut-it-that-way" n={2} title="Why cut it that way" skill="why-pieces" recap="A model could read letters, word pieces or whole words. Letters make the text several times longer, and the work of attention grows with the square of the length. Whole words need an endless dictionary and fail on new words. Word pieces are the compromise, built by repeatedly merging the most common neighbours.">
 
-Processing text character by character would mean sequences hundreds of times longer than necessary. A transformer's self-attention mechanism has $O(N^2)$ complexity in sequence length — double the length, quadruple the computation. Characters also fail to encode useful linguistic structure; the letter `t` alone carries almost no information, but the token `the` carries a great deal.
+The tokenizer was not built to make letter counting easy. Think about the three ways a model could read a page of text: as **letters**, as **word pieces**, or as **whole words**.
 
-The solution, developed in the 1990s for data compression and adapted for NLP, is **Byte Pair Encoding (BPE)**. BPE starts with a vocabulary of individual characters and iteratively merges the most frequent adjacent pairs. After enough merges, common words and syllables become single tokens. The procedure is run on a large corpus, so the resulting vocabulary reflects the statistical structure of the training data.
+<Match
+  id="a2-match"
+  skill="why-pieces"
+  kind="predict"
+  prompt="Put each description with the way of reading it fits best."
+  targets={[
+    { id: "letters", label: "Letters", note: "a, b, c, ..." },
+    { id: "pieces", label: "Word pieces", note: "miss, issippi" },
+    { id: "words", label: "Whole words", note: "mississippi" },
+  ]}
+  items={[
+    { id: "short", label: "The fewest units for the model to read", target: "words", narrower: "Which way of cutting gives the fewest units? Think about how many letters a word has and how many words a sentence has." },
+    { id: "small", label: "The smallest dictionary", target: "letters", narrower: "How many different letters and symbols are there, compared with how many different words?" },
+    { id: "both", label: "Fairly short text, and any new word can still be built", target: "pieces", narrower: "One of the three is short but cannot build a new word, and one builds any word but is long. Which sits between?" },
+  ]}
+/>
 
-For English text, this produces sensible-looking splits. Common words like `the`, `and`, `for`, `attention` end up as single tokens. Rare or compound words get split at morpheme boundaries. The word `miss` is extremely common in English — it appears millions of times as a verb, a title, a prefix. `issippi` appears almost exclusively as the tail of *Mississippi*. The tokenizer learned these patterns and treats them accordingly.
+Here is the same sentence cut all three ways. Switch between them and watch three things: how many units there are, how big the dictionary has to be, and how much work attention does.
 
-Neither `miss` nor `issippi` is a character sequence in the model's representation. Each is a single embedding vector — a point in a 4,096-dimensional space that the model learned to associate with all the contexts those tokens appeared in during training.
+<Figure
+  width="wide"
+  caption="One sentence, cut three ways. The counts are real: the word-piece cut is cl100k_base, and a ␣ marks a space. The bars use a 37-word paragraph from this post."
+  invite="Switch the cut"
+>
+  <ThreeWays />
+</Figure>
 
-## The Architecture Cannot Look Inside Tokens
+The last bars come from how attention works. Every unit is compared with every other unit, so doubling the length quadruples the work. Letters turn the paragraph into 195 units instead of 43: about 4.5 times longer, and about 21 times more comparisons.
 
-Here is the key constraint: the transformer's attention mechanism operates over tokens, not characters. When the model processes `['miss', 'issippi']`, the attention layers compute relationships between those two vectors. There is no mechanism to attend to the second character of the first token. The architecture does not expose sub-token structure.
+Whole words are shortest, but they need a dictionary entry for every form of every word and have nothing at all for a word they have never met, like a new name.
 
-This is not a fixable limitation with prompt engineering — it is baked into the computation graph. Matthew Guzdial, an AI researcher at the University of Alberta, put it plainly: *"When it sees the word 'the', it has this one encoding of what 'the' means, but it does not know about 'T', 'H', 'E'."*
+Word pieces sit in the middle. The method is **byte pair encoding** (BPE). It starts with single characters, then repeatedly merges the pair that occurs together most often in a large body of text, until the dictionary reaches the size the builders chose. Common words end up whole. Rare words end up as a few common chunks.
 
-The model's representation of `miss` encodes everything it learned about the token `miss` from training — that it can be a verb, a title, a prefix, that it appears before `you` and `out` and `the point` — but it does not structurally encode the character sequence `m-i-s-s`. That information may or may not have been implicitly learned through co-occurrence patterns, but it is not directly accessible.
+The idea came from data compression, described by Philip Gage in 1994, and Sennrich and colleagues brought it to language models in 2015.
 
-Counting letters in a word requires the model to do something it was never explicitly trained to do: decompose a semantic unit back into its constituent characters. For a single-token word like `banana`, this implicit decomposition is easy — the model has seen countless training examples discussing "b-a-n-a-n-a" spelling, and the token maps cleanly. For multi-token words, the model must integrate character-level information across token boundaries without any architectural support.
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="why-pieces"
+  claim="Reading letter by letter would simply be better. The builders chose wrong."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Letters make the text 4.5 times longer and the work about 21 times bigger", correct: true },
+    { label: "Nothing: letters are the natural unit, and pieces are only a habit from the early days", narrower: "Look at the paragraph in the figure. How many units does it become as letters, and what happens to the number of pairs attention has to compare?" },
+    { label: "Letter models could never learn to spell, so they would be bad at counting as well", narrower: "A letter model receives every letter. Could it fail at spelling for that reason? Think about what letters cost instead." },
+  ]}
+>
 
-## Real Numbers on the Failure
+It is a trade. Letters would fix counting and slow down everything else, and everything else is what most people use models for. The decision was made for cost, and the cost is real.
 
-A 2024 paper, *"Counting Ability of Large Language Models and Impact of Tokenization"* (arxiv:2410.19730), ran controlled experiments on exactly this problem using GPT-4o mini. They kept the counting task identical and varied only the tokenization format of the input.
+</Choice>
 
-The results are stark:
+<p className="sb-next">So the model receives numbered pieces. What can it do with a number?</p>
 
-<div className="not-prose my-8">
-  <CountingAccuracyChart />
-</div>
+</Act>
 
-The same model, the same task, the same question — with accuracy ranging from 2% to 96.8% depending solely on how the input was formatted. When the input was presented as raw text, BPE grouped multiple letters into single tokens and accuracy collapsed. When each character was forced into its own token (space-delimited or comma-delimited), accuracy recovered dramatically.
+<Act id="the-sealed-box" n={3} title="The sealed box" skill="sealed" recap="Each piece’s number picks one row of a table, and that row of numbers is all the model has for the piece. Attention and the layers after it work on those rows. The letters inside the piece are not in the row, so the model cannot read them off. It can only recall what it learned about the piece’s spelling from training text.">
 
-This is not a coincidence. It is direct confirmation that the counting failure is a tokenization artifact, not a reasoning failure. When every character has its own token, the model can count by attending sequentially across the sequence. When characters are merged into multi-character tokens, the model has to perform character-level reasoning over semantic-level units — and it cannot do this reliably.
+Take the piece *issippi* and its number, 27126. The model cannot do arithmetic with a piece’s number: 27127 is the next number, but the piece it names is unrelated.
 
-The paper also found an interesting asymmetry: rare letters like `z` (appearing in ~0.07% of training text) were counted more accurately than common letters like `e` (~12.7%). The hypothesis is that rare-letter tokens carry less embedded semantic interference — the model does not have to disentangle the character identity from layers of learned meaning.
+<Choice
+  id="a3-lookup"
+  skill="sealed"
+  kind="predict"
+  prompt="The model is handed 27126. What is the very first thing it does with that number?"
+  choices={[
+    { label: "Turns it back into letters, so it can read the word", narrower: "The cutting was done by the tokenizer, before the model. Is there a step in the model that reverses it?" },
+    { label: "Feeds it in as it is, one single number", narrower: "27126 and 27127 are neighbours as numbers, but the pieces they name are unrelated. Is a raw number a good way to say what a piece means?" },
+    { label: "Looks it up in a table, and gets a list of numbers back", correct: true },
+  ]}
+>
 
-## The Workarounds That Actually Work
+That is the first layer of every language model: an **embedding table**. It has one row for every piece in the dictionary. The number picks the row, and the row, a list of numbers the model learned during training, is what goes into the rest of the model.
 
-Two techniques consistently improve performance, and they are now used automatically by frontier models:
+</Choice>
 
-**Force character-level tokenization.** Ask the model to spell out the word first: *"Spell 'mississippi' letter by letter, then count the s's."* Spelling forces each letter to become its own token in the output, which the model can then operate on. It is essentially prompting the model to perform the same character-separation that the researchers did in their experiments.
+Follow one piece through.
+
+<Steps
+  figure={<SealedBox />}
+  caption="One piece, *issippi*, on its way into the model."
+  illustrative="The row of numbers is made up. The piece and its number, 27126, are real."
+>
+<Step>
+
+**A number.** The tokenizer turns the piece *issippi* into its number, 27126. From here on, the text is gone.
+
+</Step>
+<Step>
+
+**A lookup.** The model has a big table with one row for every piece in its dictionary. The number picks a row.
+
+</Step>
+<Step>
+
+**A row of numbers.** The row is all the model has for this piece. Our made-up row has 8 numbers. The 2017 Transformer used 512 per piece, and larger models use more. Tap or point at a number. It is one number.
+
+</Step>
+<Step>
+
+**Where are the letters?** The piece was *i-s-s-i-p-p-i*. Those letters are not written anywhere in the row. Everything else in the model, attention and the layers after it, works on rows like this one.
+
+</Step>
+</Steps>
+
+This is the central idea of the post. The paper that we read in the next act puts it this way: each piece is mapped directly to its embedding with no extra information, so properties of a piece, such as how many *r*’s it contains, are only known to the model if it can infer them from its training text.<Note>Zhang, Cao and You, “Counting Ability of Large Language Models and Impact of Tokenization” (arXiv:2410.19730), section 4.1.</Note>
+
+<Choice
+  id="a3-flaw"
+  kind="flaw"
+  skill="sealed"
+  claim="The model has read *mississippi* spelled out millions of times, so it knows how many s’s it has."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "It may recall some spelling, but the input gives it no way to read the letters off", correct: true },
+    { label: "Nothing: after that much reading of the spelling, it can read the letters off the input", narrower: "Reading a spelling in training is one thing. When the question arrives, does the row for the piece contain the letters? What would the model have to do instead?" },
+    { label: "Nothing has ever shown it a spelled-out word, because all text is cut into pieces", narrower: "Text that spells words out, like m-i-s-s, is cut into pieces too, and those pieces are single letters. So is spelled-out text part of training?" },
+  ]}
+>
+
+That is the honest version. The model may recall something about how *issippi* is spelled from text it has read, and recalling can work, which is why models are sometimes right. But recall is not looking. Nothing in the row lets it check, so it can be confidently wrong.
+
+</Choice>
+
+A one-piece word like *banana* does not escape this. Its row holds everything the model learned about *banana*, and no letters. Any counting has to be recalled, not read.
+
+That is an argument. It sounds right, but an argument is not evidence.
+
+<p className="sb-next">Is there an experiment that could settle it?</p>
+
+</Act>
+
+<Act id="the-experiment" n={4} title="The experiment" skill="experiment" recap="Researchers gave GPT-4o mini random strings of a and b and asked it to count the a’s, writing the same strings four ways. When each letter was its own piece and the model counted step by step, 96.8% of short strings were right, against 45.7% for plain letters. On the longest strings plain letters fell to 2.0%. Rare letters were counted better than common ones.">
+
+Here is a way to test it. Keep the task the same and change only how the letters arrive.
+
+In 2024, Xiang Zhang, Juntai Cao and Chenyu You did exactly that with GPT-4o mini.<Note>“Counting Ability of Large Language Models and Impact of Tokenization”, arXiv:2410.19730.</Note> They gave it random strings of the letters *a* and *b* and asked it to count the *a*’s, counting step by step. They wrote each string four ways, shown below, so that the tokenizer cuts it differently. With plain letters it merges two to four letters into a piece. With a space or comma between letters it separates them, though each delimiter sticks to a letter. With every letter in quotes, each letter lands in a piece of its own.
+
+<Figure
+  width="wide"
+  caption="The four ways of writing one string. Results are from Table 1 of the paper: GPT-4o mini, counting a’s in random strings of a and b, 1,000 strings per bar. The bars fill in once you have guessed."
+  invite="Guess first, then explore"
+>
+  <CountingChart gateId="a4-guess" />
+</Figure>
+
+<Estimate
+  id="a4-guess"
+  skill="experiment"
+  kind="predict"
+  prompt="Strings of 10 to 20 letters, counted step by step, with each letter in quotes so it is a piece of its own. What share did GPT-4o mini count right?"
+  min={0}
+  max={1}
+  step={0.01}
+  initial={0.5}
+  answer={0.968}
+  tolerance={0.1}
+  format="percent"
+  bar
+  valueLabel="Share counted correctly"
+  minLabel="none"
+  maxLabel="all"
+  tooLow="When every letter is its own piece, the model can count pieces. Would that make the task hard or easy for it?"
+>
+
+96.8%. With plain letters, merged into pieces of two to four, the same model on the same strings got 45.7%.
+
+</Estimate>
+
+Use the switches on the chart. The longer the string, the worse every format does. With step-by-step counting, plain letters come last and letters in quotes come first at every length. On the longest strings, 30 to 40 letters, plain letters were counted right 2.0% of the time. With every letter in quotes, 56.1%.
+
+Only how the letters arrived changed.
+
+One more thing the chart shows. Without counting step by step, accuracy collapses as strings get longer, whatever the format: the paper reports a fall from about 50% to about 8% for the *a* and *b* strings. So step-by-step counting and a one-letter-per-piece format both matter. The best result needs both.
+
+<Choice
+  id="a4-rules-out"
+  skill="experiment"
+  kind="explain"
+  prompt="The same model, given the same task, did far better when only the cut changed. What does that rule out?"
+  choices={[
+    { label: "That the tokenizer has any effect on how well a model counts", narrower: "The cut is the only thing that changed and the results moved. Does that point to tokenization mattering, or not mattering?" },
+    { label: "That the model simply cannot count", correct: true },
+    { label: "That a long string is harder to count than a short one", narrower: "Switch the chart to 30 to 40 letters. Did all four formats still get worse as the strings got longer?" },
+  ]}
+>
+
+A model that could not count would not count better when the same string is written differently. So the failure is not simply a missing ability to count. It is tied to how the letters reach the model. That is evidence, where Act 3 was an argument. It does not make the model perfect: at 30 to 40 letters even the best format was right 56.1% of the time.
+
+</Choice>
+
+<Choice
+  id="a4-sealed"
+  role="callback"
+  skill="sealed"
+  kind="connect"
+  prompt="In the quoted version each letter is a piece of its own. Given what the sealed box showed, why does that help?"
+  choices={[
+    { label: "The quotes tell the model that it is counting letters, so it takes more care", narrower: "The plain version had the same instructions and the same letters. What differed was how they were cut. What does a piece that is one letter give the model?" },
+    { label: "The model can now look inside the pieces and read the letters there", narrower: "Did anything open the pieces? Each piece is now a single letter. What does the sealed box hold for a one-letter piece?" },
+    { label: "An *a* is now one row and a *b* another, so counting *a*’s is counting rows", correct: true },
+  ]}
+>
+
+Nothing was opened. The cut changed what is inside each piece. The paper’s argument is that once every piece is one letter, the model no longer has to know what is hidden in a piece: identical letters give identical rows, which attention can match.
+
+</Choice>
+
+One more result, because it is odd. The paper also counted letters of very different frequency in English text: *z* is rare, *e* is common.
+
+<Figure
+  caption="Counting each letter in strings of 80 to 100 letters, with letters in quotes and counting step by step (Table 4 of the paper). The rarer the letter, the higher the score. Letter frequencies are the paper’s, from Wikipedia."
+>
+  <RareLetters />
+</Figure>
+
+*z* beat *e* by about ten points. The authors suspect that a rare letter carries less other meaning in the model’s row, so there is less to get in the way. That is their hypothesis, not a measured result.
+
+<p className="sb-next">If the cut is the culprit, can we choose how our own question is cut? Yes, and now the tricks you may have heard of make sense.</p>
+
+</Act>
+
+<Act id="workarounds-explained" n={5} title="Workarounds, explained" skill="workarounds" recap="You cannot open the pieces, but you can change how a question is cut. Spaces, commas or quotes between letters, or asking the model to spell the word out first, put each letter in a piece of its own. Counting step by step helps too. Combined, they gave the best results in the experiment.">
+
+You cannot change the tokenizer, but you can change what you type. Here is *mississippi* written six ways.
+
+<Match
+  id="a5-match"
+  skill="workarounds"
+  kind="apply"
+  prompt="Which of these give the model one letter per piece, and which leave several letters in a piece?"
+  targets={[
+    { id: "one", label: "One letter in each piece", note: "counting letters is counting pieces" },
+    { id: "many", label: "Several letters in a piece", note: "some letters are hidden inside" },
+  ]}
+  items={[
+    { id: "plain", label: "mississippi", target: "many", narrower: "Act 1 cut this word into two pieces. Can two pieces hold eleven letters one each?" },
+    { id: "upper", label: "MISSISSIPPI", target: "many", narrower: "Capitals do not change the idea that common chunks are kept whole. Would a letter be alone in a piece here? Try it in the figure below." },
+    { id: "spaced", label: "m i s s i s s i p p i", target: "one", narrower: "Each space is glued to the letter after it. Does a piece then hold one letter, or several?" },
+    { id: "comma", label: "m,i,s,s,i,s,s,i,p,p,i", target: "one", narrower: "A comma is glued to the next letter. Does a piece then hold one letter, or several?" },
+    { id: "lines", label: "one letter on each line", target: "one", narrower: "A line break is a piece of its own. Between two breaks, how many letters are there?" },
+  ]}
+/>
+
+Check the answer in the figure. Every row is cut by the real tokenizer.
+
+<Figure
+  width="wide"
+  caption="Six ways to write *mississippi*, cut by the real cl100k_base tokenizer. The s’s are marked. A ␣ is a space and a ↵ is a line break. Choose a way to write it."
+  invite="Choose a way to write the word"
+>
+  <FormatChips />
+</Figure>
+
+With spaces or commas, four pieces hold an s, one each, so counting the s’s is counting pieces. With the plain word, two pieces hold two each, and the numbers do not say so.
+
+A detail worth noticing: the letter *i* has different numbers depending on what is stuck to it. Alone on a line it is 72. After a space it is 602. After a comma it is 11538.
+
+The model has to learn that all of those are the same letter. That is one reason these tricks help but are not perfect, and why the paper’s quoted format, where the letter stands apart from its delimiters, did best.
+
+A well-known trick is to ask the model to spell the word first.
+
+<Figure
+  width="wide"
+  caption="Ask the model to spell the word, and it writes the letters out. Then it reads back what it wrote. Pieces are cut by the real tokenizer."
+>
+  <SpellOut />
+</Figure>
+
+<Choice
+  id="a5-sure"
+  kind="sure"
+  skill="workarounds"
+  claim="Spelling the word out works because it lets the model see the letters."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: spelling the word out is exactly how the model gets to see its letters", narrower: "Spelling out changes what the model writes. Did anything open the pieces of the word it received?" },
+    { label: "Spelling out works only because the reply is shorter than the question", narrower: "Is the reply shorter? Look at the figure: what does the model write, and how does it read that back?" },
+    { label: "It still sees no letters: it writes them as pieces, then reads its own writing", correct: true },
+  ]}
+>
+
+The model still receives *mississippi* as two numbers. What changes is what comes next: it writes the letters out, one to a piece, and then reads back its own writing. That is the experiment’s best case, with the model writing the format itself.
+
+</Choice>
+
+<Deep label="The prompt, and the model’s answer">
 
 ```python
 # Instead of:
@@ -98,33 +493,34 @@ Two techniques consistently improve performance, and they are now used automatic
 # Model output: "m-i-s-s-i-s-s-i-p-p-i. That's 4 s's."
 ```
 
-**Chain-of-thought reasoning.** The paper found that CoT is necessary but not sufficient. With CoT enabled and character-separated input, accuracy reached 96.8%. With CoT disabled, even character-separated input produced poor results. The model needs both the architectural access to individual characters (via tokenization) and the reasoning steps to count them correctly.
+The model output shown illustrates the kind of answer this prompt asks for.
 
-## What GPT-4o Does Differently
+</Deep>
 
-GPT-4o uses a different tokenizer (`o200k_base`, 200,000-token vocabulary versus the 100,000 of `cl100k_base`). Running the same experiment:
+<NumberAnswer
+  id="a5-count"
+  role="callback"
+  skill="pieces"
+  kind="apply"
+  prompt="Write *strawberry* with a space between every letter: s t r a w b e r r y. How many pieces does the tokenizer cut that into?"
+  answer={10}
+  label="Pieces"
+  hints={{
+    "3": "That is the plain word, *str*, *aw*, *berry*. With spaces between the letters, is there any chunk left to keep whole?",
+    "9": "Count the letters of *strawberry* again. Each one ends up alone in a piece.",
+    "11": "Count the letters of *strawberry*, not *mississippi*.",
+    "20": "Each space is glued to the letter after it, not a piece of its own.",
+  }}
+  narrower="Each letter is a piece of its own, with its space stuck to the front. How many letters are there in *strawberry*?"
+>
 
-```python
-enc_o = tiktoken.get_encoding("o200k_base")  # GPT-4o
-enc_4 = tiktoken.get_encoding("cl100k_base")  # GPT-4
+Ten pieces: `s`, ` t`, ` r`, ` a`, ` w`, ` b`, ` e`, ` r`, ` r`, ` y`. The plain word was three.
 
-for enc_name, enc in [("GPT-4o", enc_o), ("GPT-4", enc_4)]:
-    tokens = enc.encode("mississippi")
-    print(f"{enc_name}: {[enc.decode([t]) for t in tokens]}")
-```
+</NumberAnswer>
 
-```
-GPT-4o: ['miss', 'issippi']
-GPT-4:  ['miss', 'issippi']
-```
+Here is the experiment’s other half, in code. Running it reproduces the cuts in the figure.
 
-The tokenization is identical. GPT-4o did not solve the problem by changing the tokenizer. Its improved performance on character counting tasks comes from better chain-of-thought training and process supervision — the model learned to mentally decompose tokens as part of its reasoning process, which is slower and more error-prone than having character-level access built into the architecture.
-
-This is why newer models sometimes get *mississippi* right: not because they see characters, but because they have been trained on enough examples of the `spell-it-out` reasoning strategy to apply it automatically.
-
-## The Space-Separated Trick
-
-You can reproduce the paper's findings directly:
+<Deep label="Cut the word plain and with spaces (tiktoken)">
 
 ```python
 import tiktoken
@@ -146,22 +542,224 @@ Natural:  ['miss', 'issippi']
 Spaced:   ['m', ' i', ' s', ' s', ' i', ' s', ' s', ' i', ' p', ' p', ' i']
 ```
 
-In the spaced version, each character becomes its own token (with a leading space, which BPE treats as part of the token). Now when you ask the model to count s's in the space-separated string, it is counting tokens — a trivial sequential operation that transformers handle correctly.
+In the spaced version each letter becomes its own piece, with its leading space attached. Counting the s’s is then counting pieces.
 
-## What Would Actually Fix This
+</Deep>
 
-The honest answer is that current tokenization is the wrong abstraction for tasks requiring character-level reasoning. Several approaches have been tried:
+<p className="sb-next">These are patches, not cures. What would a real fix cost?</p>
 
-**Character-level models** process text one character at a time. They trivially handle letter counting. The cost is that sequences become very long (a 1,000-word document becomes ~6,000 characters), and $O(N^2)$ attention becomes prohibitively expensive. These models have consistently underperformed BPE-based models on everything *except* character-level tasks.
+</Act>
 
-**Byte-level tokenization** processes raw UTF-8 bytes rather than character n-grams. Models like Meta's LLaMA 3 and some of Google's Gemma variants use byte fallbacks for out-of-vocabulary text. This does not solve the counting problem for common words, which still get merged into multi-byte tokens, but it handles rare and multilingual text more gracefully.
+<Act id="the-price-of-a-fix" n={6} title="The price of a fix" skill="price" recap="A newer tokenizer changes the cut but not the fact that there is a cut. Real fixes exist: letters or bytes as pieces, bytes in patches, or handing the count to a program. Each one buys exact letters at a price: longer sequences, a more complex model, or a tool to call.">
 
-**ByT5** (Xue et al., 2022) is a byte-level sequence-to-sequence model that demonstrated competitive performance on many tasks while naturally handling character-level operations. It works, but the long-sequence cost is real: ByT5 requires roughly 5x more compute per token than its BPE-equivalent.
+Newer models use newer tokenizers. GPT-4o’s is called `o200k_base`. Its dictionary is about twice the size, with roughly 200,000 pieces instead of about 100,000. You might hope that this fixes letter counting.
 
-**MegaByte** (2023) proposed a hierarchical approach: process text in small fixed-size patches at the outer level, then decode each patch character by character at the inner level. This preserves character-level access while keeping sequences short. It has not been adopted at scale.
+<Deep label="Compare the two tokenizers (tiktoken)">
 
-The practical situation is this: BPE wins because it makes everything else faster, and everything else is more commercially important than letter counting. The workarounds — spell it out, use CoT, add spaces — work well enough that the problem does not block deployment.
+```python
+enc_o = tiktoken.get_encoding("o200k_base")  # GPT-4o
+enc_4 = tiktoken.get_encoding("cl100k_base")  # GPT-4
 
-What makes this worth understanding is what it reveals about how language models actually work. The model does not read. It does not process your words the way you do when you read them. It operates on a compressed statistical representation of the text, and that representation makes some operations easy and some operations surprisingly hard. Letter counting is one of the surprising ones — not because of model intelligence, but because of an engineering choice made at a level most users never see.
+for enc_name, enc in [("GPT-4o", enc_o), ("GPT-4", enc_4)]:
+    tokens = enc.encode("mississippi")
+    print(f"{enc_name}: {[enc.decode([t]) for t in tokens]}")
+```
 
-The model does not know what letters are in the word *miss*. It knows everything about what the word *miss* means.
+```
+GPT-4o: ['miss', 'issippi']
+GPT-4:  ['miss', 'issippi']
+```
+
+</Deep>
+
+For *mississippi* it does not: both tokenizers cut it into *miss* and *issippi* (with different numbers, 15399 and 43884 in the newer one). For other words the cut moves: the newer tokenizer cuts *strawberry* into *st*, *raw*, *berry*, against *str*, *aw*, *berry*. A new dictionary changes where the cuts fall. It does not remove the cuts.
+
+So what would? There are three real options, each with a price.
+
+<Figure
+  width="wide"
+  caption="Three ways to get at the letters, with what each costs. The cost of letters uses the 37-word paragraph from Act 2. Sources are the papers’ own abstracts."
+  invite="Choose a fix"
+>
+  <FixMenu />
+</Figure>
+
+<Choice
+  id="a6-price"
+  skill="price"
+  kind="apply"
+  prompt="An app asks a model to count letters in customers’ words all day. Which change costs the least and gives an exact count?"
+  choices={[
+    { label: "Retrain the model to read letters as pieces", narrower: "What happens to the length of every text, and to the number of pairs attention compares? Use the paragraph from Act 2." },
+    { label: "Ask customers to put a space between the letters", narrower: "Spacing helped in the experiment, but even the best format reached only 56.1% at 30 to 40 letters. Is that an exact count?" },
+    { label: "Let the model call a small program that counts", correct: true },
+  ]}
+>
+
+Counting in a program is exact and does not depend on the cut. The price is a tool to call. Everything else in the menu changes the model or hopes that a format holds up.
+
+</Choice>
+
+<Choice
+  id="a6-connect"
+  role="callback"
+  skill="why-pieces"
+  kind="connect"
+  prompt="Which act explains why today’s models do not simply read letters?"
+  choices={[
+    { label: "Act 2: letters make the text longer and attention’s work far bigger", correct: true },
+    { label: "Act 3: a piece is a row of numbers, and nothing more", narrower: "Act 3 was about what the model has for a piece. Which act was about how long the text gets when cut into letters?" },
+    { label: "Act 4: the experiment shows that pieces always fail at counting", narrower: "Act 4 compared ways of writing the string. Did it say anything about what letters would cost on a normal page of text?" },
+  ]}
+>
+
+It is the cost from Act 2. The longer text is the price of the byte and letter fixes, and the patch idea exists to pay less of it.
+
+</Choice>
+
+The honest summary is that word pieces won because they make everything else faster, and letter counting is a small part of what models are used for. The workarounds work well enough that the problem rarely blocks anything, and the experiment shows when they do not.
+
+Back to the start. You were asked why a model that can write a compiler cannot count the s’s in *mississippi*.
+
+<Choice
+  id="a6-close"
+  role="callback"
+  skill="sealed"
+  kind="connect"
+  prompt="Pick again. Which explanation is closest?"
+  choices={[
+    { label: "It is bad at counting, and cannot keep a tally", narrower: "The same model counted 96.8% of short strings right when only the cut changed. What does that say about its ability to count?" },
+    { label: "It cannot see the letters: it gets numbered pieces", correct: true },
+    { label: "It never learned how words are spelled, so it has no idea of the letters", narrower: "It may well recall spellings from its training text. What is missing at the moment of the question?" },
+  ]}
+>
+
+The model is neither bad at counting nor ignorant of spelling. It is handed a row of numbers where you see letters, and it has to count something that was never shown to it.
+
+</Choice>
+
+<p className="sb-next">One thing still seems to contradict all this: the model can write a word backwards.</p>
+
+</Act>
+
+## One more, for the curious
+
+You have seen that the model cannot look inside a piece. Yet ask one to reverse *mississippi* and it can often write *ippississim* correctly.
+
+<Figure
+  caption="Reading and writing. The model receives two pieces and writes four different ones. The cut is the real cl100k_base cut of each word."
+>
+  <ReadWrite />
+</Figure>
+
+<Choice
+  id="edge-reverse"
+  role="edge"
+  kind="edge"
+  skill="sealed"
+  prompt="How can a model reverse a word if it cannot see the letters?"
+  choices={[
+    { label: "It must see the letters after all, somewhere deep inside the model", narrower: "Act 3 looked at what the model has for a piece. Was there any place in that row where the letters were written?" },
+    { label: "Reversing never needs any spelling, only the order of the pieces, which it knows", narrower: "To write the letters backwards, the model has to write letters. Where could letters come from, if the pieces it received were numbers?" },
+    { label: "It recalls how the pieces are spelled and writes the result out, with nothing to add up", correct: true },
+  ]}
+>
+
+That is a likely explanation. Writing *ippississim* means choosing four pieces the model never received, and choosing them takes knowing how *miss* and *issippi* are spelled. That knowledge can come from training text that spelled words out. It is recall, one step at a time, with no tally to keep across pieces. Counting asks for more, because the model has to keep a running total over every piece at once. This post has not tested this explanation.
+
+</Choice>
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs more than one act, and last, how you would explain the idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <NumberAnswer
+    id="f-price"
+    skill="price"
+    prompt="Cutting a text into letters makes it 4 times longer. Attention compares every piece with every piece. By what factor does that work grow?"
+    answer={16}
+    label="Times more work"
+    hints={{
+      "4": "That is how much longer the text gets. The work is every piece against every piece, so it is the length times the length.",
+      "8": "Doubling the length of 4 is not what is being asked. Every piece is compared with every piece: 4 times 4.",
+    }}
+    narrower="If there were n pieces, there would be n × n comparisons. Now the text is 4 times longer."
+  />
+  <Choice
+    id="f-pieces"
+    skill="pieces"
+    prompt="You ask a GPT-4-style model to count the p’s in *hippopotamus*. What does it receive?"
+    choices={[
+      { label: "The letters h, i, p, p, o, p, o, t, a, m, u, s, one at a time", narrower: "Act 1 cut this word with the tokenizer. Did it keep the letters apart?" },
+      { label: "A few numbered pieces (*hip*, *pop*, *ot*, *amus*), with no letters shown", correct: true },
+      { label: "One number for the whole word", narrower: "Common words are kept whole. Is *hippopotamus* common enough, or did the tokenizer cut it?" },
+    ]}
+  />
+  <Choice
+    id="f-experiment"
+    skill="experiment"
+    prompt="In the experiment, the plain string and the quoted string held the same letters. The quoted one was counted far better. What does that show?"
+    choices={[
+      { label: "Quotes make models count correctly, so the problem is solved", narrower: "On the longest strings even the quoted format reached only 56.1%. Is that the same as counting correctly?" },
+      { label: "The cut affects counting, and the model can count", correct: true },
+      { label: "The model understands the quotes as an instruction to count carefully", narrower: "The instruction was the same in all four. What changed?" },
+    ]}
+  />
+  <Choice
+    id="f-sealed"
+    skill="sealed"
+    prompt="What does the model have for the piece *issippi*?"
+    choices={[
+      { label: "The letters i, s, s, i, p, p, i, held in order", narrower: "Act 3 followed this piece into the model. What did the lookup return?" },
+      { label: "A row of numbers looked up by the piece’s number", correct: true },
+      { label: "The number of each letter the piece holds", narrower: "Could the model read off how many s’s the piece holds? What would that make of the claim that it cannot?" },
+    ]}
+  />
+  <Choice
+    id="f-why"
+    skill="why-pieces"
+    prompt="Why does a tokenizer keep common words whole instead of cutting everything into letters?"
+    choices={[
+      { label: "It keeps the text short, so attention has far fewer pairs to compare", correct: true },
+      { label: "Letters carry no information, so pieces are always better", narrower: "Letters carry something. A letter model could read every letter. What did the comparison in Act 2 say was the problem?" },
+      { label: "A dictionary of whole words is smaller than a dictionary of letters", narrower: "How many different letters and symbols are there, compared with how many different words?" },
+    ]}
+  />
+  <Choice
+    id="f-workaround"
+    skill="workarounds"
+    prompt="Which request is most likely to get the right number of s’s in a long word?"
+    choices={[
+      { label: "“Spell it one letter at a time, then count the s’s.”", correct: true },
+      { label: "“How many s’s are in the word?” with nothing else added", narrower: "That leaves the word as a few pieces with hidden letters. What could you change about the request?" },
+      { label: "“Answer fast, and do not show any steps, just the number.”", narrower: "Without steps, accuracy fell sharply on longer strings in the experiment. Which request gives the model something to count?" },
+    ]}
+  />
+  <Choice
+    id="f-mixed"
+    skills={["experiment", "pieces"]}
+    prompt="A new report says a model miscounts the words in a long sentence. Is it the same cause, and what would tell you?"
+    choices={[
+      { label: "Not sure: rerun Act 4 with these sentences in other formats and compare", correct: true },
+      { label: "Yes, the same cause, for sure: a model never sees letters or words", narrower: "Most words are whole pieces. Is the unit being counted hidden in the same way? What could you run to find out?" },
+      { label: "No: counting words has nothing to do with pieces, so there is nothing to test", narrower: "Pieces decide what the model receives, and a word can be several pieces. Is it really unrelated? How would you find out?" },
+      ]}
+  >
+
+The experiment’s method is the answer. Hold the sentences fixed and change how they are cut: one word to a line, or every word in quotes. If accuracy moves with the format, the cut matters. If it does not, something else is at work. Length alone also hurts counting: in the paper even the best format fell as strings got longer.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="sealed"
+    prompt="A colleague asks why a model that can write a compiler cannot count the s’s in *mississippi*. Which explanation would you give?"
+    choices={[
+      { label: "Counting is too hard for it: models can only handle questions that need no arithmetic at all.", narrower: "It counted 96.8% of short strings right when only the cut changed. Does that sound like a model that cannot count?" },
+      { label: "It never sees the word spelled out, so it has nothing to count, and so it guesses with no knowledge of the letters at all.", narrower: "It may have seen spellings in training. The point is what it has at the moment of the question. What does it receive?" },
+      { label: "It gets a couple of numbered pieces, not letters, so it can only recall the spelling.", correct: true },
+    ]}
+  />
+</CheckYourself>

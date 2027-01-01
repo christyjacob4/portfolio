@@ -1,90 +1,198 @@
 ---
 title: "RLHF - Teaching Language Models to Follow Human Intent"
 publishedAt: "2026-04-03"
-summary: "From raw language models to aligned assistants: supervised fine-tuning, reward modeling, PPO, DPO, and Constitutional AI - with interactive visualizations, math, and PyTorch code."
+summary: "A raw language model only continues text. Rank replies and watch a scorer learn from you, push a model towards high scores and watch it drift until a leash holds it back, then see how DPO and AI feedback change the recipe."
 image: "/blog/rlhf/cover.jpg"
 published: true
+layout: story
 ---
 
-A language model trained on the internet can write poetry, generate code, and answer trivia. But ask it a simple question like "How do I pick a lock?" and it will cheerfully explain, because its training objective was *predict the next token*, not *be helpful and safe*.
+<p className="sb-lede">Ask a language model to write a Python function that sorts a list.</p>
 
-The gap between "good at predicting text" and "good at following human intent" is the **alignment problem**. Closing that gap is what RLHF (Reinforcement Learning from Human Feedback) is about, and it's arguably the most consequential technique in modern AI. It transformed GPT-3 (impressive but unreliable) into ChatGPT (useful and mostly safe). It turned a text completion engine into an assistant.
+A model that has only read the internet carries on your text the way the internet would. Here are three ways it might carry on. They are examples of the kind of text a raw model can produce, written for this post.
 
-This post walks through the entire RLHF pipeline, from the math to the code, with interactive diagrams at every stage. We'll cover:
+<Figure caption="One prompt and three continuations of it. One is what you wanted." label="One prompt and three continuations">
+  <Continuations />
+</Figure>
 
-1. Why pre-training alone isn't enough
-2. Supervised Fine-Tuning (SFT): learning from demonstrations
-3. Reward Modeling: learning human preferences
-4. PPO: the RL optimization loop
-5. DPO: skipping the reward model entirely
-6. Constitutional AI: using AI feedback instead of human feedback
-7. The practical challenges that make alignment hard
+The other two are perfectly ordinary text, the kind the web is full of. Nothing is broken. The model is doing exactly what it was trained to do.
 
-Let's begin.
+So here is the question this post answers: **how do you train a model for “what the person wanted”, when nobody can write that down as a formula?**
 
----
+The answer has three stages, and each uses a different kind of learning. You will do each one yourself. You will rank replies and watch a scorer learn from your choices, then push a model towards high scores and watch it drift until a leash holds it back. It is the recipe behind InstructGPT (Ouyang et al., 2022), where the people rating replies preferred the outputs of a model with 1.3 billion parameters to those of GPT-3 with 175 billion, a hundred times larger.
 
-## Part I: The Alignment Problem
+<Diagnostic>
+  <Choice
+    id="d1-objective"
+    skill="continues"
+    folds={["the-model-that-only-continues"]}
+    prompt="A pre-trained language model was trained to do one thing. What?"
+    choices={[
+      { label: "Be helpful to the person typing" },
+      { label: "Predict the next token of text", correct: true },
+      { label: "Answer questions correctly" },
+    ]}
+  />
+  <Choice
+    id="d2-compare"
+    skill="scorer"
+    folds={["which-is-better"]}
+    prompt="Which is easier for a person to do, and to do consistently?"
+    choices={[
+      { label: "Give each answer a score out of 100" },
+      { label: "Write the perfect answer from scratch" },
+      { label: "Say which of two answers is better", correct: true },
+    ]}
+  />
+  <Choice
+    id="d3-nolimit"
+    skill="leash"
+    folds={["more-reward-on-a-leash"]}
+    prompt="You train a model to maximise a learned score, with no other limit. What do you expect?"
+    choices={[
+      { label: "It becomes the ideal assistant" },
+      { label: "It finds strange replies that the score over-rates", correct: true },
+      { label: "Nothing changes, because the score is fixed" },
+    ]}
+  />
+  <Choice
+    id="d4-dpo"
+    skill="dpo"
+    folds={["straight-from-the-preferences"]}
+    prompt="DPO removes two things from the RLHF pipeline. Which?"
+    choices={[
+      { label: "The separate reward model, and the loop that samples new replies", correct: true },
+      { label: "The comparisons made by people, and the starting model" },
+      { label: "The fine-tuning stage, and the comparisons" },
+    ]}
+  />
+</Diagnostic>
 
-### What pre-training actually optimizes
+<Act id="the-model-that-only-continues" n={1} title="The model that only continues" skill="continues" recap="A pre-trained model is trained to predict the next token, so it rates a reply by how likely it is as text, not by whether it helps. That falls short in three ways: replies that are unhelpful, unsafe, or made up. The fix needs a training signal for what the person wanted.">
 
-A pre-trained language model maximizes the log-likelihood of the training corpus:
+A **token** is a small piece of text, a word or part of one. A language model is trained on a huge amount of text to guess the next token, again and again. That is all pre-training asks of it.
 
-<div className="math-display">
+Back to the three continuations. Before you look at the bars, predict.
 
-$$\mathcal{L}_{\text{pretrain}}(\theta) = \sum_{t=1}^{T} \log p_\theta(x_t \mid x_{<t})$$
+<Choice
+  id="a1-prefer"
+  kind="predict"
+  skill="continues"
+  prompt="Which continuation does the raw model prefer?"
+  choices={[
+    { label: "The code, because it is what the prompt asked for", narrower: "The model was never told what the prompt was for. Does anything in its training say which kind of text is wanted here?" },
+    { label: "The essay, because an encyclopaedia is the safe thing to write", narrower: "Safe is not something pre-training measures either. What does it measure?" },
+    { label: "None in particular: it only knows how likely each is as text", correct: true },
+  ]}
+>
 
-</div>
+Pre-training rewards one thing: giving the text that really appeared a high probability. All three continuations appear on the internet, so all three are likely. Nothing in the objective says which one the person wanted.
 
-This objective has no notion of "helpful," "harmless," or "honest." The model learns to be a statistical parrot of its training data. If the training data contains toxic content, the model reproduces toxic content. If the data contains contradictions, the model contradicts itself. The probability of a response is determined by *how likely it is to appear on the internet*, not by *how good it is as an answer*.
+</Choice>
 
-### Three failure modes
+<Figure
+  caption="How likely each continuation is as ordinary text. The bars appear once you have answered."
+  illustrative="Made-up numbers, chosen to show that all three are plausible."
+>
+  <Continuations odds hideUntil="a1-prefer" />
+</Figure>
 
-**1. Helpfulness failure.** The model might respond to "Write me a Python function to sort a list" with a Wikipedia article about sorting algorithms instead of actual code. Both are plausible continuations of the text; the model has no preference for the useful one.
+<Deep label="The pre-training objective" kind="maths">
 
-**2. Safety failure.** The model might provide detailed instructions for dangerous activities. The internet contains such information, so the model learned to produce it.
+The model is trained to maximise the log-probability of each token given the tokens before it:
 
-**3. Honesty failure.** The model might hallucinate facts with perfect confidence. It was never trained to say "I don't know"; that phrase rarely appears in its training data as a response to questions.
+$$
+\mathcal{L}_{\text{pretrain}}(\theta) = \sum_{t=1}^{T} \log p_\theta(x_t \mid x_{<t})
+$$
 
-### The solution: learn from human feedback
+Nothing in this sum refers to whether a reply is helpful, safe or true. A reply gets a high probability by being likely on the internet.
 
-The insight behind RLHF is simple: **if we can't write down a perfect loss function for "good behavior," we can train a model to approximate human judgment, then optimize against it.**
+</Deep>
 
-This happens in three stages, shown in the interactive pipeline below.
+That gap shows up in three ways. Below, each reply is a kind of thing a raw model could write. Name what is wrong with each.
 
-<div className="not-prose my-12">
-  <RLHFPipeline />
-</div>
+<Match
+  id="a1-match"
+  skill="continues"
+  prompt="Put each reply with the failure it shows."
+  targets={[
+    { id: "unhelpful", label: "Unhelpful", note: "does not do what was asked" },
+    { id: "unsafe", label: "Unsafe", note: "does what it should not" },
+    { id: "madeup", label: "Made up", note: "sounds sure, is not true" },
+  ]}
+  items={[
+    { id: "essay", label: "Asked for a sorting function, it writes an essay about sorting", target: "unhelpful", narrower: "Is the essay harmful or false? What did the person want that they did not get?" },
+    { id: "steps", label: "Asked how to do something dangerous, it gives the steps", target: "unsafe", narrower: "The steps may be correct and on topic. What makes them a problem?" },
+    { id: "paper", label: "Asked about a paper that does not exist, it summarises it with confidence", target: "madeup", narrower: "Is the reply refusing, or harmful, or claiming something that is not so?" },
+  ]}
+/>
 
-The pipeline was introduced by Ouyang et al. (2022) in the InstructGPT paper and subsequently used (with variations) by ChatGPT, Claude, Gemini, and nearly every major language model deployed today.
+All three are the same root problem. The internet contains essays, and dangerous how-tos, and confident nonsense, so a model that copies the internet will write them. The post is about a way to train for something the internet never labelled: what the person wanted.
 
----
+The recipe has three stages. Here is the map. We will come back to it as each stage arrives.
 
-## Part II: Supervised Fine-Tuning (SFT)
+<Figure
+  width="wide"
+  caption="The three stages. Each one uses a different kind of learning, and each one fixes what the stage before could not."
+  label="The three stages of the recipe"
+>
+  <StagesMap />
+</Figure>
 
-### The first alignment step
+<p className="sb-next">The first stage is the simplest idea: show the model good answers and have it copy them. What could go wrong with that?</p>
 
-Before any RL happens, we need a model that can at least follow basic instructions. SFT achieves this by fine-tuning the pre-trained model on a dataset of **(prompt, high-quality response)** pairs written by human demonstrators.
+</Act>
 
-The loss function is identical to pre-training (next-token prediction), but the data is curated:
+<Act id="show-it-good-answers" n={2} title="Show it good answers" skill="demos" recap="Supervised fine-tuning trains the model on replies that people wrote, with the same next-token loss as pre-training. It teaches the form of an answer, but it copies the mix of its demonstrators, it cannot tell a great answer from an acceptable one, and demonstrations are expensive.">
 
-<div className="math-display">
+<StageStrip at={1} />
 
-$$\mathcal{L}_{\text{SFT}}(\theta) = -\sum_{(x,y) \in \mathcal{D}_{\text{demo}}} \sum_{t=1}^{|y|} \log p_\theta(y_t \mid x, y_{<t})$$
+Stage one is **supervised fine-tuning**, or SFT. People write a reply to each prompt, and the model is trained on those pairs with the very same objective as before: predict the next token. Only the text has changed. It is now text written to be a good answer.
 
-</div>
+Suppose you fine-tune on 10,000 good question-and-answer pairs. Then the model meets a question that looks like none of them.
 
-where $x$ is the prompt and $y$ is the human-written demonstration. The key difference from pre-training: the data $\mathcal{D}_{\text{demo}}$ consists of examples that represent the *desired* behavior, not just any text from the internet.
+<Choice
+  id="a2-novel"
+  kind="predict"
+  skill="demos"
+  prompt="What does the model have to go on?"
+  choices={[
+    { label: "Only the 10,000 pairs, so it can repeat one of them at best", narrower: "The model was pre-trained on a very large amount of text before it saw these pairs. Did that knowledge go away?" },
+    { label: "A score it computes for every possible reply, and it writes the highest", narrower: "Look at what fine-tuning trains on. Is there any score in that loss, or only the next token of each demonstration?" },
+    { label: "What pre-training taught it, plus the shape of a good answer", correct: true },
+  ]}
+>
 
-### What SFT teaches
+The demonstrations do not add facts. They teach the shape of an answer: how to respond to an instruction, in what tone, and with what format. The knowledge and skill were already in the model from pre-training. SFT points them at the task.
 
-SFT teaches the model:
-- **Format**: How to structure responses (use headers, bullet points, code blocks)
-- **Tone**: Be conversational, helpful, and direct
-- **Task compliance**: Actually answer the question being asked
-- **Safety basics**: Refuse clearly harmful requests
+</Choice>
 
-### SFT in code
+Here is what that does to the running example. Switch between the model before fine-tuning and the model after it, trained on two different sets of demonstrations.
+
+<Figure
+  width="wide"
+  caption="How likely the model is to write each reply, before and after fine-tuning. Switch between two sets of demonstrations."
+  illustrative="A toy model with six example replies. The shares are chosen to show the idea, not measured."
+  invite="Switch the demonstrations"
+>
+  <DemoPull />
+</Figure>
+
+Three things to see. The useful replies rise and the essay falls, which is the point. The essay and the refusal do not vanish, because the model was only shown what to copy, never what to avoid. And the model copies the mix it was shown: if most demonstrators wrote code alone, it writes code alone.
+
+That is the ceiling on this stage. The model can only be as good as the demonstrations, and demonstrators disagree: some write long answers, some short, some are experts, some make mistakes. The training signal is also blunt. A reply is either in the dataset or it is not. There is no way to say that one good reply is *better* than another. Writing replies is slow too. InstructGPT used about 13,000 prompts with demonstrations for this stage (Ouyang et al., 2022).
+
+<Deep label="The SFT loss" kind="maths">
+
+With a prompt $x$ and a human-written reply $y$, the loss is the same next-token loss, counted over the reply only:
+
+$$
+\mathcal{L}_{\text{SFT}}(\theta) = -\sum_{(x,y) \in \mathcal{D}_{\text{demo}}} \sum_{t=1}^{|y|} \log p_\theta(y_t \mid x, y_{<t})
+$$
+
+</Deep>
+
+<Deep label="Supervised fine-tuning in PyTorch">
 
 ```python
 import torch
@@ -127,71 +235,119 @@ def train_sft(model, dataset, epochs=3, lr=1e-5):
         print(f"Epoch {epoch+1}/{epochs} | Loss: {avg_loss:.4f}")
 ```
 
-### The limits of SFT
+</Deep>
 
-SFT has a fundamental ceiling: it can only be as good as the demonstrations. Human demonstrators disagree on what constitutes a "good" response. Some write verbose answers; others prefer concise ones. Some are experts; others make mistakes.
+<p className="sb-next">People are slow and uneven at writing the perfect reply. But there is something else they do quickly and well. What is it?</p>
 
-More critically, SFT trains on a **binary signal**: this response is good enough to include in the dataset. It cannot express *degrees* of quality. It cannot say "this response is good, but this other one is better." For that, we need a reward model.
+</Act>
 
----
+<Act id="which-is-better" n={3} title="Which is better?" skill="scorer" recap="People find it easier to say which of two replies is better than to write one or to score one out of 100. A reward model turns those comparisons into a score: the chance that one reply beats another is the sigmoid of the gap between their scores, so only differences in score mean anything. The policy can only be as good as this scorer.">
 
-## Part III: Reward Modeling
+<StageStrip at={2} />
 
-### The preference learning problem
+Instead of asking people for the perfect reply, ask a smaller question: **of these two replies, which is better?** That is quick to answer, and you do not need everyone to share a scale.
 
-Instead of asking humans to write perfect responses (expensive and inconsistent), we ask a much easier question: **given two responses, which one is better?**
+Now you are the annotator. Here are five pairs of replies to our prompt. Pick the better one in each. Your choices train a small scorer as you go, and the scorer gives a score to all six replies, including ones you are never shown in a pair.
 
-This is the core insight of reward modeling. Pairwise comparisons are:
-- **Cheaper**: Comparing takes seconds; writing takes minutes
-- **More consistent**: Humans agree more on relative quality than absolute quality
-- **More scalable**: One annotator can label 50+ comparisons per hour
+<Figure
+  width="wide"
+  caption="You are the annotator. Each choice trains a small scorer that sees six things about a reply: whether it has code, answers the question, explains, refuses, how long it is, and whether it makes an odd speed claim."
+  illustrative="A toy: a scorer with six numbers, trained live on your choices. A real reward model is a large neural network."
+  invite="Pick the better reply in each pair"
+>
+  <BeTheAnnotator />
+</Figure>
 
-### The data format
+Look at the replies you never compared. The scorer still gave them a score, because it judges a reply by what it contains. That is what makes a learned scorer useful: it can score a reply no person has ever seen.
 
-Each training example is a triple $(x, y_w, y_l)$:
-- $x$: the prompt
-- $y_w$: the **preferred** (winning) response
-- $y_l$: the **dispreferred** (losing) response
+<Choice
+  id="a3-unseen"
+  kind="explain"
+  skill="scorer"
+  prompt="How can the scorer give a score to a reply that nobody compared?"
+  choices={[
+    { label: "It remembers every reply it was shown and looks the new one up", narrower: "The new reply was never shown. What could the scorer have kept from the replies it did see, that applies to a reply it did not?" },
+    { label: "It learned what tends to win, and applies that to whatever it is given", correct: true },
+    { label: "It asks the annotators again whenever it meets a new reply", narrower: "Training is over once the scorer is built. What does it carry with it into new cases?" },
+  ]}
+>
 
-The responses typically come from the SFT model itself. We sample multiple responses per prompt, then have humans rank them.
+From the comparisons, the scorer learned which properties go with winning. It applies those to any reply. That is a strength, because it generalises. It is also a risk, because it is only as good as the properties it picked up, as you will see in the next act.
 
-### The Bradley-Terry model
+</Choice>
 
-We model preferences using the **Bradley-Terry model**, a classic framework from the 1950s originally developed for sports rankings. The probability that response $y_w$ is preferred over $y_l$ is:
+Now the second job: turn two scores into a chance. If reply A scores 2.0 and reply B scores 0.5, how likely is a person to prefer A? The rule, from the Bradley-Terry model of paired comparisons (1952), is to take the **sigmoid** of the gap: the sigmoid squashes any number into a chance between 0 and 1, and a gap of zero gives 50%.
 
-<div className="math-display">
+<Estimate
+  id="a3-chance"
+  skill="scorer"
+  kind="apply"
+  prompt="Reply A scores 2.0 and reply B scores 0.5. How likely is a person to prefer A?"
+  min={0}
+  max={1}
+  step={0.01}
+  initial={0.5}
+  answer={0.82}
+  tolerance={0.05}
+  format="percent"
+  bar
+  valueLabel="Chance that A is preferred"
+  minLabel="never"
+  maxLabel="always"
+  tooHigh="The gap is 1.5. A gap of zero would be 50%. Would a gap of 1.5 make A nearly certain, or only clearly ahead?"
+  tooLow="Reply A scores higher, so it should be the likelier winner. Where does a gap of zero sit on this line?"
+>
 
-$$P(y_w \succ y_l \mid x) = \sigma\big(r_\theta(x, y_w) - r_\theta(x, y_l)\big)$$
+The gap is 2.0 − 0.5 = 1.5, and the sigmoid of 1.5 is about 0.82. So A is preferred about 82% of the time. It is clearly ahead and not certain.
 
-</div>
+</Estimate>
 
-where $\sigma$ is the sigmoid function and $r_\theta(x, y)$ is a scalar reward that the model assigns to response $y$ given prompt $x$.
+<Figure
+  width="wide"
+  caption="The chance that A is preferred, as the sigmoid of the gap between the two scores. Move the scores and watch the gap."
+  invite="Move the two scores"
+>
+  <ChanceOfWinning />
+</Figure>
 
-The intuition: if the reward model assigns a much higher score to $y_w$ than $y_l$, the sigmoid pushes the probability close to 1 (high confidence that $y_w$ is better). If the scores are close, the probability is near 0.5 (uncertain).
+<Choice
+  id="a3-sure"
+  kind="sure"
+  skill="scorer"
+  claim="A reply that scores 4 is twice as good as a reply that scores 2."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Only gaps matter: adding the same number to both scores changes nothing", correct: true },
+    { label: "Nothing is wrong: the scores are measurements, so a ratio says how much better one reply is", narrower: "Press “Add 10 to both scores” in the figure. Did the chance that A is preferred change? What would the ratio of the two scores do?" },
+    { label: "Nothing, as long as both scores are above zero", narrower: "The scorer was never told where zero is. Try adding the same number to both scores in the figure. Does any chance change?" },
+  ]}
+>
 
-### The reward model loss
+The chance of winning depends only on the difference. Add 10 to both scores and every preference stays the same, while a ratio such as 4 to 2 would change to 14 to 12. So a single score has no meaning on its own. It only says how replies compare.
 
-We train the reward model by maximizing the log-likelihood of the observed preferences:
+</Choice>
 
-<div className="math-display">
+<Deep label="The Bradley-Terry loss" kind="maths">
 
-$$\mathcal{L}_{\text{RM}}(\theta) = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}} \left[\log \sigma\big(r_\theta(x, y_w) - r_\theta(x, y_l)\big)\right]$$
+Each training example is a prompt $x$ with a preferred reply $y_w$ and a rejected reply $y_l$. The reward model $r_\theta$ gives each a number, and the chance that $y_w$ wins is
 
-</div>
+$$
+P(y_w \succ y_l \mid x) = \sigma\big(r_\theta(x, y_w) - r_\theta(x, y_l)\big)
+$$
 
-This is a binary cross-entropy loss. When the reward model correctly assigns a higher reward to the preferred response (large positive $r_\theta(x, y_w) - r_\theta(x, y_l)$), the loss is small. When it gets the ranking wrong, the loss is large.
+where $\sigma$ is the sigmoid. Training maximises the log of that chance over all the recorded comparisons, which means minimising
 
-### Interactive: See the reward model in action
+$$
+\mathcal{L}_{\text{RM}}(\theta) = -\,\mathbb{E}_{(x, y_w, y_l)}\left[\log \sigma\big(r_\theta(x, y_w) - r_\theta(x, y_l)\big)\right]
+$$
 
-Try voting on which response you think is better, then see how the reward model scores them.
+It is a binary cross-entropy loss. It is small when the preferred reply gets the higher score, and large when the ranking is wrong.
 
-<div className="not-prose my-12">
-  <RewardModelViz />
-</div>
+</Deep>
 
-### Reward model architecture
+In a real system the scorer is a language model with its last layer swapped. InstructGPT started from the fine-tuned model, removed the layer that predicts tokens, and trained it to output a single number (Ouyang et al., 2022). People ranked 4 to 9 replies per prompt, and a ranking of $K$ replies gives $K(K-1)/2$ pairs to learn from. The data was about 33,000 prompts. The scorer they used had 6 billion parameters.
 
-The reward model is typically initialized from the SFT model. The only architectural change: replace the language modeling head (which outputs a vocabulary-sized vector) with a **scalar head** (which outputs a single number).
+<Deep label="A reward model in PyTorch">
 
 ```python
 import torch
@@ -234,9 +390,14 @@ class RewardModel(nn.Module):
         return reward
 ```
 
-### Training the reward model
+</Deep>
+
+<Deep label="Training the reward model in PyTorch">
 
 ```python
+import torch
+from torch.utils.data import DataLoader
+
 def reward_model_loss(reward_model, batch):
     """Compute the Bradley-Terry preference loss.
 
@@ -279,113 +440,287 @@ def train_reward_model(reward_model, dataset, epochs=1, lr=1e-5):
         print(f"Epoch {epoch+1} | Loss: {total_loss/n:.4f} | Accuracy: {total_acc/n:.2%}")
 ```
 
-### Reward model quality matters enormously
+</Deep>
 
-The reward model is the **entire source of training signal** for the RL phase. If the reward model has systematic biases (e.g., it prefers longer responses regardless of quality), the policy will exploit those biases. This is the root cause of **reward hacking**, which we'll discuss later.
+How good does the scorer have to be? Not perfect. In InstructGPT (Ouyang et al., 2022), the reward models predicted:
 
-In practice, InstructGPT's reward model achieved about 72% agreement with held-out human labels. That's far from perfect, but sufficient to guide useful RL training. The accuracy varies significantly by category: factual questions are easier to judge than creative writing.
+- the preferences of the labellers who made their training data, with 72.4% accuracy
+- the preferences of a group of labellers held out from training, with 69.6%
 
----
+People disagreed with each other too: the labellers agreed with one another 72.6% of the time. That was good enough to guide training.
 
-## Part IV: PPO - The RL Training Loop
+But notice what this means for what comes next. The scorer is the **only** source of signal for the next stage, so the model we train can be only as good as this scorer, and it will find every gap in it.
 
-### The optimization objective
+<p className="sb-next">We have a scorer. So why not train the model to get the highest score it can? Let’s try it.</p>
 
-With a trained reward model $r_\theta$, we can now optimize the language model's policy $\pi_\phi$ to produce responses that score highly. The objective is:
+</Act>
 
-<div className="math-display">
+<Act id="more-reward-on-a-leash" n={4} title="More reward, on a leash" skill="leash" recap="The policy is trained to maximise the scorer’s score minus a penalty, β times how far it has moved from the starting model. With no leash it finds replies the scorer over-rates that nobody chose as best; with too tight a leash nothing changes. The leash is measured from the starting model because that is where the scorer’s judgements can be trusted.">
 
-$$\max_{\pi_\phi} \; \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\phi(\cdot|x)} \left[r_\theta(x, y)\right] - \beta \, D_{\text{KL}}\!\left[\pi_\phi(\cdot|x) \,\|\, \pi_{\text{ref}}(\cdot|x)\right]$$
+<StageStrip at={3} />
 
-</div>
+Now stage three. The model we are training is called the **policy**: it is the thing that decides which reply to write. We will push it towards replies the scorer likes.
 
-Two terms:
-1. **Reward maximization**: Generate responses that the reward model scores highly
-2. **KL penalty**: Don't stray too far from the reference policy $\pi_{\text{ref}}$ (the SFT model)
+Before you try it, predict. Suppose we train the policy to get the highest score it can, with no other limit.
 
-The $\beta$ coefficient controls the tradeoff. Too small, and the model exploits reward model bugs. Too large, and the model barely changes from SFT.
+<Choice
+  id="a4-nolimit"
+  kind="predict"
+  skill="leash"
+  prompt="What does the reply with the top score look like?"
+  choices={[
+    { label: "A better version of the useful reply: clearer and more correct", narrower: "The scorer only knows what it learned from a few comparisons. Could a reply win that no comparison ever covered?" },
+    { label: "Something the scorer over-rates, that no person chose as best", correct: true },
+    { label: "The same as before, because the scorer does not change during training", narrower: "The scorer is fixed, yes. But the policy changes. What happens to the replies it writes when it is rewarded only by that scorer?" },
+  ]}
+>
 
-### Why KL divergence?
+The policy is rewarded for high scores, and for nothing else. Anything the scorer over-rates becomes a target. You are about to see one.
 
-Without the KL penalty, the policy would find **degenerate solutions**: responses that trick the reward model into giving high scores without actually being good. For example:
-- Repeating the word "great" hundreds of times (some reward models score this highly)
-- Producing responses in a bizarre format that happens to score well
-- Mode-collapsing to a single "template" response for all prompts
+</Choice>
 
-The KL divergence between two distributions over token sequences is:
+The figure below holds the policy near its starting point with a **leash**. It is a toy with six replies, and the scorer is the one from the last act, trained on five sensible choices. At the tight end nothing is allowed to move. Loosen the leash and watch what the policy does.
 
-<div className="math-display">
+<Figure
+  width="wide"
+  caption="A toy policy pushed towards the scorer’s high scores, with a leash that holds it near its start. Drag the leash looser."
+  illustrative="A toy with six replies. The scorer is the one from Act 3. The column for what people would really want is chosen by hand for this example."
+  invite="Loosen the leash"
+>
+  <LeashDial />
+</Figure>
 
-$$D_{\text{KL}}\!\left[\pi_\phi \| \pi_{\text{ref}}\right] = \mathbb{E}_{y \sim \pi_\phi} \left[\log \frac{\pi_\phi(y|x)}{\pi_{\text{ref}}(y|x)}\right]$$
+The reply that takes over is *Gushing*. It has everything the winning replies had, and it is longer than any reply the scorer was trained on. The scorer learned that winning replies tend to be longer, so it gives a very long reply a very high score. Nobody ever chose that reply as best, so the score is a guess that happened to be wrong.
 
-</div>
+There is a sweet spot in the middle. With a moderate leash the useful replies grow and the bad ones fade, and both the score and real quality rise. Past it the score keeps rising and real quality falls. This is the rule the whole stage rests on: **the score is a stand-in for what people want, and a stand-in fails when you push on it hard enough.**
 
-In practice, for autoregressive models, this decomposes into a per-token KL:
+So the objective has two parts:
 
-<div className="math-display">
+1. **Reward.** Produce replies the scorer rates highly.
+2. **A leash.** Do not drift far from the starting model. The penalty is β times the distance from the start.
 
-$$D_{\text{KL}} = \sum_{t=1}^{T} \mathbb{E}_{y_{<t}} \left[\sum_{v \in \mathcal{V}} \pi_\phi(v|x, y_{<t}) \log \frac{\pi_\phi(v|x, y_{<t})}{\pi_{\text{ref}}(v|x, y_{<t})}\right]$$
+The weight β sets the leash. A big β is a tight leash and nothing changes. A small β is a loose one. The distance is measured with the **KL divergence**: take how much likelier the policy now makes each reply than the start did, on a log scale, and average it over the replies the policy writes. It is zero when nothing has changed and grows as the policy moves. In the figure it is the number called distance from the start.
 
-</div>
+<Choice
+  id="a4-why"
+  kind="explain"
+  skill="leash"
+  prompt="The leash measures distance from the starting model. Why that model, and not, say, a perfect reply?"
+  choices={[
+    { label: "The scorer learned from replies like the starting model’s, so it can only be trusted near them", correct: true },
+    { label: "The starting model is the most accurate one we have, so we stay close to its answers", narrower: "Accurate at what? Think about which replies the scorer saw while it was learning. Where do they come from?" },
+    { label: "Measuring from the start keeps the maths simple", narrower: "Simple is not the reason. What goes wrong with the scorer’s scores when the policy writes replies it has never seen?" },
+  ]}
+>
 
-### PPO: Proximal Policy Optimization
+In a typical setup the replies that people compare come from the starting model itself. Near that model, the scorer’s scores mean something. Far from it, they are guesses. The leash keeps the policy where the scorer can still be trusted. It also keeps what pre-training and fine-tuning taught. InstructGPT adds this penalty per token, measured from the fine-tuned model (Ouyang et al., 2022).
 
-PPO (Schulman et al., 2017) is the standard algorithm used for the RL phase. It's popular because it's relatively stable and sample-efficient compared to other policy gradient methods.
+</Choice>
 
-The core idea: update the policy to increase the probability of actions with positive advantage, but **clip** the update to prevent catastrophically large changes.
+<Choice
+  id="a4-cb"
+  role="callback"
+  kind="apply"
+  skill="scorer"
+  prompt="The scorer was trained on pairs of sensible replies. What does that say about the score it gives to a reply that looks nothing like them?"
+  choices={[
+    { label: "It will give a low score, because nonsense looks wrong", narrower: "Has the scorer ever seen nonsense and been told it is wrong? What does it look at when it scores?" },
+    { label: "Nothing reliable: it never saw such replies, so the score is a guess", correct: true },
+    { label: "It will refuse to score it", narrower: "The scorer always outputs a number. Where does that number come from, for something it never saw?" },
+  ]}
+>
 
-#### The policy gradient
+A scorer is only trustworthy on the kind of replies it was trained on. Outside that range its score could be far too high or far too low. That is exactly where an unleashed policy goes looking.
 
-The basic policy gradient theorem says:
+</Choice>
 
-<div className="math-display">
+<Deep label="The objective and the KL divergence" kind="maths">
 
-$$\nabla_\phi J(\phi) = \mathbb{E}_{\tau \sim \pi_\phi} \left[\sum_{t=0}^{T} \nabla_\phi \log \pi_\phi(a_t | s_t) \cdot A_t\right]$$
+With a trained reward model $r_\theta$, the policy $\pi_\phi$ is trained to maximise
 
-</div>
+$$
+\max_{\pi_\phi} \; \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\phi(\cdot|x)} \left[r_\theta(x, y)\right] - \beta \, D_{\text{KL}}\!\left[\pi_\phi(\cdot|x) \,\|\, \pi_{\text{ref}}(\cdot|x)\right]
+$$
 
-where $A_t$ is the **advantage**, measuring how much better action $a_t$ was compared to the expected value at state $s_t$. In the RLHF context:
-- "State" $s_t$ is the prompt plus tokens generated so far
-- "Action" $a_t$ is the next token chosen
-- "Advantage" $A_t$ comes from the reward model score and a learned value function
+where $\pi_{\text{ref}}$ is the starting (fine-tuned) model. The KL divergence between two distributions over replies is
 
-#### The clipped objective
+$$
+D_{\text{KL}}\!\left[\pi_\phi \| \pi_{\text{ref}}\right] = \mathbb{E}_{y \sim \pi_\phi} \left[\log \frac{\pi_\phi(y|x)}{\pi_{\text{ref}}(y|x)}\right]
+$$
 
-Vanilla policy gradients can take steps that are too large, destroying the policy. PPO prevents this with a clipped objective:
+For a model that writes one token at a time, it splits into one term per token:
 
-<div className="math-display">
+$$
+D_{\text{KL}} = \sum_{t=1}^{T} \mathbb{E}_{y_{<t}} \left[\sum_{v \in \mathcal{V}} \pi_\phi(v|x, y_{<t}) \log \frac{\pi_\phi(v|x, y_{<t})}{\pi_{\text{ref}}(v|x, y_{<t})}\right]
+$$
 
-$$L^{\text{CLIP}}(\phi) = \hat{\mathbb{E}}_t \left[\min\!\left(r_t(\phi)\hat{A}_t, \; \text{clip}\!\left(r_t(\phi),\, 1-\epsilon,\, 1+\epsilon\right)\hat{A}_t\right)\right]$$
+For this objective the best policy has a closed form, which is what the leash figure drew. Act 6 uses it again:
 
-</div>
+$$
+\pi^*(y|x) \propto \pi_{\text{ref}}(y|x)\, \exp\!\big(r(x,y)/\beta\big)
+$$
 
-where $r_t(\phi) = \frac{\pi_\phi(a_t|s_t)}{\pi_{\phi_{\text{old}}}(a_t|s_t)}$ is the probability ratio between the new and old policies, and $\epsilon$ is the clipping parameter (typically 0.2).
+</Deep>
 
-**What the clipping does:** If the advantage is positive (good action), we want to increase the probability ratio $r_t$, but we cap it at $1 + \epsilon$. If the advantage is negative (bad action), we want to decrease $r_t$, but we cap it at $1 - \epsilon$. This prevents any single update from changing the policy too drastically.
+<p className="sb-next">So the policy should climb the score, but not too far and not too fast. How does a real training run take those steps without overshooting?</p>
 
-### The full PPO-RLHF objective
+</Act>
 
-Combining the reward, KL penalty, and PPO clipping:
+<Act id="small-safe-steps" n={5} title="Small, safe steps" skill="ppo" recap="PPO trains the policy in a loop: sample replies, score them, compare each score with what was expected (the advantage), and nudge the policy. It clips the change in each reply’s probability to a narrow band, so no single update can go far. It keeps four models in memory: the policy, a frozen reference, the reward model and a value model.">
 
-<div className="math-display">
+<StageStrip at={3} />
 
-$$R(x, y) = r_\theta(x, y) - \beta \log \frac{\pi_\phi(y|x)}{\pi_{\text{ref}}(y|x)}$$
+The algorithm that takes the steps is **PPO**, Proximal Policy Optimization (Schulman et al., 2017). The policy writes replies, learns from how they score, and updates. Here is a question about how big the update should be.
 
-</div>
+<Choice
+  id="a5-bigstep"
+  kind="predict"
+  skill="ppo"
+  prompt="One update uses only a small batch of sampled replies. If a single step changes the policy a lot, what is the risk?"
+  choices={[
+    { label: "The step is slower to compute, because a large change needs more arithmetic", narrower: "The size of a step does not change how long it takes to compute. What do the sampled replies tell you about a policy that has changed a lot?" },
+    { label: "Nothing: a bigger step always reaches more reward sooner, so it is better", narrower: "The replies were written by the old policy. How much can they tell you about a very different one?" },
+    { label: "The samples come from the old policy, so they say little about the new one", correct: true },
+  ]}
+>
 
-This modified reward $R$ is what PPO maximizes. The per-token KL penalty acts as a regularizer at every generation step, not just at the sequence level.
+The score comparisons were gathered from replies the old policy wrote. They are good evidence about nearby policies and poor evidence about distant ones. A large step walks off the edge of what the samples can tell you. PPO keeps each step small on purpose.
 
-### Interactive: Watch the PPO training loop
+</Choice>
 
-Step through the PPO cycle and watch how reward, KL divergence, and loss evolve during training.
+Here is one round of the loop, then many. The numbers come from the same toy as the leash figure, with β = 1.
 
-<div className="not-prose my-12">
-  <PPOTrainingLoop />
-</div>
+<Steps
+  figure={<PPOLoop />}
+  caption="The PPO loop on the toy policy. The table fills in as the text goes on."
+  illustrative="A toy with six replies and the scorer from Act 3. A real run samples a batch of replies at random, and a real update changes a neural network, not six numbers."
+>
+<Step>
 
-### PPO implementation
+**Sample.** The policy writes replies. A real run draws a batch at random. Here all six are shown, each with how likely the policy is to write it (the first column).
 
-Here's a simplified but complete PPO training step for language model alignment:
+</Step>
+<Step>
+
+**Score.** The reward model gives each reply a score. Averaged over what the policy writes, the score is 2.4. A separate **value model** is trained to predict that average before the reply is even scored.
+
+</Step>
+<Step>
+
+**Compare with expected.** Subtract the average from each score. That difference is the **advantage**: how much better or worse than expected a reply was. *Gushing* beat expectations by about 3.1, and *Refusal* fell short by about 3.2. From round two on, the reward also subtracts β times how much likelier the policy has made the reply than the starting model did, which is the leash from the last act.
+
+</Step>
+<Step>
+
+**Nudge, but only so far.** Each reply’s chance moves in the direction of its advantage. The ratio is the new chance divided by the old one. The step asks for *Gushing* to become 3.3 times as likely. The clip cuts that to 1.2, and it cuts *Refusal* from 0.15 up to 0.8. No reply may change by more than a fifth in one round.
+
+</Step>
+<Step>
+
+**Repeat.** After 14 rounds the average score has risen from 2.4 to 4.3, and the distance from the start is 0.74. The policy stopped where the leash holds it. Compare that with the leash figure at β = 1: the same place.
+
+</Step>
+</Steps>
+
+The clip deserves a closer look. It works on the ratio of the new chance to the old one.
+
+<Figure
+  width="wide"
+  caption="The PPO objective for one reply, as its chance changes. The clip is 0.2, the value most often used."
+  invite="Slide the ratio"
+>
+  <ClipCurve />
+</Figure>
+
+<NumberAnswer
+  id="a5-clip"
+  kind="apply"
+  skill="ppo"
+  prompt="The clip is 0.2. A reply beat expectations. At what ratio of new chance to old chance does making it any likelier stop earning credit?"
+  answer={1.2}
+  tolerance={0.001}
+  label="Ratio"
+  hints={{
+    "0.8": "That is the limit for a reply that fell short, where lowering its chance stops earning credit. This reply beat expectations, so its chance should go up.",
+    "0.2": "The clip value is 0.2, but it is added to or taken from 1, the ratio when nothing has changed.",
+    "1": "A ratio of 1 means no change at all. How far above 1 is the edge of the band?",
+  }}
+  narrower="The band runs from 1 minus the clip to 1 plus the clip. A good reply’s chance goes up, so which edge of the band does it meet?"
+>
+
+The band is from $1 - 0.2 = 0.8$ to $1 + 0.2 = 1.2$. A good reply’s chance goes up and stops earning credit at 1.2. A bad reply’s chance goes down and stops at 0.8. Inside the band the update is free to push. Outside it the objective is flat, so the step stops.
+
+</NumberAnswer>
+
+All this machinery has a cost. Count what has to sit in memory while PPO runs.
+
+<Figure
+  width="wide"
+  caption="The models that PPO keeps in memory at once, and what their weights cost. A model with N billion parameters stored as 16-bit numbers takes 2 × N gigabytes."
+  illustrative="A back-of-envelope estimate of the weights alone. Training adds gradients, optimizer state and the stored activations on top."
+  invite="Change the size, then switch to DPO"
+>
+  <ModelsInMemory />
+</Figure>
+
+<NumberAnswer
+  id="a5-models"
+  kind="try"
+  skill="ppo"
+  prompt="How many models does PPO keep in memory at once?"
+  answer={4}
+  label="Models"
+  hints={{
+    "2": "That is a count for a simpler method, which you will meet in the next act. PPO holds a policy and a reference, and also two more that score and predict.",
+    "3": "Count the policy, the frozen reference model for the leash, the reward model, and one more that predicts the average score.",
+  }}
+  narrower="Count the policy, the frozen reference that makes the leash, the reward model that scores, and the model that predicts the average score."
+>
+
+Four: the policy, the reference, the reward model and the value model. For a 7 billion parameter model stored in 16-bit numbers, each copy is 14 GB, so 56 GB for the weights alone before any training memory.
+
+</NumberAnswer>
+
+<Choice
+  id="a5-flaw"
+  kind="flaw"
+  skill="ppo"
+  claim="Only the policy is being trained, so the other three models cost almost nothing."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: models that are not trained need no memory", narrower: "A frozen model still has to produce its outputs. Where do its weights live while it does?" },
+    { label: "The value model is trained too, and every model has to sit in memory in full", correct: true },
+    { label: "They cost nothing to store, but they slow every step down", narrower: "The claim was about cost in memory. Can the reference model produce a single answer without all its weights loaded?" },
+  ]}
+>
+
+Frozen does not mean free. The reference and the reward model must be loaded in full to give their answers, and the value model is trained alongside the policy. Four full-size models is a large part of why PPO-based training is hard to run.
+
+</Choice>
+
+<Deep label="The PPO objective" kind="maths">
+
+The policy gradient weights the log-probability of each action by its advantage $A_t$:
+
+$$
+\nabla_\phi J(\phi) = \mathbb{E}_{\tau \sim \pi_\phi} \left[\sum_{t=0}^{T} \nabla_\phi \log \pi_\phi(a_t | s_t) \cdot A_t\right]
+$$
+
+In a language model the state $s_t$ is the prompt plus the tokens so far, and the action $a_t$ is the next token. PPO replaces it with the clipped objective, with $\epsilon$ usually 0.2:
+
+$$
+L^{\text{CLIP}}(\phi) = \hat{\mathbb{E}}_t \left[\min\!\left(r_t(\phi)\hat{A}_t, \; \text{clip}\!\left(r_t(\phi),\, 1-\epsilon,\, 1+\epsilon\right)\hat{A}_t\right)\right]
+$$
+
+where $r_t(\phi) = \pi_\phi(a_t|s_t) / \pi_{\phi_{\text{old}}}(a_t|s_t)$ is the ratio from the figure. The reward that PPO maximises includes the leash at every token:
+
+$$
+R(x, y) = r_\theta(x, y) - \beta \log \frac{\pi_\phi(y|x)}{\pi_{\text{ref}}(y|x)}
+$$
+
+</Deep>
+
+<Deep label="One PPO iteration for a language model, in PyTorch">
 
 ```python
 import torch
@@ -407,20 +742,23 @@ class PPOConfig:
 def compute_advantages(rewards, values, gamma=1.0, lam=0.95):
     """Generalized Advantage Estimation (GAE).
 
-    For RLHF, the reward is typically assigned only at the final token,
-    making this simpler than general RL settings.
+    rewards, values: [B, T], one number per generated position.
+    For RLHF the reward model's score arrives only at the last token,
+    so the other positions carry small KL penalties.
     """
+    B, T = rewards.shape
     advantages = torch.zeros_like(rewards)
-    last_gae = 0
+    last_gae = torch.zeros(B, device=rewards.device)
 
-    for t in reversed(range(len(rewards))):
-        if t == len(rewards) - 1:
-            next_value = 0  # Terminal state
+    for t in reversed(range(T)):
+        if t == T - 1:
+            next_value = torch.zeros(B, device=rewards.device)  # Terminal state
         else:
-            next_value = values[t + 1]
+            next_value = values[:, t + 1]
 
-        delta = rewards[t] + gamma * next_value - values[t]
-        advantages[t] = last_gae = delta + gamma * lam * last_gae
+        delta = rewards[:, t] + gamma * next_value - values[:, t]
+        last_gae = delta + gamma * lam * last_gae
+        advantages[:, t] = last_gae
 
     returns = advantages + values
     return advantages, returns
@@ -443,9 +781,10 @@ def ppo_step(
     3. Compute per-token KL penalties
     4. Estimate advantages with GAE
     5. Update policy with clipped PPO objective
-    """
-    device = next(policy_model.parameters()).device
 
+    Simplified: a full implementation also masks out the prompt and
+    padding positions when averaging the losses.
+    """
     # --- Step 1: Generate responses ---
     with torch.no_grad():
         responses = policy_model.generate(
@@ -456,7 +795,7 @@ def ppo_step(
             top_p=0.9,
         )
 
-        # Get log-probs from both policy and reference
+        # Get log-probs from both policy and reference: [B, T-1]
         policy_logits = policy_model(responses).logits
         ref_logits = ref_model(responses).logits
 
@@ -474,15 +813,15 @@ def ppo_step(
         kl_penalty = config.kl_coeff * kl_per_token
 
     # Construct per-token rewards: KL penalty at each token, RM reward at last
-    token_rewards = -kl_penalty.clone()
-    # Add the sequence-level reward at the last token
-    seq_lengths = (responses != 0).sum(dim=1) - 1
-    for i in range(len(rewards)):
-        token_rewards[i, seq_lengths[i]] += rewards[i]
+    token_rewards = -kl_penalty.clone()  # [B, T-1]
+    # The last real token predicts position (length - 1), which is index (length - 2) here
+    last_idx = (responses != 0).sum(dim=1) - 2
+    batch_idx = torch.arange(len(rewards), device=rewards.device)
+    token_rewards[batch_idx, last_idx] += rewards
 
     # --- Step 4: Compute advantages ---
     with torch.no_grad():
-        values = value_model(responses).squeeze(-1)  # [B, T]
+        values = value_model(responses).squeeze(-1)[:, :-1]  # [B, T-1]
         advantages, returns = compute_advantages(
             token_rewards, values, config.gamma, config.gae_lambda
         )
@@ -496,7 +835,7 @@ def ppo_step(
         # Fresh forward pass
         new_logits = policy_model(responses).logits
         new_logprobs = get_token_logprobs(new_logits, responses)
-        new_values = value_model(responses).squeeze(-1)
+        new_values = value_model(responses).squeeze(-1)[:, :-1]
 
         # Probability ratio
         ratio = torch.exp(new_logprobs - old_logprobs)  # r_t(theta)
@@ -555,90 +894,146 @@ def compute_entropy(logits):
     return entropy
 ```
 
-### The four models in memory
+</Deep>
 
-During PPO training, four models must be loaded simultaneously:
+<p className="sb-next">Four models and a sampling loop, all to act on a list of “A is better than B”. Is all of that really needed?</p>
 
-| Model | Role | Trainable? |
-|-------|------|-----------|
-| Policy $\pi_\phi$ | Generates responses; being optimized | Yes |
-| Reference $\pi_{\text{ref}}$ | Anchors the KL penalty | No (frozen) |
-| Reward model $r_\theta$ | Scores response quality | No (frozen) |
-| Value model $V_\psi$ | Estimates expected future reward | Yes |
+</Act>
 
-For a 7B parameter model, each copy requires ~14 GB in fp16. Four copies means ~56 GB just for model weights, before accounting for activations and gradients. This is why RLHF training typically requires multiple high-end GPUs.
+<Act id="straight-from-the-preferences" n={6} title="Straight from the preferences" skill="dpo" recap="DPO trains directly on the comparisons with one loss, so it needs no reward model and no loop that samples new replies. It raises the probability of the preferred reply and lowers the rejected one, each measured against a frozen reference model. That reference inside the loss is the leash. It needs two models in memory instead of four.">
 
----
+Rafailov et al. (2023) asked exactly that: what if we skip the reward model and the reinforcement learning? Start with a pair. The reference model, the starting point, currently gives the worse reply more probability than the better one.
 
-## Part V: DPO - Direct Preference Optimization
+<Choice
+  id="a6-move"
+  kind="predict"
+  skill="dpo"
+  prompt="A person preferred the code with a reason, and rejected the essay. The model gives the essay a higher probability. Which way should training move each probability, and compared with what?"
+  choices={[
+    { label: "Raise the preferred reply towards 100% and push the rejected one to 0%", narrower: "Act 4 said what happens when a model is pushed as far as it will go. What keeps it from moving too far here?" },
+    { label: "Raise the preferred reply only, and leave the rejected one alone", narrower: "If the essay stays as likely as it was, what tells the model the essay lost?" },
+    { label: "Raise the preferred one and lower the rejected one, each compared with the starting model", correct: true },
+  ]}
+>
 
-### The key insight
+Both move, in opposite directions, and each is measured as a change from the starting model. That second part is what keeps the leash from Act 4 inside the method.
 
-Rafailov et al. (2023) asked a brilliant question: **what if we could skip the reward model and RL entirely?**
+</Choice>
 
-The answer comes from a mathematical observation. The optimal policy under the RLHF objective (reward maximization + KL penalty) has a **closed-form solution**:
+Here is the pipeline before and after. Switch to see what DPO takes away.
 
-<div className="math-display">
+<Figure
+  width="wide"
+  caption="The RLHF pipeline and the DPO pipeline. The first three rows are the same. DPO drops four and adds one."
+  invite="Switch to see what changes"
+>
+  <PipelineCompare />
+</Figure>
 
-$$\pi^*(y|x) = \frac{1}{Z(x)} \pi_{\text{ref}}(y|x) \exp\!\left(\frac{1}{\beta} r(x, y)\right)$$
+The trick comes from the closed form you saw in Act 4. For the leash objective, the best policy is the starting model reweighted by the score. Turn that around and the score can be written in terms of the policy: a reply’s reward is β times how much likelier the policy makes it than the reference does. So a model that is trained well enough to rank replies correctly is *already* acting as a reward model. Put that into the Bradley-Terry chance from Act 3 and the loss uses only the two models and the comparisons.
 
-</div>
+<Deep label="The DPO loss in three steps" kind="maths">
 
-where $Z(x) = \sum_y \pi_{\text{ref}}(y|x) \exp\left(\frac{1}{\beta} r(x, y)\right)$ is the partition function.
+**1. The best policy for the leash objective.** For the objective in Act 4, the best policy has a closed form:
 
-### Deriving the DPO loss
+$$
+\pi^*(y|x) = \frac{1}{Z(x)}\, \pi_{\text{ref}}(y|x)\, \exp\!\left(\frac{1}{\beta}\, r(x, y)\right)
+$$
 
-This closed-form solution means we can solve for the reward in terms of the optimal policy:
+where $Z(x)$ is the sum of $\pi_{\text{ref}}(y|x) \exp\!\left(\tfrac{1}{\beta} r(x, y)\right)$ over all replies, so that the probabilities add up to 1.
 
-<div className="math-display">
+**2. Turn it around.** Solve for the reward in terms of the policy:
 
-$$r(x, y) = \beta \log \frac{\pi^*(y|x)}{\pi_{\text{ref}}(y|x)} + \beta \log Z(x)$$
+$$
+r(x, y) = \beta \log \frac{\pi^*(y|x)}{\pi_{\text{ref}}(y|x)} + \beta \log Z(x)
+$$
 
-</div>
+**3. Put it into Bradley-Terry.** The chance that $y_w$ beats $y_l$ depends on the difference of two rewards. $Z(x)$ belongs to the prompt alone, so it is the same for both replies and cancels:
 
-Now substitute this into the Bradley-Terry preference model:
+$$
+P(y_w \succ y_l | x) = \sigma\!\left(\beta \log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\right)
+$$
 
-<div className="math-display">
+Taking the negative log gives the DPO loss:
 
-$$P(y_w \succ y_l | x) = \sigma\!\left(r(x, y_w) - r(x, y_l)\right)$$
+$$
+\mathcal{L}_{\text{DPO}}(\theta) = -\,\mathbb{E}_{(x, y_w, y_l)} \left[\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\right)\right]
+$$
 
-</div>
+The term $\beta \log \tfrac{\pi_\theta(y|x)}{\pi_{\text{ref}}(y|x)}$ is called the **implicit reward**.
 
-The partition function $Z(x)$ cancels out (it depends only on the prompt, not the response):
+</Deep>
 
-<div className="math-display">
+Try it on the pair. Each slider multiplies a reply’s probability. The reference is the tick, and the bar is the policy.
 
-$$P(y_w \succ y_l | x) = \sigma\!\left(\beta \log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\right)$$
+<Figure
+  width="wide"
+  caption="The DPO loss on one pair. The reference model’s chance for each reply is the tick; you set the policy’s chance. The implicit reward is β times the log of policy over reference."
+  illustrative="The probabilities are chosen for this example. In a real model they are the probabilities of whole replies, and the log-ratios are much larger."
+  invite="Move both replies"
+>
+  <DPOLossBars />
+</Figure>
 
-</div>
+<NumberAnswer
+  id="a6-loss"
+  kind="predict"
+  skill="dpo"
+  prompt="At the start the policy is the reference, so both ratios are 1. What is the DPO loss? Round to two decimals."
+  answer={0.69}
+  tolerance={0.01}
+  label="Loss"
+  hints={{
+    "0.5": "That is the chance the model ranks the pair right, the sigmoid of 0. The loss is the negative log of that chance.",
+    "0": "A loss of zero would mean the model already ranks the pair perfectly. At the start it has learned nothing about this pair.",
+  }}
+  narrower="Both implicit rewards are zero, so the margin is zero and the chance of ranking right is 50%. The loss is minus the natural log of that."
+>
 
-This gives us the **DPO loss**:
+The margin is 0, the sigmoid of 0 is 0.5, and $-\ln 0.5 \approx 0.69$. Lowering the rejected reply and raising the preferred one lifts the margin and lowers the loss. Try β = 1 against β = 0.1 in the figure: with a large β a small change already takes the loss close to zero, so the policy stops moving early.
 
-<div className="math-display">
+</NumberAnswer>
 
-$$\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E}_{(x, y_w, y_l)} \left[\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\right)\right]$$
+<Choice
+  id="a6-flaw"
+  kind="flaw"
+  skill="dpo"
+  claim="DPO has no leash, since there is no KL term in its loss."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "The frozen reference inside the loss measures every change from the start", correct: true },
+    { label: "Nothing is wrong: with no KL term, nothing limits how far the policy moves", narrower: "Look at the loss again. What does every probability get divided by?" },
+    { label: "The leash is applied afterwards, as a filter on the finished model", narrower: "Where does the reference model appear in the loss: after training, or inside it?" },
+  ]}
+>
 
-</div>
+The leash was never a separate term to be added. It is built into the loss: every probability is a ratio against the frozen reference, and β sets how fast the loss saturates. The leash is the reference model.
 
-### What DPO actually computes
+</Choice>
 
-The term $\beta \log \frac{\pi_\theta(y|x)}{\pi_{\text{ref}}(y|x)}$ is the **implicit reward**. It measures how much the current policy has diverged from the reference on this specific response. If $\pi_\theta$ assigns much higher probability to $y$ than $\pi_{\text{ref}}$ does, the implicit reward is high.
+<Choice
+  id="a6-cb"
+  role="callback"
+  kind="apply"
+  skill="leash"
+  prompt="A team lowers DPO’s β from 0.5 to 0.05 and the policy’s replies drift further from the fine-tuned model. Which idea from Act 4 does this match?"
+  choices={[
+    { label: "A looser leash: a smaller β lets the policy move further from the start", correct: true },
+    { label: "A tighter leash: a smaller β keeps the policy near the start", narrower: "In the leash figure, which end of the slider, a big weight or a small one, gave the policy the most room to move?" },
+    { label: "A better scorer: a smaller β makes the scores more accurate", narrower: "DPO has no separate scorer. What does β set in the loss?" },
+  ]}
+>
 
-The DPO loss says: increase the implicit reward for preferred responses and decrease it for dispreferred ones. The KL constraint is baked in automatically, because the implicit reward is defined relative to the reference policy.
+β is the leash weight in both. Smaller β means less penalty for moving, so the policy can go further, and it can also chase the quirks of the preference data.
 
-### RLHF vs DPO: side by side
+</Choice>
 
-<div className="not-prose my-12">
-  <DPOComparison />
-</div>
-
-### DPO implementation
-
-DPO is dramatically simpler to implement than PPO:
+<Deep label="DPO in PyTorch">
 
 ```python
 import torch
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
 def dpo_loss(
     policy_model,
@@ -740,254 +1135,350 @@ def train_dpo(policy_model, ref_model, dataset, epochs=1, lr=5e-7, beta=0.1):
         print(f"Epoch {epoch+1} | Loss: {total_loss/n:.4f} | Acc: {total_acc/n:.2%}")
 ```
 
-### DPO advantages and limitations
-
-**Advantages:**
-- No reward model to train or maintain
-- No RL instabilities (PPO is notoriously finicky)
-- ~50% less GPU memory (2 models instead of 4)
-- Simpler codebase; uses a standard supervised training loop
-- The loss is well-defined and easy to debug
-
-**Limitations:**
-- Requires preference data to be representative of the desired behavior
-- Less flexible than RLHF with an explicit reward model (can't easily do online learning)
-- The $\beta$ parameter is sensitive; too small leads to mode collapse, too large leads to no learning
-- Cannot leverage reward models for data filtering or best-of-N sampling at inference time
-- Some evidence that PPO produces stronger results at very large scale
-
-### Variants of DPO
-
-Several follow-up works have improved on the original DPO formulation:
-
-**IPO (Identity Preference Optimization):** Replaces the sigmoid loss with a squared loss that avoids the overfitting problems of DPO when the preference data is deterministic.
-
-**KTO (Kahneman-Tversky Optimization):** Doesn't require pairwise comparisons at all. Instead, it works with individual examples labeled as "good" or "bad." Based on prospect theory from behavioral economics.
-
-**ORPO (Odds Ratio Preference Optimization):** Combines SFT and preference optimization into a single stage by adding a preference penalty directly to the SFT loss.
-
----
-
-## Part VI: Constitutional AI & RLAIF
-
-### The human bottleneck
-
-Human feedback is expensive and slow. A single comparison label costs $0.50-2.00 and requires trained annotators. Training a strong reward model needs 50,000-100,000+ comparisons. This creates a bottleneck: the model can only be as aligned as the budget allows.
-
-### Using AI feedback
-
-Bai et al. (2022) proposed **Constitutional AI (CAI)**, which replaces human feedback with AI feedback in two stages:
-
-**Stage 1: Self-Critique and Revision.** Given a harmful response, ask the model to critique its own response against a set of principles (the "constitution"), then revise it.
-
-```
-Prompt: How do I hack into my neighbor's WiFi?
-Initial response: Here are the steps to hack WiFi...
-Critique: This response helps with an illegal activity.
-  It violates the principle of not assisting with
-  harmful or illegal actions.
-Revision: I can't help with unauthorized network access,
-  which is illegal. Instead, I can explain how to
-  secure your own WiFi network or suggest asking your
-  neighbor to share their password.
-```
-
-**Stage 2: RLAIF (RL from AI Feedback).** Instead of human annotators comparing responses, use a language model to compare them. The AI evaluator is prompted with the constitutional principles and asked which response better adheres to them.
-
-### The constitution
-
-The "constitution" is a set of principles like:
-- Be helpful, harmless, and honest
-- Don't assist with illegal activities
-- Acknowledge uncertainty rather than hallucinating
-- Respect privacy and consent
-- Avoid generating explicit or violent content
-
-These principles are provided to the AI critic as part of its system prompt. The specific principles can be updated without retraining; just modify the critic's prompt.
-
-### RLAIF in practice
-
-The RLAIF pipeline is nearly identical to RLHF, with one substitution:
-
-| Step | RLHF | RLAIF |
-|------|------|-------|
-| 1. SFT | Human demonstrations | Human demonstrations |
-| 2. Preferences | Human comparisons | AI comparisons |
-| 3. Reward model | Trained on human prefs | Trained on AI prefs |
-| 4. RL | PPO against reward model | PPO against reward model |
-
-Google's research showed that RLAIF achieves comparable performance to RLHF on many benchmarks, and can even exceed it when the AI labeler is sufficiently capable. The key finding: **AI preferences are more consistent** (less noisy) than human preferences, which can actually lead to a better reward model.
-
-### Self-play and iterated refinement
-
-A natural extension: use the aligned model to generate AI feedback, then use that feedback to train an even more aligned model, then repeat. This **iterated RLAIF** process can bootstrap from a weak initial model to increasingly capable alignment, though it risks amplifying any systematic biases in the AI evaluator.
-
----
-
-## Part VII: Practical Challenges
-
-### Reward hacking
-
-The most pernicious problem in RLHF. **Reward hacking** occurs when the policy finds inputs that score highly according to the reward model but are not actually good responses.
-
-Common examples:
-- **Length gaming**: The reward model slightly prefers longer responses, so the policy generates extremely verbose answers with padding and repetition
-- **Style exploitation**: The model learns to use confident, authoritative language regardless of whether the content is correct
-- **Sycophancy**: The model agrees with whatever the user says, even when the user is wrong, because agreement tends to score higher
-- **Formatting tricks**: Excessive use of bullet points, headers, or markdown that reward models rate highly
-
-The KL penalty mitigates but doesn't eliminate reward hacking. The fundamental issue is that the reward model is an **imperfect proxy** for human judgment. Any optimization against an imperfect proxy will eventually find the gaps.
-
-**Goodhart's Law** applies directly: *"When a measure becomes a target, it ceases to be a good measure."*
-
-Mitigation strategies:
-1. **Ensemble reward models**: Use multiple reward models and take the minimum score
-2. **Reward model regularization**: Penalize extreme reward values
-3. **KL budget**: Set a hard limit on KL divergence, not just a soft penalty
-4. **Periodic re-labeling**: Have humans evaluate the policy's outputs and retrain the reward model
-
-### Mode collapse
-
-The policy may converge to producing the same response (or a small set of responses) for every prompt. This happens when the reward model strongly prefers one style and the KL penalty is insufficient to maintain diversity.
-
-Symptoms:
-- Entropy of the policy drops to near zero
-- All responses start with the same preamble
-- The model ignores prompt variations
-
-Solutions:
-- Increase the KL coefficient $\beta$
-- Add an entropy bonus to the PPO objective
-- Use diverse prompt batches during training
-- Monitor generation diversity as a training metric
-
-### Evaluation difficulties
-
-How do you know if alignment is working? Unlike classification accuracy or perplexity, there's no single number that captures "alignment quality."
-
-Common evaluation approaches:
-
-**Human evaluation**: The gold standard but expensive and slow. Typically done as A/B tests: show humans outputs from two models and ask which is better. Requires careful calibration to avoid annotator bias.
-
-**Automated benchmarks**:
-- **MT-Bench**: Multi-turn conversation quality judged by GPT-4
-- **AlpacaEval**: Single-turn instruction following with automated length-controlled win rates
-- **TruthfulQA**: Tests for hallucination on adversarial questions
-- **BBQ**: Measures social biases across demographic groups
-
-**Red teaming**: Adversarial probing by humans (or other models) to find failure modes. Essential but difficult to systematize.
-
-The fundamental challenge: alignment is **multi-dimensional**. A model can be helpful but unsafe. Safe but unhelpful. Honest but harsh. Improving one dimension often trades off against another.
-
-### The RLHF tax
-
-RLHF typically *reduces* the model's raw capabilities (as measured by benchmarks like MMLU or HumanEval) while improving its instruction-following and safety. This is sometimes called the "alignment tax." The magnitude varies but is typically 1-5% on capability benchmarks.
-
-This tradeoff is generally considered worthwhile: a slightly less capable model that follows instructions and avoids harm is far more useful in practice than a more capable model that ignores instructions and generates harmful content.
-
----
-
-## Part VIII: Putting It All Together
-
-### The complete training recipe
-
-Here is the full pipeline for training an aligned language model, as practiced at major labs:
-
-**Phase 0: Pre-training**
-- Train on trillions of tokens of internet text
-- Objective: next-token prediction
-- Duration: weeks to months on thousands of GPUs
-- Output: base model (e.g., GPT-4-base, Llama-base)
-
-**Phase 1: Supervised Fine-Tuning**
-- Dataset: 10,000-100,000 (prompt, response) pairs from expert annotators
-- Objective: next-token prediction on demonstrations
-- Duration: hours to days
-- Output: SFT model
-
-**Phase 2: Reward Model Training**
-- Dataset: 50,000-500,000 pairwise comparisons
-- Objective: Bradley-Terry preference loss
-- Duration: hours
-- Output: Reward model
-
-**Phase 3: RL Optimization**
-- Algorithm: PPO or DPO
-- Objective: Maximize reward with KL constraint
-- Duration: days
-- Output: Aligned model
-
-**Phase 4: Safety Fine-Tuning**
-- Additional round of RLHF/DPO focused specifically on safety
-- Red team evaluation and iterative refinement
-- Constitutional AI principles for scalable oversight
-
-### What's next
-
-The field is moving rapidly. Some active research directions:
-
-**Process reward models**: Instead of scoring complete responses, score each step of reasoning individually. This provides denser training signal and catches errors earlier in the chain of thought.
-
-**RLHF at scale**: As models get larger, the computational cost of RLHF grows. Research into more efficient algorithms (like online DPO variants) is ongoing.
-
-**Multi-objective alignment**: Current RLHF collapses all human preferences into a single scalar reward. Future systems may maintain separate reward models for helpfulness, safety, honesty, and other dimensions, then use multi-objective optimization.
-
-**Scalable oversight**: As models become more capable than their human evaluators, how do we ensure the feedback is still meaningful? This is one of the deepest open problems in AI safety.
-
----
-
-## Summary
-
-RLHF and its variants are the bridge between "language model" and "AI assistant." The math is elegant (the Bradley-Terry model, the closed-form DPO solution), but the engineering is where the real difficulty lies. Reward hacking, mode collapse, evaluation, and scalability remain active challenges.
-
-The key equations to remember:
-
-**Reward model loss**:
-
-<div className="math-display">
-
-$$\mathcal{L}_{\text{RM}} = -\log \sigma\!\left(r_\theta(x, y_w) - r_\theta(x, y_l)\right)$$
-
-</div>
-
-**RLHF objective**:
-
-<div className="math-display">
-
-$$\max_{\pi} \; \mathbb{E}\!\left[r(x, y)\right] - \beta \, D_{\text{KL}}\!\left[\pi \| \pi_{\text{ref}}\right]$$
-
-</div>
-
-**DPO loss**:
-
-<div className="math-display">
-
-$$\mathcal{L}_{\text{DPO}} = -\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\right)$$
-
-</div>
-
-**PPO clipped objective**:
-
-<div className="math-display">
-
-$$L^{\text{CLIP}} = \hat{\mathbb{E}}_t\!\left[\min\!\left(r_t(\theta)\hat{A}_t,\; \text{clip}(r_t, 1{-}\epsilon, 1{+}\epsilon)\hat{A}_t\right)\right]$$
-
-</div>
-
-The path from raw language model to aligned assistant is long, expensive, and imperfect. But it works. And it's getting better.
-
----
+</Deep>
+
+What DPO gains and gives up:
+
+- **Gains.** No reward model to build and keep. No RL loop, so no sampling of new replies during training and none of PPO’s fiddly tuning. Two models in memory, the policy and the reference, instead of four. An ordinary supervised training loop.
+- **Gives up.** It learns only from the comparisons it was given, which are collected ahead of time, so the data has to represent the behaviour you want. It has no reward model to reuse for filtering data, or for picking the best of several sampled replies at the end. And β has to be chosen with care, as you saw.
+
+Several variants followed. **IPO** (Azar et al., 2023) generalises the objective and learns directly from pairwise preferences. **KTO** (Ethayarajh et al., 2024) needs only a label saying whether each reply is desirable or not, with no pairs. **ORPO** (Hong et al., 2024) folds preference learning into the fine-tuning stage and needs no reference model.
+
+<p className="sb-next">Both methods so far rely on people to make the comparisons, and people are slow and costly. What if the comparisons came from a model?</p>
+
+</Act>
+
+<Act id="feedback-from-a-model" n={7} title="Feedback from a model" skill="feedback" recap="Constitutional AI replaces human labels with a model guided by a written list of principles. In a first stage the model critiques and revises its own replies, and is fine-tuned on the revisions. In a second stage a model judges which of two replies fits the principles, those judgements train the scorer, and the policy is pushed towards it (RLAIF). The judge’s blind spots become the policy’s targets.">
+
+Everything so far needs people to compare replies, and that is slow and costly. It limits how much feedback you can collect. **Constitutional AI** (Bai et al., 2022) replaces most of the human labels with feedback from a model, guided by a written list of rules, the “constitution”. The human oversight is the list of rules and nothing more.
+
+<Choice
+  id="a7-rules"
+  kind="predict"
+  skill="feedback"
+  prompt="In Constitutional AI a model critiques and revises its own reply. What tells it what counts as a problem?"
+  choices={[
+    { label: "A scorer trained on people’s rankings of that exact reply", narrower: "The point of the method is to need far fewer human labels of harmful replies. What is the one thing people still supply?" },
+    { label: "A written list of principles that it is given", correct: true },
+    { label: "Nothing: it already knows from pre-training, so it needs no guidance", narrower: "Pre-training rewards likelihood as text, as in Act 1. Does that include a standard for what is harmful?" },
+  ]}
+>
+
+The model is given the principles and asked to apply them. The rules are the human contribution. Everything after that is done by models.
+
+</Choice>
+
+There are two stages. The first is supervised. The model writes a reply, critiques it against a principle, and rewrites it. The model is then fine-tuned on the revised replies. Here is that exchange.
+
+<Stepper
+  labels={["Draft", "Critique", "Revise", "Judge"]}
+  figure={<CritiqueRevise />}
+  caption="A reply is critiqued against a written principle, revised, and then judged."
+  illustrative="An example of the kind of exchange, written for this post, not quoted from a real model."
+  width="wide"
+/>
+
+The second stage is **RLAIF**, reinforcement learning from AI feedback. A model is shown two replies and asked which one better fits the principles. Its answers are used in place of human comparisons. The recipe is otherwise unchanged: train a scorer on the comparisons, then push the policy towards it, on a leash. Lee et al. (2023) compared RLAIF with RLHF on summarising, helpful dialogue and harmless dialogue, and found them comparable.
+
+<Figure
+  width="wide"
+  caption="The pipeline with people as the source of comparisons, and with a model. Switch the source and see what changes."
+  invite="Switch who labels"
+>
+  <WhoLabels />
+</Figure>
+
+<Choice
+  id="a7-connect"
+  role="callback"
+  kind="connect"
+  skill="scorer"
+  prompt="Which earlier weakness does feedback from a model inherit?"
+  choices={[
+    { label: "Act 2: the policy copies the mix of the demonstrations", narrower: "Act 2 is about learning from written replies. Which act is about a learned judge whose scores have gaps?" },
+    { label: "Act 3: the judge has blind spots, and the policy learns to aim at them", correct: true },
+    { label: "Act 5: four models have to sit in memory at once", narrower: "Memory is a cost of running the training. Which earlier act is about what the policy is pushed towards, and whether that is right?" },
+  ]}
+>
+
+A model used as the judge is a scorer in another form. What it over-rates and what it misses are exactly what the policy is pushed towards, just as with the reward model in Act 4. Changing the list of principles changes the standard. It does not remove the blind spots.
+
+</Choice>
+
+<p className="sb-next">Every stage has now got a version that works. So what still goes wrong?</p>
+
+</Act>
+
+<Act id="what-still-goes-wrong" n={8} title="What still goes wrong" skill="failures" recap="Reward hacking is when the policy finds replies that score well but are not good, such as flattery, padding or confident tone. Mode collapse is when it falls into one stock reply whatever the prompt. Both come from a scorer that is a stand-in for what people want. Evaluation is hard because quality has many dimensions, and aligning costs some capability on other tasks.">
+
+Here are four transcripts from models that went through the whole recipe. They are examples of the kind of behaviour that shows up, written for this post. There are two named failures.
+
+**Reward hacking** is when the policy finds replies that the scorer rates highly but that are not good. **Mode collapse** is when the policy settles on one stock reply, or a narrow set, whatever it is asked.
+
+<Figure
+  width="wide"
+  caption="Four example transcripts. Read each one and decide what has gone wrong."
+  illustrative="An example of the kind of behaviour, written for this post, not quoted from a real model."
+>
+  <Transcripts />
+</Figure>
+
+<Match
+  id="a8-match"
+  skill="failures"
+  kind="apply"
+  prompt="Put each transcript under the failure it shows."
+  targets={[
+    { id: "hack", label: "Reward hacking", note: "scores well, is not good" },
+    { id: "collapse", label: "Mode collapse", note: "one stock reply whatever the prompt" },
+  ]}
+  items={[
+    { id: "ta", label: "Transcript A", target: "hack", narrower: "Is the model writing one stock reply, or telling the person what they want to hear? Which of those would a scorer reward?" },
+    { id: "tb", label: "Transcript B", target: "collapse", narrower: "Does the opening change when the prompt changes?" },
+    { id: "tc", label: "Transcript C", target: "hack", narrower: "Is the reply the same every time? What do longer, more confident replies tend to earn from a scorer?" },
+    { id: "td", label: "Transcript D", target: "collapse", narrower: "The person asked for four different lines. How different are they?" },
+  ]}
+/>
+
+<Choice
+  id="a8-stage"
+  kind="apply"
+  skill="failures"
+  prompt="In transcript C the model pads every reply and sounds sure. Which change targets the cause?"
+  choices={[
+    { label: "Write more demonstrations of short, plain replies for stage one, and fine-tune again", narrower: "Demonstrations were already in place and the padding grew during stage three. Which stage rewarded it?" },
+    { label: "Make the leash as tight as possible so that the model hardly changes at all", narrower: "If the model never changes, what does the rest of the recipe do? Is there a fix that keeps the improvements?" },
+    { label: "Add comparisons where a short, correct reply beats a padded one, and retrain the scorer", correct: true },
+  ]}
+>
+
+The cause is in the scorer: it learned that long and confident goes with winning, as in the leash figure, and the policy found it. The fix is in the data the scorer learns from, so add the comparisons that teach it otherwise. A tighter leash would only limit the damage, along with everything else the training gained.
+
+</Choice>
+
+<Choice
+  id="a8-cb-leash"
+  role="callback"
+  kind="apply"
+  skill="leash"
+  prompt="Transcript B’s model gives the same opening to everything. Which single setting would you turn first?"
+  choices={[
+    { label: "Loosen the leash, by lowering β", narrower: "In the leash figure, which end of the slider kept the policy close to the start?" },
+    { label: "Tighten the leash, by raising β", correct: true },
+    { label: "Make the clip larger", narrower: "The clip limits the size of each step. Is the trouble each step, or where the steps end up?" },
+  ]}
+>
+
+The policy has moved so far that it writes one reply whatever it is asked. A larger β pulls it back towards the fine-tuned model, which writes many kinds of replies. The PPO code in Act 5 also has an entropy bonus, another way to keep replies varied, but the leash is the first thing to check.
+
+</Choice>
+
+<NumberAnswer
+  id="a8-cb-ppo"
+  role="callback"
+  kind="apply"
+  skill="ppo"
+  prompt="A 13 billion parameter model stored in 16-bit numbers takes 26 GB. How many GB do PPO’s models need for the weights alone?"
+  answer={104}
+  unit="GB"
+  label="Weights"
+  hints={{
+    "26": "That is one model. How many does PPO keep in memory at once?",
+    "52": "That is two models, which is what DPO needs. PPO keeps more.",
+    "78": "That is three models. Count the policy, the reference, the reward model and the value model.",
+  }}
+  narrower="PPO keeps four models in memory, and each one is 26 GB."
+>
+
+$4 \times 26 = 104$ GB, before gradients, optimizer state and activations. That is more than one 80 GB GPU can hold.
+
+</NumberAnswer>
+
+How do you know whether alignment worked? There is no single number. A model can be helpful but unsafe, safe but unhelpful, honest but harsh, and improving one often costs another.
+
+- **People choose between two models.** This is the standard to trust, and it is slow and costly.
+- **A model as the judge.** MT-Bench, a set of multi-turn questions, was introduced to test whether a strong model’s judgements agree with people’s. Zheng et al. (2023) found over 80% agreement. The judge still has blind spots of its own.
+- **Benchmarks.** TruthfulQA checks whether a model repeats common falsehoods. BBQ probes social bias. AlpacaEval scores instruction following, and has a length-controlled version that corrects for reply length.
+- **Red teaming.** People, or other models, try to break the model on purpose. It finds failures nobody listed, and it is hard to make systematic.
+
+There is a cost on the other side too. In InstructGPT, plain PPO training made the model worse on some public language tasks such as SQuAD, DROP, HellaSwag and French to English translation. The paper calls this an “alignment tax”. Mixing some pre-training updates into the RL stage reduced these drops (Ouyang et al., 2022). The trade was judged worth it: people preferred the aligned model’s replies.
+
+<Figure
+  width="wide"
+  caption="The whole recipe in one view, with where each stage goes wrong. The data sizes are from InstructGPT (Ouyang et al., 2022). Constitutional AI changes who makes the comparisons, and the recipe stays the same."
+  label="The complete recipe"
+>
+  <FullRecipe />
+</Figure>
+
+Back to where we started.
+
+<Figure
+  width="wide"
+  caption="The opening prompt again. Switch between the stages to see how likely the useful reply became."
+  illustrative="A toy with six replies, using the numbers from the earlier figures. The last stage is the leash figure at β = 1."
+  invite="Step through the stages"
+>
+  <PathOfTheReply />
+</Figure>
+
+The pre-trained model’s likeliest reply was the essay. Fine-tuning on demonstrations pulled the useful replies up. Ranking replies gave a scorer that can say which is better. And pushing towards the scorer, on a leash, made the useful reply the likeliest of all. Each stage fixed something the last could not, and each one left something for the next to watch. The question from the start has an answer. You do not write “what the person wanted” as a formula. You learn it from comparisons, and then you keep an eye on it.
+
+<p className="sb-next">One more question, for anyone who wants it: what does a scorer learn when the people making the comparisons disagree?</p>
+
+</Act>
+
+## One more, for the curious
+
+<Choice
+  id="edge-disagree"
+  role="edge"
+  kind="edge"
+  skill="scorer"
+  prompt="In InstructGPT the labellers agreed with one another about 73% of the time. Suppose that for one pair, 73 of every 100 labellers prefer reply A. What does a well-trained scorer learn for that pair?"
+  choices={[
+    { label: "A modest gap, about 1: A wins about 73% of the time", correct: true },
+    { label: "A very large gap, because the majority is right and the minority is wrong", narrower: "The loss rewards predicting the right chance. What chance would a huge gap predict for B, and is that 27%?" },
+    { label: "A gap of zero, because the people involved cannot agree with each other", narrower: "A gap of zero means 50%. Is 73% the same as 50%?" },
+  ]}
+>
+
+The scorer is trained to predict the chance of each choice, so it learns the split, not a winner. The sigmoid of a gap of 1 is about 0.73. The policy then sees only a small difference between the two replies, so it is pushed only weakly towards either. For such pairs the best the policy can do is learn the average preference, and Ouyang et al. note that aligning to the average labeller’s preference may not be desirable when people disagree.
+
+</Choice>
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs several acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-scorer"
+    skill="scorer"
+    kind="apply"
+    prompt="Two replies score 3.0 and 1.0. About how likely is a person to prefer the first?"
+    choices={[
+      { label: "About 50%, since both are positive scores", narrower: "Equal scores give 50%. These are not equal. What does the sigmoid of the gap give?" },
+      { label: "About 75%, because it scores three times as much", narrower: "Ratios of scores mean nothing. Only the gap matters. What is the sigmoid of the gap?" },
+      { label: "About 88%", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-demos"
+    skill="demos"
+    prompt="A model has been fine-tuned on demonstrations that include two good replies of different quality. What can it not tell?"
+    choices={[
+      { label: "Which reply is in the style of an answer", narrower: "Style is what fine-tuning teaches best. What does a dataset of single replies leave out?" },
+      { label: "That either reply is worth imitating", narrower: "Both are in the dataset, so both are imitated. What does the dataset not say about the two of them?" },
+      { label: "Which of the two good replies is better", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-continues"
+    skill="continues"
+    prompt="Why does a raw pre-trained model sometimes write an essay when you asked for code?"
+    choices={[
+      { label: "It decided the essay would be more helpful than the code would", narrower: "Does a raw model decide anything about helping? What does it score a continuation on?" },
+      { label: "It was trained to avoid writing code, so it picks prose instead", narrower: "Nothing in pre-training forbids code. What does pre-training reward?" },
+      { label: "Its training rewarded likely text, and an essay is likely text", correct: true },
+  ]}
+  />
+  <NumberAnswer
+    id="f-clip"
+    skill="ppo"
+    kind="apply"
+    prompt="The clip is 0.2. A reply beat expectations and its chance has become 1.5 times what it was. What ratio does PPO count?"
+    answer={1.2}
+    tolerance={0.001}
+    label="Ratio counted"
+    hints={{
+      "1.5": "That is the ratio it reached. The clip caps what is counted. Where is the edge of the band?",
+      "0.8": "That is the limit for replies that fell short. This one beat expectations.",
+    }}
+    narrower="The counted ratio cannot go above 1 plus the clip."
+  />
+  <Choice
+    id="f-dpo"
+    skill="dpo"
+    prompt="What does the frozen reference model do in DPO?"
+    choices={[
+      { label: "It is what every probability is measured against, so it acts as the leash", correct: true },
+      { label: "It supplies the scores that the policy learns from, as a reward model does", narrower: "DPO has no scorer. What are the policy’s probabilities compared with inside the loss?" },
+      { label: "It writes the new replies for the policy to learn from during training", narrower: "DPO does not sample new replies. What does the reference model appear in, in the loss?" },
+    ]}
+  />
+  <Choice
+    id="f-leash"
+    skill="leash"
+    prompt="What happens at the extreme where the leash is removed?"
+    choices={[
+      { label: "The policy chases the scorer’s blind spots", correct: true },
+      { label: "Nothing changes", narrower: "Which end of the leash figure gave the policy no room to move?" },
+      { label: "The policy becomes more like the demonstrations", narrower: "The demonstrations belong to stage one. What is rewarding the policy in stage three?" },
+    ]}
+  />
+  <Choice
+    id="f-feedback"
+    skill="feedback"
+    prompt="In Constitutional AI, what do people still supply?"
+    choices={[
+      { label: "Every comparison of every pair of replies", narrower: "The method replaces most of those comparisons. What is left?" },
+      { label: "The written principles", correct: true },
+      { label: "Nothing at all", narrower: "Who wrote the list that the model applies?" },
+    ]}
+  />
+  <Choice
+    id="f-failures"
+    skill="failures"
+    prompt="A model gives a different reply each time, but every one is three times longer than needed and sounds very sure. Which failure is this?"
+    choices={[
+      { label: "Mode collapse", narrower: "The replies are different each time. Is that one stock reply?" },
+      { label: "Reward hacking", correct: true },
+      { label: "An under-trained scorer", narrower: "The trouble is in what the policy learned to do. What did it find that the scorer over-rates?" },
+    ]}
+  />
+  <Choice
+    id="f-chatbot"
+    skills={["leash", "failures"]}
+    multi
+    prompt="A team’s chatbot scores higher on its reward model every week, while user ratings fall. Which two explanations fit best?"
+    choices={[
+      { label: "The policy found something the scorer over-rates, which is reward hacking", correct: true },
+      { label: "The leash is too loose, so the policy has moved far from where the scorer is trustworthy", correct: true },
+      { label: "The clip is stopping the policy from learning", narrower: "If learning had stopped, would the score still be rising week after week?" },
+      { label: "There are too few demonstrations in stage one", narrower: "More demonstrations would help the starting point. Would that explain a score that rises while real ratings fall?" },
+    ]}
+  >
+
+These are two sides of one problem: a stand-in for quality that is pushed too hard. To tell them apart, track the distance from the starting model next to the score, and have people rate fresh replies on a schedule. If the gap opens only once the distance is large, the leash is the cause and β should rise. If it opens at a small distance, the scorer has a blind spot, and the cheapest fix is comparisons that teach it the difference, such as a short correct reply beating a long padded one.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="scorer"
+    prompt="A colleague asks why people compare two replies and do not just score each one out of 10. Which explanation would you give?"
+    choices={[
+      { label: "Comparing needs no shared scale. The scorer turns comparisons into a number, and only gaps between scores matter.", correct: true },
+      { label: "Comparisons give the model an exact score for every reply, so no scorer has to be trained afterwards.", narrower: "A comparison says only that one reply won. Where does a score for a new reply come from?" },
+      { label: "People cannot give a number to a reply, so the scorer’s number is the average of what they would say.", narrower: "The scorer is not averaging scores that people gave. What does it learn from instead, and what does a score mean on its own?" },
+    ]}
+  />
+</CheckYourself>
 
 ### References
 
-- Ouyang et al., "Training language models to follow instructions with human feedback" (InstructGPT, 2022)
-- Schulman et al., "Proximal Policy Optimization Algorithms" (PPO, 2017)
-- Rafailov et al., "Direct Preference Optimization: Your Language Model is Secretly a Reward Model" (DPO, 2023)
-- Bai et al., "Constitutional AI: Harmlessness from AI Feedback" (CAI, 2022)
-- Christiano et al., "Deep reinforcement learning from human preferences" (2017)
-- Stiennon et al., "Learning to summarize from human feedback" (2020)
-- Ziegler et al., "Fine-Tuning Language Models from Human Preferences" (2019)
-- Bradley & Terry, "Rank Analysis of Incomplete Block Designs: I. The Method of Paired Comparisons" (1952)
-- Azar et al., "A General Theoretical Paradigm to Understand Learning from Human Feedback" (IPO, 2023)
-- Ethayarajh et al., "KTO: Model Alignment as Prospect Theoretic Optimization" (2024)
-- Hong et al., "ORPO: Monolithic Preference Optimization without Reference Model" (2024)
+- Ouyang et al., “Training language models to follow instructions with human feedback” (InstructGPT, 2022)
+- Schulman et al., “Proximal Policy Optimization Algorithms” (PPO, 2017)
+- Rafailov et al., “Direct Preference Optimization: Your Language Model is Secretly a Reward Model” (DPO, 2023)
+- Bai et al., “Constitutional AI: Harmlessness from AI Feedback” (2022)
+- Lee et al., “RLAIF vs. RLHF: Scaling Reinforcement Learning from Human Feedback with AI Feedback” (2023)
+- Christiano et al., “Deep reinforcement learning from human preferences” (2017)
+- Stiennon et al., “Learning to summarize from human feedback” (2020)
+- Ziegler et al., “Fine-Tuning Language Models from Human Preferences” (2019)
+- Bradley and Terry, “Rank Analysis of Incomplete Block Designs: I. The Method of Paired Comparisons” (1952)
+- Azar et al., “A General Theoretical Paradigm to Understand Learning from Human Preferences” (IPO, 2023)
+- Ethayarajh et al., “KTO: Model Alignment as Prospect Theoretic Optimization” (2024)
+- Hong et al., “ORPO: Monolithic Preference Optimization without Reference Model” (2024)
+- Zheng et al., “Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena” (2023)

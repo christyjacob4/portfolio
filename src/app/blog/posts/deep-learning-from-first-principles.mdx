@@ -1,49 +1,131 @@
 ---
 title: "Deep Learning from First Principles"
 publishedAt: "2026-03-20"
-summary: "An interactive primer on vectors, neural networks, embeddings, and learning - with a running PyTorch example that trains a real model from scratch."
+summary: "784 numbers, and how a machine learns to see a 7 in them. Build a network from one operation, multiply, add, bend, and watch it teach itself: predict, drag and click your way from a single dot product to a trained digit reader."
 image: "/blog/building-blocks/cover.jpg"
 published: true
+layout: story
 ---
 
-A 7-billion-parameter language model is, at its core, a single mathematical operation repeated millions of times: multiply a vector by a matrix, add a bias, apply a nonlinearity. That's it. The gap between that simple operation and a model that writes code, reasons about philosophy, and translates between languages is almost entirely a question of *scale* and *what you train it on*.
+<p className="sb-lede">Which digit is this?</p>
 
-Understanding that gap - really understanding it, not just accepting it - requires building from the bottom. So that's what we'll do. The running example is a network that classifies handwritten digits. It's small enough to train on a laptop CPU in 30 seconds, and every concept we introduce is something you can watch affect the training curve.
+Below is a picture, but you are not looking at it. This is what a computer is given: 784 numbers, one for each pixel, each between 0 (black) and 1 (white). Scroll through the list and say which digit it is.
 
-## Vectors
+<Figure
+  caption="The same 784 numbers, two ways. This is one handwritten 7 from MNIST, a collection of 70,000 handwritten digits that people have used to teach machines since the 1990s."
+  invite="Fold the list into rows"
+>
+  <Unfold />
+</Figure>
 
-Everything in deep learning is a vector. Not figuratively - literally. An MNIST image is a vector. A word is a vector. A sentence is a sequence of vectors. The entire state of a neural network at inference time is a chain of vector transformations.
+Nobody can read the list. Fold it into 28 rows of 28 and it is a 7 at a glance. The numbers did not change. Your eye did something to them that turned them into a 7, and you cannot say what.
 
-A **vector** is an ordered list of numbers. A single number (a scalar) describes one quantity - 72 degrees Fahrenheit. Most things in the world need more. A map position needs two numbers. A color needs three. A word's meaning in a language model needs 768 or more, each dimension capturing some aspect of how that word is used in context.
+This post builds a machine that does the same, from one operation repeated again and again: **multiply, add, bend**. By the end you will have built a network that reads these 784 numbers and says “7”, and watched it teach itself to do that, getting about 91 pictures in 100 right on handwriting it has never seen.
 
-<div className="not-prose my-8">
-  <VectorVisualizer />
-</div>
+The question the whole post answers: **how does a machine turn 784 numbers into a 7, when nobody can write down the rules?** We start by trying the obvious thing and watching it fail.
 
-### Direction and magnitude
+<Diagnostic>
+  <Choice
+    id="d1-count"
+    skill="vectors"
+    folds={["everything-is-a-list"]}
+    prompt="A greyscale picture is 28 pixels wide and 28 pixels tall. Written as one list of brightness numbers, how long is the list?"
+    choices={[
+      { label: "56, one for each row and one for each column" },
+      { label: "784", correct: true },
+      { label: "28" },
+    ]}
+  />
+  <Choice
+    id="d2-dot"
+    skills={["dot", "matmul"]}
+    folds={["one-number-for-how-alike"]}
+    prompt="What is [1, 2, 3] · [4, 5, 6]? (The dot is the dot product.)"
+    choices={[
+      { label: "32", correct: true },
+      { label: "[4, 10, 18]" },
+      { label: "21" },
+    ]}
+  />
+  <Choice
+    id="d3-bend"
+    skill="bend"
+    folds={["the-bend"]}
+    prompt="A network multiplies by a matrix and adds, then multiplies by another matrix and adds again, with no bend (activation function) in between. What is that equal to?"
+    choices={[
+      { label: "A deeper network that can learn more" },
+      { label: "Nothing useful" },
+      { label: "One layer: a single multiply and add", correct: true },
+    ]}
+  />
+  <Choice
+    id="d4-slope"
+    skill="loss"
+    folds={["being-wrong-usefully"]}
+    prompt="The slope of the loss for one weight is positive. To make the loss smaller, that weight should go:"
+    choices={[
+      { label: "Up" },
+      { label: "Down", correct: true },
+      { label: "Nowhere: a slope says nothing about direction" },
+    ]}
+  />
+</Diagnostic>
 
-Vectors have two properties that matter. **Direction** encodes what the vector represents - which combination of features it emphasizes. **Magnitude** encodes how strongly.
+<Act id="everything-is-a-list" n={1} title="Everything is a list of numbers" skill="vectors" recap="A vector is an ordered list of numbers: a picture is 784 of them, a colour is 3. It has a length (how strong) and a direction (what pattern). Dimming a picture changes the length and leaves the direction alone.">
 
-A vector $[1, 0]$ points purely along the first axis. $[0, 1]$ purely along the second. $[1, 1]$ points between them with magnitude $\sqrt{1^2 + 1^2} = \sqrt{2} \approx 1.41$. The magnitude formula extends to any dimension:
+A list of numbers has a name: a **vector**. A temperature is one number. A position on a map is two. A colour is three: how much red, green and blue. Our picture is 784. Later, the meaning of a word will be 768 or more. The machine will only ever see vectors.
 
-<div className="math-display">
+Start with the smallest picture there is: two pixels. Its two brightness numbers are a point in a square, and the arrow from the corner to that point is the vector. Drag the point.
 
-$$\|\mathbf{v}\| = \sqrt{v_1^2 + v_2^2 + \ldots + v_n^2}$$
+<Figure
+  caption="A two-pixel picture as a point in a square. The arrow’s **length** says how bright the picture is overall. Its **direction** says which pixel is brighter."
+  invite="Drag the point"
+>
+  <ArrowLab />
+</Figure>
 
-</div>
+Length and direction are the two things to know about any vector, in any number of dimensions. For a vector **v** of *n* numbers the length is
 
-### The dimensionality trick
+$$
+\|\mathbf{v}\| = \sqrt{v_1^2 + v_2^2 + \dots + v_n^2}
+$$
 
-The math works identically in any number of dimensions. A dot product between two 768-dimensional vectors follows the same formula as between two 2D vectors - just more terms to sum. This is not a special property of neural networks; it's linear algebra. But it has a profound consequence: we can represent meaning, syntax, and world knowledge as points in a very high-dimensional space, and all the geometric intuitions we have in 2D still apply.
+the same Pythagoras you used for triangles, with more sides. The direction is the pattern: which numbers are large compared with the others.
 
-There is a useful counterintuitive fact about high-dimensional spaces: almost all pairs of random vectors are nearly perpendicular. In 768 dimensions there is a vast amount of room for vectors to be distinct from each other. This is why high-dimensional embeddings can encode so much information without interfering.
+<Choice
+  id="a1-dim"
+  kind="predict"
+  skill="vectors"
+  prompt="Multiply every one of the 7’s 784 numbers by 0.5, so the whole picture is half as bright. What happens to its vector?"
+  choices={[
+    { label: "The direction changes and the length stays the same", narrower: "Direction is the pattern: which pixels are bright compared with the others. After halving, is the brightest pixel still the brightest? Has any pixel moved up or down in the ranking?" },
+    { label: "Both change, because every number changed", narrower: "Every number changed, but all by the same factor. In the two-pixel picture, if both numbers halve, does the point leave the line it was on?" },
+    { label: "Neither: it is still a 7, so nothing changes", narrower: "It is still a 7, yes. But is the arrow exactly as long as before? What does the length measure?" },
+    { label: "The length halves and the direction stays the same", correct: true },
+  ]}
+>
+
+Halving every number slides the point toward the corner along the line it was already on: half as long, same direction. The pattern, which is what makes it a 7, survives. Only the strength changed.
+
+</Choice>
+
+<Figure
+  caption="The 7 with every number multiplied, then with the same amount added to every number. The length and the angle to the original are worked out on all 784 numbers."
+  invite="Move both sliders"
+>
+  <DimSeven />
+</Figure>
+
+Multiplying keeps the direction, as predicted. Adding is different: every black pixel becomes a little grey, the pattern is no longer the same pattern, and the direction moves. Remember this. It will matter when we ask whether two pictures are alike.
+
+<Deep label="Vectors in PyTorch" open>
 
 ```python
 import torch
 
 # An MNIST image is a 784-dimensional vector
 # Each dimension is a pixel brightness from 0.0 (black) to 1.0 (white)
-pixel_values = torch.randn(784)
+pixel_values = torch.rand(784)
 print(pixel_values.shape)  # torch.Size([784])
 print(pixel_values[:5])    # first 5 pixel values
 
@@ -52,53 +134,101 @@ orange = torch.tensor([255.0, 165.0, 0.0])
 print(orange.shape)  # torch.Size([3])
 ```
 
-The entire job of a neural network is to take one vector and transform it into another: pixels in, digit label out. But to transform a vector, you need an operation. That operation is the dot product.
+</Deep>
 
-## Dot Products - Measuring Similarity
+One more fact, because it explains why the rest works. Everything above holds in any number of dimensions, 768 as well as 2. The geometry you can see in two dimensions carries over.
 
-### The most important operation
+In high dimensions there is also a lot of room: two vectors of 784 random numbers, some positive and some negative, are almost always within a few degrees of a right angle (a quick test of 2,000 random pairs gave angles between 83° and 97°). So many different patterns can sit side by side without getting in each other’s way.
 
-The **dot product** takes two vectors of the same length and produces a single number. Multiply corresponding elements, then sum:
+<p className="sb-next">The machine’s whole job is to turn one vector into another: pixels in, a digit out. How would you measure whether two pictures are alike?</p>
 
-<div className="math-display">
+</Act>
 
-$$\mathbf{a} \cdot \mathbf{b} = a_1 b_1 + a_2 b_2 + \ldots + a_n b_n = \sum_{i=1}^n a_i b_i$$
+<Act id="one-number-for-how-alike" n={2} title="One number for how alike" skill="dot" recap="The dot product multiplies two vectors number by number and adds the results: one number for how alike they are. Geometrically it is length × length × cosine of the angle, so a longer vector scores higher even when it is no closer in direction. Dividing the lengths out gives the cosine similarity.">
 
-</div>
+Here is the first idea anyone has. To find 7s, draw what a 7 looks like and compare.
 
-For example: $[1, 2, 3] \cdot [4, 5, 6] = 1 \times 4 + 2 \times 5 + 3 \times 6 = 32$
+The picture below on the left is a **template**: a grid of 784 numbers drawn by hand. It is amber where a 7 has ink (the bar across the top and the slanting stroke), empty close to those strokes, and blue where a 7 should have nothing. To score an image, lay the template over it. At every pixel, multiply the image’s brightness by the template’s number. Ink on amber adds to the score. Ink on blue takes away. Add up all 784 results.
 
-### The geometric interpretation
+Four real test images, one template. Before the scores are shown, guess.
 
-The dot product has a geometric meaning that makes it indispensable:
+<Pick
+  id="a2-lowest"
+  kind="predict"
+  skill="dot"
+  prompt="Click the image the template will score *lowest*."
+  figure={<TemplateLineup />}
+  answer="upright"
+  answerText="the upright 7. It is a 7, but its strokes sit where the template expects nothing."
+  narrowers={{
+    seven: "That is the picture the template was drawn for. Which image has its strokes in different places from the template’s?",
+    two: "A 2 also has a diagonal stroke and a bar. Where does it put ink that the template does not expect, and how much of the template’s stroke does it still cover?",
+    one: "The 1 is a thin vertical stroke through the middle. How much of it lands on amber, and how much on blue? Compare with an image that has a long stem in the wrong place.",
+  }}
+  narrower="Count where each image puts its ink: on the amber strokes (adds), or in the blue zones (takes away). Which image puts the most ink in the wrong places?"
+  hint="Click an image."
+>
 
-<div className="math-display">
+The upright 7 has a stem that runs straight down on the right, but the template’s stroke slants. Most of its ink lands on blue. A template does not know the picture is a 7. It only knows where it expects ink.
 
-$$\mathbf{a} \cdot \mathbf{b} = \|\mathbf{a}\| \cdot \|\mathbf{b}\| \cdot \cos(\theta)$$
+</Pick>
 
-</div>
+<Figure
+  caption="The template laid over each image, pixel by pixel. The right-hand picture is the product at every pixel: amber adds to the score, blue takes away. The template was drawn by hand and the images are real MNIST test images."
+  invite="Try each image"
+>
+  <TemplateMatch />
+</Figure>
 
-where $\theta$ is the angle between the two vectors. The result:
+Multiply matching numbers and add: that is the **dot product**. For two vectors **a** and **b** of the same length,
 
-- **Same direction** ($\theta = 0°$, $\cos = 1$): maximum positive value. The vectors agree completely.
-- **Perpendicular** ($\theta = 90°$, $\cos = 0$): zero. The vectors share no information.
-- **Opposite directions** ($\theta = 180°$, $\cos = -1$): maximum negative value. The vectors disagree.
+$$
+\mathbf{a} \cdot \mathbf{b} = a_1 b_1 + a_2 b_2 + \dots + a_n b_n
+$$
 
-This is why the dot product is the foundation of attention in Transformers: it measures how similar two vectors are. The query vector "asks a question" and the key vector "offers an answer." Their dot product measures how well the answer matches the question.
+For example, [1, 2, 3] · [4, 5, 6] = 1 × 4 + 2 × 5 + 3 × 6 = 32. The answer is one number, not a list. Mixing it up with the pixel-by-pixel product (the right-hand picture, a list of 784 numbers) is the usual mistake: the dot product is that list added up.
 
-### Cosine similarity
+A hand-drawn template is a weak one. Across the 1,028 test images of the digit 7 its score averages 26.9, against 13.6 for all other digits, and the two ranges overlap a lot. We will not hand-draw better ones. First, what does the number mean?
 
-If you care about direction but not magnitude, normalize by dividing out the magnitudes:
+The dot product has a second reading that you can see. Picture each vector as an arrow. Then
 
-<div className="math-display">
+$$
+\mathbf{a} \cdot \mathbf{b} = \|\mathbf{a}\| \, \|\mathbf{b}\| \cos\theta
+$$
 
-$$\text{cosine similarity} = \frac{\mathbf{a} \cdot \mathbf{b}}{\|\mathbf{a}\| \cdot \|\mathbf{b}\|} \in [-1, 1]$$
+where θ is the angle between the arrows. If they point the same way, cos θ = 1 and the product is as large as it can be. At a right angle cos θ = 0 and the product is zero: nothing in common. Pointing opposite ways, it is as negative as it can be. In words: how far one arrow reaches along the other, times the length of the other.
 
-</div>
+<Figure
+  caption="Two arrows, **a** fixed and **b** yours. The green stroke is how far **b** reaches along **a**. The dot product is that reach times the length of **a**, and you can get it two ways: add up the products, or multiply the lengths by the cosine."
+  invite="Drag the tip of b"
+>
+  <AngleLab />
+</Figure>
 
-This is used extensively in NLP to compare word embeddings. "King" and "queen" have high cosine similarity because they point in similar directions in embedding space, even if they differ in magnitude.
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="dot"
+  claim="A bigger dot product always means more alike."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "A longer vector gets a bigger dot product even when it points no closer, so length can fool it", correct: true },
+    { label: "Nothing: the dot product is the similarity", narrower: "Double the length of b in the figure above and watch the dot product. Did b point any closer to a?" },
+    { label: "A negative dot product means the vectors are not similar at all, so it cannot measure similarity", narrower: "A negative number means the arrows point away from each other, which is very unlike. The claim says *bigger*. Ask instead whether a bigger number always comes from a closer direction." },
+  ]}
+>
 
-Every neuron in a neural network computes a dot product. A neuron with weights $[w_1, w_2, w_3]$ receiving inputs $[x_1, x_2, x_3]$ computes $w_1 x_1 + w_2 x_2 + w_3 x_3$. The neuron is measuring how similar the input is to its learned weight pattern. Inputs that match produce large outputs; inputs that don't match produce small ones.
+Length counts in the dot product as well as direction. A brighter picture has more ink to multiply, so it scores higher against almost every template, whatever it shows. To compare direction alone, divide the lengths out. That is the **cosine similarity**:
+
+$$
+\text{cosine similarity} = \frac{\mathbf{a} \cdot \mathbf{b}}{\|\mathbf{a}\| \, \|\mathbf{b}\|}
+$$
+
+It always lies between −1 and 1. Word embeddings, which are vectors of 768 numbers or more that stand for words, are usually compared this way. Remember the trap, because we will walk into it in the next act.
+
+</Choice>
+
+<Deep label="Dot product and cosine similarity in PyTorch" open>
 
 ```python
 a = torch.tensor([1.0, 2.0, 3.0])
@@ -118,25 +248,135 @@ d = torch.tensor([0.0, 1.0])
 print(f"Perpendicular dot: {torch.dot(c, d)}")  # 0.0
 ```
 
-A single dot product produces a single number: one neuron's response to one input. To run an entire layer of neurons at once, we need to compute many dot products simultaneously. That's matrix multiplication.
+</Deep>
 
-## Matrix Multiplication
+A template is a set of numbers that says what to look for, and the score is the dot product. That is exactly what one neuron in a neural network computes: weights laid over inputs, multiplied and added. The same operation scores every pair of words in the [attention](/blog/attention-is-all-you-need) post, where a query is laid over a key.
 
-### Many dot products at once
+<p className="sb-next">One template gives one score. There are ten digits.</p>
 
-A **matrix** is a 2D grid of numbers. Matrix multiplication is the operation that makes neural networks computationally feasible: it computes **many dot products in parallel**.
+</Act>
 
-When you multiply matrix $A$ (shape $m \times n$) by matrix $B$ (shape $n \times p$), each element of the result is the dot product of one row from $A$ with one column from $B$. The result has shape $m \times p$.
+<Act id="ten-templates-at-once" n={3} title="Ten templates at once" skill="matmul" recap="A matrix times a vector is one dot product per row, all at once. (m × n) times (n × p) gives (m × p): the inner n, the length of each dot product, must match. Stacking many images as rows does a whole batch in one multiply. Tensors are the same thing with more axes.">
 
-The dimension rule: $(m \times n) \times (n \times p) = (m \times p)$. The inner dimension $n$ must match - that's the shared length of each dot product.
+There are ten digits, so we need ten templates. This time we will not draw them. Each template is the **average** of the training images of that digit: add up the roughly 6,000 pictures of 3s and divide by how many there are. The result is a blurred ghost of a 3.
 
-<div className="not-prose my-8">
-  <MatrixMultiplier />
-</div>
+Write the ten templates as the rows of one grid, 10 rows by 784 columns. A grid of numbers like that is a **matrix**. Scoring one image against all ten templates is a matrix times a vector: every row takes its dot product with the image.
 
-Every layer of a neural network is fundamentally a matrix multiplication. A layer with 784 inputs and 128 outputs has a weight matrix of shape $784 \times 128$. Feed in one input vector and you compute 128 dot products simultaneously - one per output neuron.
+<Choice
+  id="a3-shape"
+  kind="predict"
+  skill="matmul"
+  prompt="A matrix with 10 rows and 784 columns is multiplied by the 784 numbers of one image. What comes out?"
+  choices={[
+    { label: "10 numbers, one score per template", correct: true },
+    { label: "784 numbers, one for each pixel", narrower: "Each row lays one template over the image and adds everything up. After the adding, how many numbers does one row give? And how many rows are there?" },
+    { label: "7,840 numbers, one for each pixel of each template", narrower: "A dot product multiplies pixel by pixel and then adds. After the adding, how many numbers does one template give?" },
+    { label: "A single number, the total of everything", narrower: "One template gives one score. Does the matrix hold one template or several?" },
+  ]}
+>
 
-The real power comes from **batching**. Stack 64 input vectors into a matrix of shape $64 \times 784$, multiply by the weight matrix ($784 \times 128$), and get a $64 \times 128$ result - all 64 inputs processed through all 128 neurons in a single operation. This is why GPUs, built for parallel matrix math, matter so much. A forward pass isn't a loop over examples; it's one matrix multiply.
+Each row is one template and gives one score, so ten rows give ten scores. The 784 vanishes: it was the length of every dot product, and the adding used it up.
+
+</Choice>
+
+<Figure
+  caption="The ten average templates scored against the 7: a 10 × 784 matrix times a vector of 784. Select a row to see its dot product worked out. Then switch on the handicap."
+  invite="Select a row"
+  width="wide"
+>
+  <TenTemplates />
+</Figure>
+
+Read the top bar. With the plain dot product, the templates call this clean 7 an **8**. The 7’s own template comes second, level with the 2’s at 43.3.
+
+The shape rule behind the figure is worth keeping. A matrix of shape (m × n) times one of shape (n × p) gives (m × p). The two *n*s, the length of every dot product, must match, and they disappear. Here it is (10 × 784) times (784 × 1), which gives (10 × 1): ten scores.
+
+Before we ask why the 8 won, a quick one in miniature.
+
+<Figure caption="A matrix times a vector, small enough to do in your head. Each row of the matrix is dotted with the vector.">
+  <MiniMatmul blankId="a3-blank" />
+</Figure>
+
+<NumberAnswer
+  id="a3-blank"
+  role="callback"
+  kind="apply"
+  skill="dot"
+  prompt="The second score is blank. What is it?"
+  answer={6}
+  label="Second score"
+  hints={{
+    "3": "That only adds up the row, 1 + 1 + 1. Multiply each of the row’s numbers by the number above it in the vector first: 1 × 3, 1 × 2, 1 × 1.",
+    "7": "That is the first row’s score. The blank is the second row, [1, 1, 1].",
+  }}
+  narrower="Multiply each number in the second row by the matching number in the vector, then add the three products."
+>
+
+1 × 3 + 1 × 2 + 1 × 1 = 6. (The first row gives 2 × 3 + 0 × 2 + 1 × 1 = 7.)
+
+</NumberAnswer>
+
+Now back to the 8.
+
+<Choice
+  id="a3-why8"
+  role="callback"
+  kind="explain"
+  skill="dot"
+  prompt="The template for 8 scores higher on this clean 7 than the template for 7. Why?"
+  choices={[
+    { label: "The 7 in the picture has a bar and a stem that make it look a lot like an 8", narrower: "Look at the picture: no one would call it an 8. Then what could make a dot product large without the shapes matching? What does one template hold more of than the other, all over the page?" },
+    { label: "The 8’s template holds more ink, and a dot product adds up ink", correct: true },
+    { label: "The 7’s template is blurrier than the other nine, so it matches less sharply", narrower: "Every template is an average of thousands of pictures, so all are blurry. What differs between them that a dot product adds up?" },
+  ]}
+>
+
+An 8 uses more of the page than a 7: its average holds about 118 units of ink against about 90 for the 7’s (counting each pixel’s brightness). A dot product adds up ink, as Act 2 warned, so a template with more ink wins ties it should not win.
+
+</Choice>
+
+The repair is a **handicap**: take a fixed amount off each template’s score, more for templates that hold more ink. Here the amount is worked out from the template itself (minus half the sum of its squared numbers). With the handicap on, the 7 wins. A number added after the dot product like this is called a **bias**. A real network learns its own.
+
+Over all 10,000 test images, which the templates have never seen, the plain dot product picks the right digit 63.1% of the time. With the handicap it is 82.0%. Guessing would get 10%.
+
+Now, many images. A network does not look at one picture at a time. Stack 64 images as the rows of a matrix, (64 × 784), and multiply by a matrix of 128 templates, (784 × 128). The result is (64 × 128): every image scored against every template, in one operation.
+
+<Figure
+  caption="The shapes in a matrix multiply: a batch of images times a matrix of templates, or of the hidden units a network will have. The 784s match and cancel."
+  invite="Change the batch size"
+>
+  <ShapeLab />
+</Figure>
+
+<NumberAnswer
+  id="a3-batch"
+  kind="apply"
+  skill="matmul"
+  prompt="64 images are multiplied by 128 templates, as above. How many dot products does that one multiply compute?"
+  answer={8192}
+  label="Dot products"
+  hints={{
+    "784": "That is the length of each dot product, not how many there are. Every image meets every template.",
+    "128": "That is how many templates there are. Each of the 64 images is scored against all of them.",
+    "64": "That is how many images there are. Each one is scored against all 128 templates.",
+    "100352": "That is 128 × 784. Count dot products, not the multiplications inside each one: how many (image, template) pairs are there?",
+  }}
+  narrower="Every image is scored against every template. How many (image, template) pairs are there?"
+>
+
+64 × 128 = 8,192 dot products, each of 784 multiplications and an addition, about 6.4 million multiplications in all. That is why graphics chips, built to do enormous numbers of identical multiply-and-adds at once, turned out to be the right hardware for this. A forward pass is not a loop over examples. It is one matrix multiply.
+
+</NumberAnswer>
+
+The general name for all these grids is a **tensor**: a block of numbers with some number of axes. A single number has none, a vector has one, a matrix two. Real models use more.
+
+<Figure caption="Scalars, vectors, matrices and tensors are the same thing with more axes. The last is the shape of the main working tensor in a Transformer, the model behind most language AI.">
+  <TensorShapes />
+</Figure>
+
+One convenience you will see in code. When a small tensor meets a bigger one, PyTorch repeats it along the missing axes. That is **broadcasting**. It is how a single bias of 128 numbers is added to all 64 rows of a batch.
+
+<Deep label="Matrix multiplication and batches in PyTorch">
 
 ```python
 # 3 input features, projected to 4 outputs
@@ -154,38 +394,9 @@ output = batch @ W             # shape: (64, 4)
 print(f"Batch output: {output.shape}")  # (64, 4) - all 64 done at once
 ```
 
-Multiplying a vector by a matrix doesn't just scale it - it transforms it geometrically: rotating, projecting, or compressing it. A $784 \times 128$ matrix transforms 784-dimensional space into 128-dimensional space. Each layer of a neural network applies a different transformation. The network learns a sequence of transformations that, composed together, map pixel space to digit-label space.
+</Deep>
 
-To compose many layers efficiently, we need one more abstraction: tensors.
-
-## Tensors - Thinking Beyond 2D
-
-### The generalization of matrices
-
-In real deep learning code you won't see "matrix" or "vector." You'll see **tensor** - a generalization to any number of dimensions:
-
-- A **scalar** is a 0D tensor (a single number)
-- A **vector** is a 1D tensor (a list)
-- A **matrix** is a 2D tensor (a grid)
-- An **nD tensor** extends to any number of axes
-
-### Why we need 3D (and beyond)
-
-Training a model one example at a time is painfully slow. Modern GPUs have thousands of cores designed for parallel computation. To use them, we process data in **batches** - feeding dozens or hundreds of examples through the network simultaneously.
-
-In a Transformer, the primary working tensor has three dimensions:
-
-- **Batch Size** (e.g., 32): how many independent sequences the GPU processes in parallel
-- **Sequence Length** (e.g., 512): how many tokens in each sequence
-- **Embedding Dimension** (e.g., 768): the size of each token's vector representation
-
-A single forward pass through a Transformer processes $32 \times 512 \times 768 = 12.5$ million numbers simultaneously. This is only possible because GPUs are built for exactly this kind of parallel tensor math.
-
-<div className="not-prose my-8">
-  <TensorVisualizer />
-</div>
-
-PyTorch handles tensor operations intelligently through **broadcasting** - automatically expanding smaller tensors to match larger ones when the shapes are compatible:
+<Deep label="Tensors, batches and broadcasting in PyTorch">
 
 ```python
 # A batch of 32 MNIST images, each 28x28 pixels flattened to 784
@@ -205,56 +416,100 @@ output = output + bias  # adds the same bias to all 32 outputs
 print(output.shape)  # torch.Size([32, 128])
 ```
 
-Now we have the machinery to describe a single computation unit: the neuron. But there's a problem we haven't addressed yet. Stacking linear transformations is useless - mathematically, any stack of matrix multiplications collapses to a single matrix multiplication. To learn anything interesting, we need nonlinearity.
+</Deep>
 
-## The Neuron - A Dot Product with a Twist
+Multiplying by a matrix does more than scale a vector. It turns it: rotating, squashing or stretching the space it lives in. A 784 × 128 matrix takes a point in 784 dimensions to a point in 128. A network will stack many of these turns.
 
-### From math to computation
+<p className="sb-next">Ten averaged templates, handicap included, get 82 pictures in 100. Better than guessing, worse than we want. And there is something no set of templates can ever do.</p>
 
-A **neuron** computes the dot product of its inputs with its learned weights, adds a bias, and passes the result through a nonlinear **activation function**:
+</Act>
 
-<div className="math-display">
+<Act id="the-bend" n={4} title="The bend" skill="bend" recap="A neuron is a dot product plus a bias, passed through an activation function. With no bend, a neuron draws one straight line, and any stack of such layers collapses into a single layer, so XOR cannot be solved. A bend such as ReLU lets a second layer separate what a straight line could not.">
 
-$$\text{output} = f\left(\sum_{i=1}^n w_i x_i + b\right) = f(\mathbf{w} \cdot \mathbf{x} + b)$$
+A template is a set of weights. Add a bias, let the result through a small function, and you have a **neuron**:
 
-</div>
+$$
+\text{output} = f(\mathbf{w} \cdot \mathbf{x} + b)
+$$
 
-The weights $\mathbf{w}$ determine what input pattern the neuron responds to. The bias $b$ shifts the activation threshold. The activation function $f$ is what separates a stack of matrix multiplications from something that can actually learn.
+The weights **w** say what pattern the neuron looks for. The bias *b* moves its threshold. The function *f*, the **activation function**, is the bend. So far we have used no bend at all, *f*(*z*) = *z*.
 
-### Why non-linearity matters: the XOR problem
+Here is the smallest problem that shows why it matters. Four points sit at the corners of a square. Two are amber and should make the neuron say 1: (0, 1) and (1, 0). Two are blue and should say 0: (0, 0) and (1, 1). This is **XOR**, “exactly one of the two inputs is on”.
 
-Consider the XOR function: it outputs 1 when exactly one of two inputs is 1, and 0 otherwise.
+<Choice
+  id="a4-line"
+  kind="predict"
+  skill="bend"
+  prompt="One neuron, with any weights and bias, makes a straight line across the square and says 1 on one side and 0 on the other. Can it get all four points right?"
+  choices={[
+    { label: "No: no straight line can", correct: true },
+    { label: "Yes: a diagonal line, tilted the right way", narrower: "The amber points are at opposite corners, and so are the blue ones. Which pair of points does a single diagonal line keep on the same side?" },
+    { label: "Yes, if the weights are big enough", narrower: "Bigger weights make the line steeper or move it. Can they ever make a straight line bend?" },
+  ]}
+>
 
-| $x_1$ | $x_2$ | XOR |
-|--------|--------|-----|
-| 0 | 0 | 0 |
-| 0 | 1 | 1 |
-| 1 | 0 | 1 |
-| 1 | 1 | 0 |
+The line from one amber point to the other crosses the line from one blue point to the other, right in the middle of the square. Any straight line with both amber points on one side and both blue on the other would have to cut between two segments that cross. Try it below.
 
-A single neuron without activation computes $w_1 x_1 + w_2 x_2 + b$ - a straight line in 2D space. XOR cannot be separated by any straight line. The positive examples (0,1) and (1,0) sit on opposite sides of any line you could draw. No values of $w_1$, $w_2$, and $b$ can solve it.
+</Choice>
 
-Two neurons with a nonlinear activation, feeding into a third, can solve XOR. The first layer creates a new representation where the problem becomes linearly separable. This is the core insight of deep learning: **each layer creates a new representation of the data that makes the problem easier for the next layer**. It's also why the 1969 proof that single neurons can't learn XOR triggered a decade-long funding drought - the community hadn't yet realized that the fix was to stack them.
+<Figure
+  caption="One neuron on the four XOR points. The line is where the neuron’s output changes sign. Move the three sliders and switch the activation function: nothing gets you to 4 of 4."
+  invite="Try to get all four right"
+  width="wide"
+>
+  <LineTry />
+</Figure>
 
-### Activation functions
+The counter never reaches 4, and a computer search over fifteen thousand settings agrees. The activation function does not rescue it either: ReLU, sigmoid and tanh all keep the sign of the input to the neuron, so the line stays where it was. One neuron, whatever its bend, draws one straight line.
 
-Without activation functions, stacking layers is pointless. A composition of linear functions is still linear: $f(x) = W_2(W_1 x + b_1) + b_2 = (W_2 W_1)x + (W_2 b_1 + b_2)$ - one matrix multiplication, regardless of depth. Activation functions break this collapse.
+In 1969 Marvin Minsky and Seymour Papert proved this limit for single neurons in their book *Perceptrons*. It is often said to have held neural network research back for years. What it missed was that you can put neurons after neurons.
 
-**ReLU** (Rectified Linear Unit) - $f(x) = \max(0, x)$
+Take two neurons in a first layer, one computing x₁ − x₂ and the other x₂ − x₁, each followed by ReLU, the bend *f*(*z*) = max(0, *z*): negative numbers become 0 and positive ones pass through. Each point now has a new pair of numbers, h₁ and h₂. Look at where the points land.
 
-The simplest and most widely used. Positive values pass through unchanged; negative values become zero. ReLU solved the vanishing gradient problem that plagued sigmoid and tanh networks - its gradient is either 0 or 1, never a fraction that compounds to zero across many layers. The downside: "dead neurons." A neuron whose output is always negative has a permanently zero gradient and stops learning. Variants like Leaky ReLU ($f(x) = \max(0.01x, x)$) and GELU ($f(x) = x \cdot \Phi(x)$, used in Transformers) address this.
+<Figure
+  caption="Two neurons in a first layer, then one line in the second. Switch the bend off and the four points fall on a single line with the blue ones in the middle. Switch ReLU on and the plane folds: both blue points go to the corner and the amber ones go out along the two axes. The weights were chosen by hand."
+  invite="Switch the bend on and off"
+  width="wide"
+>
+  <FoldPlane />
+</Figure>
 
-**Sigmoid** - $f(x) = \frac{1}{1 + e^{-x}}$
+The first layer made a **new representation** of the points, one in which a straight line is enough. That is the idea of deep learning in one picture: each layer remakes the data so that the next layer’s job is easier.
 
-Squashes any real number to $(0, 1)$. Historically important but rarely used in hidden layers now because its gradient vanishes for large inputs ($f'(x) \to 0$ as $|x| \to \infty$). Still used in the output layer for binary classification, where the output needs to be interpretable as a probability.
+<Choice
+  id="a4-flaw"
+  kind="flaw"
+  skill="bend"
+  claim="Stack ten layers of multiply and add, with no bend, and you can fit any shape."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: each of the ten layers adds another turn to the space, so a deep stack can fit any shape", narrower: "Without a bend, each layer is a matrix multiply. What do you get when you multiply a matrix by another matrix?" },
+    { label: "Ten layers with no bend are really one layer: still one straight line", correct: true },
+    { label: "It would work in principle, but it would need far more training data than XOR has", narrower: "Is it data that is missing? Count how many different lines the stack can draw, with all the data in the world." },
+  ]}
+>
 
-**Tanh** - $f(x) = \frac{e^x - e^{-x}}{e^x + e^{-x}}$
+Multiply and add, then multiply and add again:
 
-Like sigmoid but centered at zero, outputting in $(-1, 1)$. The zero-centering helps gradient flow compared to sigmoid, but it still suffers from vanishing gradients at extremes.
+$$
+W_2(W_1 \mathbf{x} + \mathbf{b}_1) + \mathbf{b}_2 = (W_2 W_1)\,\mathbf{x} + (W_2 \mathbf{b}_1 + \mathbf{b}_2)
+$$
 
-<div className="not-prose my-8">
-  <NeuronPlayground />
-</div>
+The right-hand side is one matrix and one bias: a single layer. Two layers, or ten, collapse the same way. The bend is what stops the collapse.
+
+</Choice>
+
+Does it matter for digits? We trained our digit network with the bends taken out. It still reaches 90.9% on the test images, against 91.4% with them. Handwritten digits are close to separable by straight lines, which is why ten templates got 82%. The bend earns its place on problems with an XOR hidden inside them, and most interesting problems have one.
+
+A few bends are in common use.
+
+**ReLU**, *f*(*x*) = max(0, *x*), is the simplest and the most used. Its slope is 0 or 1, which helps gradients survive many layers (we will meet gradients in Act 7). Its weakness is the “dead neuron”: one whose input is always negative has slope 0 everywhere and stops learning. Variants such as Leaky ReLU, max(0.01*x*, *x*), and GELU, *x* · Φ(*x*), which Transformers use, soften this.
+
+**Sigmoid**, *f*(*x*) = 1 / (1 + e⁻ˣ), squeezes any number into (0, 1). Its slope fades to nothing for large inputs, so it is rarely used in hidden layers now. It is still used at the output when the answer is a probability of yes or no.
+
+**Tanh**, *f*(*x*) = (eˣ − e⁻ˣ) / (eˣ + e⁻ˣ), is sigmoid stretched to (−1, 1) and centred on zero. It is a little better behaved than sigmoid and suffers the same fading at the extremes.
+
+<Deep label="One neuron in PyTorch">
 
 ```python
 import torch.nn as nn
@@ -277,85 +532,140 @@ print(f"Weights: {neuron.weight.data}")
 print(f"Bias: {neuron.bias.data}")
 ```
 
-A single neuron detects one pattern. To detect many patterns simultaneously, we run many neurons in parallel - that's a layer. To detect patterns of patterns, we stack layers. That's a deep network.
+</Deep>
 
-## Deep Neural Networks - Stacking Layers
+<p className="sb-next">One bend made XOR possible. What happens when you put a hundred and twenty-eight of them side by side, and stack another layer on top?</p>
 
-### From one neuron to many
+</Act>
 
-A **layer** of neurons computes many dot products in parallel - it detects many patterns simultaneously. A **deep network** stacks multiple layers, where each layer builds on the representations created by the previous one.
+<Act id="layers" n={5} title="Layers" skill="layers" recap="A layer is many neurons side by side: h = f(Wx + b). A network feeds each layer into the next. Each connection is a weight and each neuron has a bias, so a layer from n to m units has n × m + m parameters. A forward pass is multiply, add, bend, layer after layer.">
 
-Each layer applies:
-1. A matrix multiplication ($W \cdot x$) - the weights
-2. A bias addition ($+ b$)
-3. An activation function ($f(\cdot)$) - the nonlinearity
+One neuron looks for one pattern. A **layer** is many neurons side by side, each with its own weights, all reading the same inputs. In matrix words, a layer computes
 
-Mathematically: $\mathbf{h} = f(W\mathbf{x} + \mathbf{b})$, where $\mathbf{h}$ is the layer's output ("hidden representation").
+$$
+\mathbf{h} = f(W\mathbf{x} + \mathbf{b})
+$$
 
-<div className="not-prose my-8">
-  <NetworkDiagram />
-</div>
+multiply, add, bend. The matrix *W* has one row per neuron. A **deep network** feeds the output of one layer into the next.
 
-### Counting parameters
+Ours has two layers. The 784 pixels go into a layer of 128 neurons, which are called **hidden** because they are neither the input nor the output. Those 128 numbers go into a layer of 10, one for each digit.
 
-Every connection between nodes is a **weight**. Every node in a hidden or output layer has a **bias**. For a network with layers $[3, 5, 5, 2]$:
+Every connection carries a **weight** and every neuron has a **bias**. Those are the numbers training will have to find.
 
-- **Layer 1** (input to hidden 1): $3 \times 5 + 5 = 20$ parameters
-- **Layer 2** (hidden 1 to hidden 2): $5 \times 5 + 5 = 30$ parameters
-- **Layer 3** (hidden 2 to output): $5 \times 2 + 2 = 12$ parameters
-- **Total: 62 parameters**
+<NumberAnswer
+  id="a5-params"
+  kind="predict"
+  skill="layers"
+  prompt="784 inputs, a hidden layer of 128 neurons, 10 outputs. How many numbers (weights and biases) must be learned in all?"
+  answer={101770}
+  label="Numbers to learn"
+  hints={{
+    "100352": "That is only the 784 × 128 weights of the first layer. There is a second layer, and every neuron has a bias as well.",
+    "101632": "That counts every weight in both layers (100,352 + 1,280). Each of the 138 neurons also has a bias.",
+    "1290": "That is the second layer alone: 128 × 10 + 10. What about the first layer?",
+    "1418": "That adds the neurons (128 + 10) and the second layer’s weights, but misses the biggest part. Each of the 128 hidden neurons has a weight for each of 784 pixels.",
+  }}
+  narrower="Each layer from n units to m units has n × m weights and m biases. Work out the first layer, then the second, and add."
+>
 
-The general formula for a fully connected layer: $\text{params} = \text{inputs} \times \text{outputs} + \text{outputs}$
+First layer: 784 × 128 = 100,352 weights plus 128 biases. Second layer: 128 × 10 = 1,280 weights plus 10 biases. In all, 100,352 + 128 + 1,280 + 10 = **101,770**.
 
-GPT-3 has 175 billion parameters. The structure is identical - weights and biases in layers. The scale is not.
+</NumberAnswer>
 
-### Why depth works: hierarchical feature learning
+<Figure
+  caption="Counting what a network has to learn. A layer from n units to m units has n × m weights and m biases. Slide the hidden layer’s width and watch where the numbers are. The small network has layers of 3, 5, 5 and 2 units: 20 + 30 + 12 = 62."
+  invite="Change the hidden width"
+>
+  <ParamCounter />
+</Figure>
 
-Cybenko (1989) proved the **universal approximation theorem**: a network with a single hidden layer can approximate any continuous function given enough neurons. So why use depth at all?
+Almost all of the 101,770 are the first layer’s weights, because the input is so wide. GPT-3 has 175 billion parameters. Its parts are different from ours, but they too are weights and biases in layers, with the same kind of counting.
 
-Because depth is exponentially more efficient than width. A shallow network might need millions of neurons to learn a complex function. A deep network can learn the same function with far fewer parameters by building **hierarchical representations**:
+Now follow numbers through a network. This one is small enough to do by hand: 2 numbers in, 3 hidden neurons, 2 numbers out. Its weights were chosen for the example, and it does exactly what ours does.
 
-- Layer 1 detects edges and gradients in an image
-- Layer 2 combines edges into corners, curves, and textures
-- Layer 3 combines those into parts - eyes, noses, ears
-- Layer 4 combines parts into faces
+<Steps
+  figure={<ForwardPass />}
+  caption="One forward pass through a network with 2 inputs, 3 hidden units and 2 outputs. Line thickness is the size of a weight, amber for positive and blue for negative. Select a hidden unit to see its sum, and change the inputs."
+  illustrative="The weights are made up so that the arithmetic is easy to check. They are not trained."
+>
+<Step>
 
-Each layer reuses simpler features learned by the layer before it. Compositionality is what makes depth worth the training complexity.
+**The input.** Two numbers go in: [1.0, 0.5]. Everything after this is multiply, add, bend. Use the sliders in the figure to change the inputs at any point.
 
-### The forward pass step by step
+</Step>
+<Step>
 
-```python
-# A minimal network: 2 inputs -> 3 hidden -> 2 outputs
-layer1 = nn.Linear(2, 3)
-layer2 = nn.Linear(3, 2)
+**Layer 1.** Each hidden neuron has its own weights and bias. The first: 0.5 × 1.0 + (−0.3) × 0.5 + 0.1 = 0.45. The other two use their own weights. Select a neuron in the figure to see its sum.
 
-# Override weights for demonstration
-with torch.no_grad():
-    layer1.weight.copy_(torch.tensor([[0.5, -0.3], [0.2, 0.8], [-0.4, 0.6]]))
-    layer1.bias.copy_(torch.tensor([0.1, -0.1, 0.2]))
-    layer2.weight.copy_(torch.tensor([[0.7, -0.2, 0.5], [-0.3, 0.9, 0.1]]))
-    layer2.bias.copy_(torch.tensor([0.0, 0.1]))
+<NumberAnswer
+  id="a5-unit3"
+  kind="apply"
+  skill="layers"
+  prompt="Hidden neuron 3 has weights [−0.4, 0.6] and bias 0.2. For the input [1.0, 0.5], what is its sum?"
+  answer={0.1}
+  tolerance={0.005}
+  label="Sum"
+  hints={{
+    "-0.1": "Check the signs: −0.4 × 1.0 = −0.4, then 0.6 × 0.5 = 0.3, then add the bias 0.2.",
+    "0.5": "That is neuron 2’s sum. Neuron 3 uses [−0.4, 0.6] and bias 0.2.",
+  }}
+  narrower="Multiply each weight by the input above it, add the two products, then add the bias."
+>
 
-x = torch.tensor([[1.0, 0.5]])
+−0.4 × 1.0 + 0.6 × 0.5 + 0.2 = −0.4 + 0.3 + 0.2 = 0.1.
 
-# Step 1: Linear transformation
-z1 = x @ layer1.weight.T + layer1.bias
-print(f"After layer1 linear: {z1}")  # [0.45, 0.50, 0.10]
+</NumberAnswer>
 
-# Step 2: Activation (ReLU)
-h1 = torch.relu(z1)
-print(f"After ReLU: {h1}")  # [0.45, 0.50, 0.10] (all positive, unchanged)
+</Step>
+<Step>
 
-# Step 3: Second linear transformation
-z2 = h1 @ layer2.weight.T + layer2.bias
-print(f"After layer2 linear: {z2}")  # [0.27, 0.42]
+**The bend.** ReLU turns every negative sum into 0 and leaves the rest. Here all three sums are positive, so nothing changes. Drag x₂ down to −1 in the figure and watch what the bend does.
 
-# This is the forward pass. The network transformed [1.0, 0.5] into [0.27, 0.42].
-```
+</Step>
+<Step>
 
-### Our MNIST model in PyTorch
+**Layer 2.** The three hidden values go through the second layer in the same way. The first output is 0.7 × 0.45 − 0.2 × 0.50 + 0.5 × 0.10 = 0.265, and the second is 0.425. That is a **forward pass**: [1.0, 0.5] in, [0.265, 0.425] out, layer after layer.
 
-MNIST images are $28 \times 28 = 784$ pixels. We classify them into 10 digits (0-9). A two-layer network is enough:
+</Step>
+</Steps>
+
+<Choice
+  id="a5-shape"
+  role="callback"
+  kind="apply"
+  skill="matmul"
+  prompt="Our digit network is given a batch of 64 images, shape (64, 784). What is the shape after the first layer, before the bend?"
+  choices={[
+    { label: "(64, 128)", correct: true },
+    { label: "(784, 128)", narrower: "That is the shape of the weight matrix itself, not of what comes out. How many images are there, and how many numbers does each now have?" },
+    { label: "(64, 784)", narrower: "That is the input. The first layer turns each image’s 784 numbers into the layer’s outputs. How many neurons are there?" },
+    { label: "(128, 10)", narrower: "That is the second layer’s weight matrix. The question stops after the first layer: one row per image." },
+  ]}
+>
+
+(64 × 784) times (784 × 128) gives (64 × 128): one row per image, one column per hidden neuron. The bias, 128 numbers, is added to every row.
+
+</Choice>
+
+Why layers, when one wide layer could in principle do the job? In 1989 George Cybenko proved that a network with a single hidden layer can approximate any continuous function, given enough neurons. The catch is “enough”.
+
+For some families of functions, mathematicians have proved that a deeper network needs exponentially fewer neurons than a shallow one.<Note>Telgarsky (2016) and Eldan and Shamir (2016) give such examples.</Note>
+
+The usual story is that depth builds features from features. In networks trained on photographs, researchers have found early units that respond to edges and later ones that respond to textures and then to parts of objects, each layer reusing what the one before it found.<Note>Zeiler and Fergus (2013) is the classic study.</Note> Ours has only one hidden layer, so we will see just the first step of that: strokes.
+
+Here is the real network reading the real 7.
+
+<Figure
+  caption="The trained network on the 7 from the opening: 784 pixels in, 128 hidden values, 10 raw scores out. Switch to the network before training. The numbers are real, computed from the weights."
+  invite="Switch to before training"
+  width="wide"
+>
+  <SevenThroughNet />
+</Figure>
+
+After training the 7’s score is 8.02 and the next highest, for the 9, is 3.79. Before training every score sits within 0.16 of zero. (By luck the 7 is nudged highest, but with a margin that small it means nothing.) The ten numbers are called **logits**: raw scores, any size, either sign.
+
+<Deep label="The digit network in PyTorch" open>
 
 ```python
 import torch
@@ -386,57 +696,129 @@ print(f"Output shape: {logits.shape}")  # (1, 10) - one score per digit class
 print(f"Raw logits: {logits.data}")     # 10 arbitrary numbers
 ```
 
-The model has 101,770 learnable parameters. The `forward` method is two matrix multiplications with a ReLU between them - exactly the math we've been building up. But its output - 10 raw numbers called **logits** - is not yet interpretable as a probability. That requires one more function.
+</Deep>
 
-## The Softmax Function
+<Deep label="The forward pass of the small network, step by step">
 
-### From logits to probabilities
+```python
+# A minimal network: 2 inputs -> 3 hidden -> 2 outputs
+layer1 = nn.Linear(2, 3)
+layer2 = nn.Linear(3, 2)
 
-Our network outputs 10 raw numbers per input. These can be any value: positive, negative, large, small. To interpret them as "the model thinks this is probably a 7," we need to convert them into a **probability distribution**: all values between 0 and 1, summing to exactly 1.
+# Override weights for demonstration
+with torch.no_grad():
+    layer1.weight.copy_(torch.tensor([[0.5, -0.3], [0.2, 0.8], [-0.4, 0.6]]))
+    layer1.bias.copy_(torch.tensor([0.1, -0.1, 0.2]))
+    layer2.weight.copy_(torch.tensor([[0.7, -0.2, 0.5], [-0.3, 0.9, 0.1]]))
+    layer2.bias.copy_(torch.tensor([0.0, 0.1]))
 
-**Softmax** does this in two steps:
-1. Exponentiate each value (making everything positive)
-2. Divide by the total (normalizing to sum to 1)
+x = torch.tensor([[1.0, 0.5]])
 
-<div className="math-display">
+# Step 1: Linear transformation
+z1 = x @ layer1.weight.T + layer1.bias
+print(f"After layer1 linear: {z1}")  # [0.45, 0.50, 0.10]
 
-$$\text{softmax}(x_i) = \frac{e^{x_i}}{\sum_{j=1}^{K} e^{x_j}}$$
+# Step 2: Activation (ReLU)
+h1 = torch.relu(z1)
+print(f"After ReLU: {h1}")  # [0.45, 0.50, 0.10] (all positive, unchanged)
 
-</div>
+# Step 3: Second linear transformation
+z2 = h1 @ layer2.weight.T + layer2.bias
+print(f"After layer2 linear: {z2}")  # [0.265, 0.425]
 
-### Why exponential?
+# This is the forward pass. The network transformed [1.0, 0.5] into [0.265, 0.425].
+```
 
-The exponential function amplifies differences. If two logits differ by 2, their exponentials differ by a factor of $e^2 \approx 7.4$. The largest logit dominates the probability distribution. The model becomes decisive.
+</Deep>
 
-This amplification is controlled by **temperature**. Dividing logits by a temperature $T$ before softmax adjusts how peaked the distribution is:
+<p className="sb-next">The network gives ten raw scores, 8.02 and −7.51 and the rest. Scores are not beliefs. How sure is it?</p>
 
-<div className="math-display">
+</Act>
 
-$$\text{softmax}(x_i; T) = \frac{e^{x_i / T}}{\sum_j e^{x_j / T}}$$
+<Act id="from-scores-to-belief" n={6} title="From scores to belief" skill="softmax" recap="Softmax turns any scores into probabilities: raise e to each score (so everything is positive and gaps are stretched), then divide by the total. A gap of 1 in score is a factor of e (about 2.7) in probability, only the gaps matter, and the shares always add up to 1. Dividing raw scores by their total fails when scores are negative.">
 
-</div>
+The network’s ten outputs can be any number, large or small, positive or negative. To say “I think this is a 7, and here is how sure I am”, we need ten **probabilities**: each between 0 and 1, adding up to exactly 1.
 
-- $T \to 0$: all probability on the largest logit (completely confident)
-- $T = 1$: standard softmax
-- $T \to \infty$: uniform distribution (completely uncertain)
+The standard answer is **softmax**. Raise *e* (about 2.718) to the power of each score, so everything becomes positive. Then divide each by the total, so they add up to 1:
 
-The $1/\sqrt{d_k}$ scaling in Transformer attention is effectively a temperature parameter. Without it, dot products between high-dimensional vectors grow large enough that softmax outputs near-binary distributions, killing gradient flow during training.
+$$
+\text{softmax}(x_i) = \frac{e^{x_i}}{\sum_j e^{x_j}}
+$$
 
-<div className="not-prose my-8">
-  <SoftmaxVisualizer />
-</div>
+Try it on three scores before running it.
 
-### Numerical stability
+<Choice
+  id="a6-ratio"
+  kind="predict"
+  skill="softmax"
+  prompt="Three classes have scores 2, 1 and 0. After softmax, how many times as likely is the top class as the second?"
+  choices={[
+    { label: "About 2.7 times: e² against e¹", correct: true },
+    { label: "Twice: the scores are 2 and 1", narrower: "Softmax does not share the raw scores. It shares e raised to each score. What is e² divided by e¹?" },
+    { label: "It depends on the third score, 0", narrower: "The ratio between two classes is their two exponentials divided by each other, and the total cancels. Does the third class appear in e²/e¹?" },
+  ]}
+>
 
-Computing $e^{1000}$ overflows to infinity. The fix: subtract the maximum logit before exponentiating.
+e² / e¹ = *e* ≈ 2.7. Every step of 1 in score multiplies the probability by *e*. The shares here are 66.5%, 24.5% and 9.0%.
 
-<div className="math-display">
+</Choice>
 
-$$\text{softmax}(x_i) = \frac{e^{x_i - \max(\mathbf{x})}}{\sum_j e^{x_j - \max(\mathbf{x})}}$$
+<Figure
+  caption="Softmax on three scores. Drag the scores, then try the other ways of turning scores into shares. Adding the same amount to every score changes nothing, and the temperature slider sharpens or flattens the result."
+  invite="Move the scores"
+  width="wide"
+>
+  <SoftmaxLab />
+</Figure>
 
-</div>
+Three things to notice. Every share is positive, because eˣ never goes below 0. A gap in score becomes a ratio in probability, so one clear winner takes most of the weight and the model sounds decisive. And only the **gaps** between scores matter: add 100 to all of them and the shares stay put.
 
-This is mathematically identical (the max cancels out) but keeps all exponents in a reasonable range. PyTorch handles this automatically inside `F.cross_entropy`.
+That last fact matters in code, because e¹⁰⁰⁰ is too big for a computer to hold and comes out as infinity. The fix is to subtract the largest score from all of them before taking exponentials. The shares are identical, since the subtracted amount cancels top and bottom, and the exponents stay small:
+
+$$
+\text{softmax}(x_i) = \frac{e^{x_i - \max(\mathbf{x})}}{\sum_j e^{x_j - \max(\mathbf{x})}}
+$$
+
+PyTorch does this for you inside `F.cross_entropy`.
+
+<Choice
+  id="a6-sure"
+  kind="sure"
+  skill="softmax"
+  claim="You do not need the exponentials. Just divide each score by the total of all the scores."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: dividing by the total also gives numbers that add up to 1", narrower: "Switch the figure to “Divide by the total” and give class C a score below 0. Are all the results still valid probabilities?" },
+    { label: "It works, but it is slower, which is the only reason to prefer softmax", narrower: "Speed is not what breaks. Look at what “Divide by the total” does in the figure when one score is negative." },
+    { label: "Scores can be negative, which gives negative shares or none at all", correct: true },
+  ]}
+>
+
+Exponentials are what make every score positive first. Without them, a score of −1 gets a negative “probability”, and scores like 3, −3 and 0 add up to 0 and leave nothing to divide by.
+
+</Choice>
+
+Softmax has one more dial, **temperature**. Divide every score by *T* before the exponentials:
+
+$$
+\text{softmax}(x_i; T) = \frac{e^{x_i / T}}{\sum_j e^{x_j / T}}
+$$
+
+With *T* close to 0, nearly all the probability goes to the highest score. At *T* = 1 it is plain softmax. As *T* grows the shares even out towards a uniform spread. The scaling by $1 / \sqrt{d_k}$ in the [attention](/blog/attention-is-all-you-need) post is a temperature in disguise: without it, scores from long vectors grow so large that softmax collapses onto one word.
+
+Now the real thing. Here are the network’s ten scores for the 7, turned into shares.
+
+<Figure
+  caption="Softmax applied to the network’s ten raw scores for the 7. Before training the network is nearly guessing; after training it is nearly certain. The numbers are real, computed from the weights."
+  invite="Switch between before and after"
+  width="wide"
+>
+  <SevenBelief />
+</Figure>
+
+Before training, no digit gets less than 8.6% or more than 11.8%: close to the 10% of a coin with ten faces. After training the 7 gets 97.3%.
+
+<Deep label="Softmax on the network’s output in PyTorch">
 
 ```python
 # Our model's raw output
@@ -452,42 +834,65 @@ print(f"Sum: {probs.sum().item():.6f}")  # 1.000000
 predicted_digit = probs.argmax().item()
 confidence = probs.max().item()
 print(f"Prediction: digit {predicted_digit} with {confidence:.1%} confidence")
-# Untrained model: roughly 10% confidence for each digit (random guessing)
+# Untrained model: every digit gets somewhere near 10%
 ```
 
-The model now produces a probability distribution. The question is: how do we know how wrong it is? And how do we make it less wrong?
+</Deep>
 
-## How Neural Networks Learn
+<p className="sb-next">The untrained network gives every digit about 10%, and it is nearly always wrong. It has to get better. Better at what, exactly?</p>
 
-### The training problem
+</Act>
 
-We have a model with 101,770 parameters (weights and biases). Currently they're random, so the model guesses randomly - about 10% accuracy on 10 classes. We need to find values for these parameters that produce correct predictions. But the search space has more configurations than atoms in the universe.
+<Act id="being-wrong-usefully" n={7} title="Being wrong, usefully" skill="loss" recap="A loss turns how wrong the network was into one number: cross-entropy is −log of the probability given to the true digit, small when it was sure and right, huge when it was sure and wrong. Gradient descent reads the slope of the loss for each weight and moves the weight against it: w ← w − η × slope. Backpropagation gets all the slopes in one backward pass, and mini-batches estimate them cheaply.">
 
-The solution: **gradient descent**. Instead of searching blindly, we start with random parameters and iteratively improve them by following the gradient of a loss function - a measure of how wrong we are.
+The untrained network gives each digit about 10%. To get better, it needs a way to say how wrong it is, as one number it can try to push down. That number is the **loss**. Zero would mean perfect, and bigger is worse.
 
-### Loss functions: measuring how wrong you are
+For classification the usual loss looks only at the probability the network gave to the *true* digit, call it *p*. If *p* is high the network was right and sure, and the loss should be small. If *p* is low it should be large. Here are three points on the scale the loss uses:
 
-A **loss function** takes the model's prediction and the true answer and outputs a single number measuring how wrong the prediction is. Lower is better. Zero means perfect.
+| The network gave the true digit | Loss |
+|---|---|
+| 99% | 0.01 |
+| 50% | 0.69 |
+| 10% | 2.30 |
 
-For classification, the standard is **cross-entropy loss**:
+<NumberAnswer
+  id="a7-loss"
+  kind="predict"
+  skill="loss"
+  prompt="Following the same rule, what is the loss when the network gives the true digit only 1%?"
+  answer={4.6}
+  tolerance={0.2}
+  label="Loss at 1%"
+  hints={{
+    "23": "That multiplies 2.30 by 10 because 1% is ten times smaller than 10%. Check the table: from 50% to 10% the probability is five times smaller. Did the loss go up five times (0.69 to 3.45)?",
+    "10": "Each tenfold drop in probability, from 99% down to 10%, added about 2.3 to the loss. What would the next tenfold drop, from 10% to 1%, add?",
+    "2.3": "That is the loss at 10%. 1% is ten times smaller again, so the loss must be bigger than that.",
+  }}
+  narrower="Each time the probability falls by a factor of 10, the loss rises by the same amount. How much did it rise from 99% (about 100%) down to 10%?"
+>
 
-<div className="math-display">
+4.6. Every tenfold drop in probability adds the same 2.30. The rule is the **cross-entropy loss**:
 
-$$\mathcal{L} = -\log(p_{\text{correct}})$$
+$$
+\mathcal{L} = -\log(p_{\text{correct}})
+$$
 
-</div>
+with the natural logarithm. A log grows slowly, but it grows without limit as *p* shrinks towards zero.
 
-where $p_{\text{correct}}$ is the probability the model assigns to the correct class.
+</NumberAnswer>
 
-The shape of $-\log(x)$ is what makes this work:
+<Figure
+  caption="The loss −log(p) against the probability the network gave the true digit. The scale across is stretched so that 1%, 10% and 100% are evenly spaced. Move the slider."
+  invite="Slide the probability"
+>
+  <LossCurve />
+</Figure>
 
-- If $p = 0.99$ (very confident and correct): $\mathcal{L} = -\log(0.99) = 0.01$ - tiny loss
-- If $p = 0.5$ (uncertain): $\mathcal{L} = -\log(0.5) = 0.69$ - moderate loss
-- If $p = 0.01$ (very confident and **wrong**): $\mathcal{L} = -\log(0.01) = 4.6$ - enormous loss
+The shape is deliberate. A network that is right and sure (99%) is barely rewarded: the loss is already 0.01. A network that is sure and wrong (1%) is punished hard, and the punishment keeps growing as it gets more sure. That asymmetry is what pushes a model towards honest probabilities.
 
-Cross-entropy barely rewards correct predictions but severely punishes confident wrong ones. This asymmetry is what forces the model to learn calibrated probabilities rather than just picking the most common class.
+A network that guesses uniformly among 10 digits gives the true one *p* = 0.1, so its loss is −log(0.1) = ln 10 ≈ 2.30. Our untrained network’s average loss on the 10,000 test images is 2.304. That is a useful check in practice: if a fresh 10-class model starts with a loss far from 2.3, something in the code or the data is wrong.
 
-For a randomly initialized 10-class model, each class gets roughly $p = 0.1$, so the expected initial loss is $-\log(0.1) = \ln(10) \approx 2.3$. If your initial loss is much higher or lower, something is wrong with your architecture or data pipeline.
+<Deep label="Cross-entropy loss in PyTorch">
 
 ```python
 import torch.nn.functional as F
@@ -508,66 +913,135 @@ manual_loss = -torch.log(probs[0, 3])
 print(f"Manual loss: {manual_loss.item():.4f}")  # same value
 ```
 
-### Gradient descent: rolling downhill
+</Deep>
 
-The loss is a function of all 101,770 parameters. Visualized, it's a landscape in high-dimensional space with hills (high loss) and valleys (low loss). We want the deepest valley.
+Now the loss is a function of all 101,770 numbers. We want to turn each one so that the loss goes down.
 
-**Gradient descent** does this by computing the **gradient** - the direction of steepest ascent in the loss landscape - and stepping in the opposite direction:
+The tool is the **slope**. For one weight, hold all the others still and ask: if I raise this weight a little, does the loss go up or down, and how fast? That is the loss’s slope with respect to that weight.
 
-<div className="math-display">
+The list of all 101,770 slopes is the **gradient**. It points uphill, so to go downhill we move each weight against its slope.
 
-$$w_{t+1} = w_t - \eta \cdot \nabla \mathcal{L}(w_t)$$
+<Figure
+  caption="The loss as the value of one weight changes. The pink line is the slope at the point. Take steps and watch the weight move against it. The curve is a made-up bowl, and the learning rate of 0.8 is chosen to show the idea."
+  invite="Take some steps"
+  illustrative="A toy curve with one weight. The real loss has 101,770 weights."
+>
+  <SlopeWalk />
+</Figure>
 
-</div>
+The rule is one line, where η (eta) is the **learning rate**, the size of the step:
 
-where $\eta$ is the **learning rate** (step size) and $\nabla \mathcal{L}$ is the gradient of the loss with respect to the weights.
+$$
+w \leftarrow w - \eta \cdot \text{slope}
+$$
 
-<div className="not-prose my-8">
-  <GradientDescentLandscape />
-</div>
+<Choice
+  id="a7-slope"
+  kind="apply"
+  skill="loss"
+  prompt="One weight has slope −3 (negative) and the learning rate is 0.1. What does the rule do to the weight?"
+  choices={[
+    { label: "Lowers it by 0.3", narrower: "The rule subtracts η × slope. What is 0.1 × (−3), and what is subtracting a negative number?" },
+    { label: "Raises it by 0.3", correct: true },
+    { label: "Raises it by 30", narrower: "The step is the slope times the learning rate, not the slope divided by it. What is 0.1 × 3?" },
+  ]}
+>
 
-The learning rate is the most consequential hyperparameter in training:
+*w* ← *w* − 0.1 × (−3) = *w* + 0.3. A negative slope means raising the weight lowers the loss, so the weight goes up. The sign takes care of the direction and the learning rate sets the size.
 
-- **Too large** ($\eta = 1.0$): steps overshoot the minimum. The loss oscillates or diverges.
-- **Too small** ($\eta = 0.00001$): each step is tiny. Training takes forever and can get stuck in shallow local minima.
-- **About right** ($\eta \approx 0.001$ to $0.01$): steady descent toward the minimum.
+</Choice>
 
-### Stochastic gradient descent (SGD)
+How big should η be? Take a bowl that is steep from top to bottom and shallow from left to right, the shape that real losses often have. Guess first.
 
-Computing the gradient over the entire 60,000-example training set is expensive. **Stochastic Gradient Descent** approximates the true gradient by computing it on a small random subset - a **mini-batch** of 32-128 examples:
+<Estimate
+  id="a7-eta"
+  kind="predict"
+  skill="loss"
+  prompt="On this bowl, which step size reaches the bottom in the fewest steps?"
+  min={0.01}
+  max={0.24}
+  step={0.01}
+  initial={0.1}
+  answer={0.19}
+  tolerance={0.015}
+  format="number"
+  valueLabel="Step size"
+  minLabel="tiny steps"
+  maxLabel="big steps"
+  tooHigh="Past about 0.22 the steps overshoot the steep direction by more than they fix it. Nearer the middle of the range is safer, but the best is still above where you are asking."
+  tooLow="Tiny steps are safe, but along the shallow direction the slope is gentle, so tiny steps there are tinier still. Try the figure below with a bigger one."
+>
 
-<div className="math-display">
+About 0.19. The steepest direction sets the limit: step sizes beyond 2 divided by its steepness (here 2 / 9 = 0.22) overshoot further each time. The best step size sits just inside that limit. Try the figure.
 
-$$w_{t+1} = w_t - \eta \cdot \nabla \mathcal{L}_\text{batch}(w_t)$$
+</Estimate>
 
-</div>
+<Figure
+  caption="Gradient descent on a bowl, steep up and down and shallow left and right. Each dot is one step, starting from the white one. Move the step size and see how many steps it takes."
+  invite="Find the fastest step size"
+  width="wide"
+  illustrative="A two-weight toy loss, L = ½(w₁² + 9 w₂²). The real loss has 101,770 weights."
+>
+  <DescentLab />
+</Figure>
 
-The batch gradient is a noisy estimate of the true gradient. The noise helps: it can bounce the optimizer out of shallow local minima that full-batch gradient descent would get stuck in. One **epoch** is one full pass through the training set, shuffled into mini-batches.
+Too big and the steps jump from wall to wall and fly out. Too small and the shallow direction takes forever. Real training sits somewhere in between, with typical learning rates for plain SGD often between 0.001 and 0.1 depending on the problem. We use 0.01. The next post is about tricks that make this choice matter less.
 
-### Backpropagation: computing gradients efficiently
+One problem remains. There are 101,770 slopes. Finding each by raising one weight and re-running the network would take 101,771 forward passes for every step. **Backpropagation** gets all of them in one backward pass, using the chain rule: if *y* = *f*(*g*(*x*)) then
 
-The gradient $\nabla \mathcal{L}$ has one component per parameter - 101,770 partial derivatives. Computing each one separately would require 101,770 forward passes. **Backpropagation** computes all of them in a single backward pass.
+$$
+\frac{dy}{dx} = \frac{dy}{dg} \cdot \frac{dg}{dx}
+$$
 
-The key is the **chain rule**. If $y = f(g(x))$:
+Here is the idea on a network of one neuron, small enough to do by hand.
 
-<div className="math-display">
+<Steps
+  figure={<BackpropChain />}
+  caption="Backpropagation on one neuron. The white numbers go forward through the network. The pink numbers, the slope of the loss, go back."
+  illustrative="A one-neuron chain with made-up numbers: x = 2, w = 0.5, b = 0.1, target 2."
+>
+<Step>
 
-$$\frac{dy}{dx} = \frac{dy}{dg} \cdot \frac{dg}{dx}$$
+**Forward first.** Run the numbers: z = 0.5 × 2 + 0.1 = 1.1, ReLU leaves it at 1.1, and the loss is (1.1 − 2)² = 0.81. We want the slope of the loss with respect to the weight w.
 
-</div>
+</Step>
+<Step>
 
-A neural network is a composition of functions: $\text{loss} = L(\text{softmax}(W_2 \cdot \text{relu}(W_1 \cdot x + b_1) + b_2), y)$. Backpropagation applies the chain rule to this composition, layer by layer, from output back to input. At each layer it computes:
-1. The gradient of the loss with respect to the layer's output (received from the layer above)
-2. The gradient of the layer's output with respect to its weights (computed locally - these are the weight updates we want)
-3. The gradient of the layer's output with respect to its input (passed down to the layer below)
+**Start at the end.** The loss is (h − 2)², so its slope with respect to h is 2 × (h − 2) = −1.8. If h went up a little, the loss would go down.
 
-One backward pass computes all 101,770 gradients simultaneously. In PyTorch, this is a single call:
+</Step>
+<Step>
+
+**Go one step back.** ReLU has slope 1 when its input is positive, so the slope with respect to z is −1.8 × 1 = −1.8. Each step multiplies the slope so far by one local slope.
+
+</Step>
+<Step>
+
+**Reach the weight.** z = w × x + b changes by x = 2 for each unit of w, so the slope for w is −1.8 × 2 = −3.6. One pass back gave us this, and the slope for b, in a single sweep. Negative slope: raise w.
+
+</Step>
+<Step>
+
+**Check by nudging.** Raise w by 0.01 and recompute the forward pass: the loss falls from 0.8100 to 0.7744, about −3.56 for each unit of w. Backpropagation is not an approximation. It is the exact slope, and nudging agrees as the nudge shrinks.
+
+</Step>
+</Steps>
+
+In a real network each layer does the same three jobs on its way back, from the output towards the input:
+
+1. take the slope of the loss with respect to the layer’s output, passed down from the layer above;
+2. work out the slope with respect to the layer’s own weights (these are the ones we want);
+3. work out the slope with respect to the layer’s input, and pass it down to the layer below.
+
+In PyTorch the whole thing is one call.
+
+<Deep label="Backpropagation in PyTorch" open>
 
 ```python
 loss.backward()  # computes gradients for EVERY parameter in the model
 ```
 
-After `.backward()`, each parameter tensor has a `.grad` attribute containing its partial derivative:
+After the call, each parameter has a `.grad` holding its slopes:
 
 ```python
 # Inspect gradients after a backward pass
@@ -575,9 +1049,166 @@ for name, param in model.named_parameters():
     print(f"{name}: shape={param.shape}, grad_mean={param.grad.mean():.6f}")
 ```
 
-### The complete training loop
+</Deep>
 
-Put it together: forward pass, compute loss, backward pass, update weights. Four steps, repeated thousands of times.
+<Choice
+  id="a7-gradshape"
+  role="callback"
+  kind="apply"
+  skill="matmul"
+  prompt="The first layer’s weights form a 784 × 128 matrix. What is the shape of that layer’s gradient?"
+  choices={[
+    { label: "One number: the total slope of the layer", narrower: "Each weight has its own slope, and the loss can respond differently to each. How many weights are in the matrix?" },
+    { label: "128 numbers, one for each hidden neuron", narrower: "A hidden neuron has 784 weights, and each has its own slope. How many slopes does the whole matrix need?" },
+    { label: "784 × 128: one slope for every weight", correct: true },
+  ]}
+>
+
+There is one slope per parameter, so the gradient of a matrix is a matrix of the same shape. The 101,770 parameters have 101,770 slopes.
+
+</Choice>
+
+The last piece. The true loss is an average over all 60,000 training images, which makes every step expensive. **Stochastic gradient descent** (SGD) uses a small random **mini-batch**, 64 images in our case, to estimate the slopes:
+
+$$
+w \leftarrow w - \eta \cdot \text{slope}_{\text{batch}}
+$$
+
+The estimate is noisy, but it is a thousand times less work, so we can take far more steps. One pass through all the training images, shuffled into batches, is an **epoch**. We have 938 batches per epoch (937 of 64 and a last one with the 32 images left over).
+
+<Figure
+  caption="How noisy is a mini-batch? The slope of one weight of the network’s second layer, at the start of training, estimated from 200 random batches of each size. The green line is the slope over all 60,000 images."
+  invite="Zoom in"
+  width="wide"
+>
+  <BatchNoise />
+</Figure>
+
+A single example gives a slope that can be wrong by a lot, and the spread shrinks as the batch grows. Sixty-four is a compromise: the estimate is steady enough to follow, and it costs almost nothing compared with the whole set.
+
+<p className="sb-next">We have every piece: a network, a loss, a slope for every weight, and a rule for moving. Put them in a loop.</p>
+
+</Act>
+
+<Act id="the-whole-loop" n={8} title="The whole loop" skill="loop" recap="Training repeats five lines: forward pass, loss, zero the old slopes, backward pass, update the weights. Our network does it 4,690 times in about ten seconds and reaches 91.4% on unseen test images. The first-layer weights end as stroke detectors, the templates of Act 2, found by the machine. Leaving out zero_grad lets slopes pile up and wrecks training.">
+
+You have every piece. A network turns 784 numbers into ten scores. Softmax turns scores into probabilities. The loss turns those into one number for how wrong the network was. Backpropagation gives a slope for each of the 101,770 parameters. Gradient descent moves each one a little against its slope.
+
+Do it once and the network barely changes. Do it 4,690 times, on different batches, and something happens. Guess how fast.
+
+<Estimate
+  id="a8-fast"
+  kind="predict"
+  skill="loop"
+  prompt="After only 100 steps, a little over a tenth of one epoch, what share of the 10,000 test images does the network get right?"
+  min={0}
+  max={1}
+  step={0.01}
+  initial={0.3}
+  answer={0.58}
+  tolerance={0.12}
+  format="percent"
+  bar
+  valueLabel="Share of test images right after 100 steps"
+  minLabel="none"
+  maxLabel="all"
+  tooHigh="At step 0 the network scores 10%, a coin-flip among ten digits. A hundred steps is about 6,400 images, a tenth of the training set seen once. Do you expect it to be nearly finished?"
+  tooLow="A hundred steps sounds like little, but each step moves all 101,770 weights, and the first steps are the steepest. Think about how quickly the loss falls on the curve of Act 7."
+>
+
+About 58%. A hundred steps took the network from guessing to a clear majority right. After the first full epoch (938 steps) it is at 86.5%, and the next four epochs add five more points.
+
+</Estimate>
+
+<Figure
+  caption="The training run of the network in this post, replayed. The curves are measured on the 10,000 test images at 15 points in training. The twelve pictures are twelve of the 128 first-layer neurons, one weight per pixel. Press Replay and watch them turn from noise into strokes."
+  invite="Replay the run"
+  width="wide"
+>
+  <TrainingReplay />
+</Figure>
+
+Look at the pictures at the end. Nobody drew them. Each is a neuron’s 784 weights, laid out as the image they came from, and they have turned into strokes and curves: templates. These are the templates of Act 2, found by the machine instead of drawn by hand. Switch to “The weights” and you see why they look faint at first: the weights start as small random numbers, and training adds a pattern on top.
+
+<Choice
+  id="a8-cb-neuron"
+  role="callback"
+  kind="connect"
+  skill="dot"
+  prompt="Each of these pictures is one neuron’s weights. What does the neuron compute from an image?"
+  choices={[
+    { label: "The total brightness of the image, the same for every neuron", narrower: "That would be the same for every neuron. What do the weights, the amber and blue pictures, do in the calculation?" },
+    { label: "The dot product of the image with its weights, then a bias and a bend", correct: true },
+    { label: "A copy of the image with the weights painted over it", narrower: "A neuron outputs one number. How do you get one number from two lists of 784 numbers?" },
+  ]}
+>
+
+It lays the weight picture over the image, multiplies pixel by pixel, adds everything up (that is the dot product of Act 2), adds its bias and applies ReLU. A neuron whose picture looks like a stroke gives a big number for images that have ink along that stroke.
+
+</Choice>
+
+Now the loop itself, five lines.
+
+<Steps
+  figure={<LoopLines />}
+  caption="The training loop. The line being discussed is highlighted, and the boxes show what it reads and writes."
+>
+<Step>
+
+**Forward.** A batch of 64 images, shape (64, 784), goes through both layers and comes out as (64, 10): ten scores for each image.
+
+</Step>
+<Step>
+
+**Loss.** The scores and the true labels become one number, the average cross-entropy of Act 7. On the first batch it is close to 2.3.
+
+</Step>
+<Step>
+
+**Clear the slopes.** `optimizer.zero_grad()` wipes whatever slopes the last batch left in each parameter’s `.grad`. This is the line people forget, and it is the next question.
+
+</Step>
+<Step>
+
+**Backward.** `loss.backward()` is backpropagation: one slope for each of the 101,770 parameters, written into `.grad`.
+
+</Step>
+<Step>
+
+**Update.** `optimizer.step()` moves every weight against its slope: *w* ← *w* − 0.01 × slope. The 0.01 is the learning rate we chose.
+
+</Step>
+<Step>
+
+**Repeat.** Next batch. 938 batches make an epoch, five epochs make 4,690 steps. That is the whole of training.
+
+</Step>
+</Steps>
+
+<Match
+  id="a8-match"
+  kind="apply"
+  skill="loop"
+  prompt="Put each line of the loop with its job."
+  targets={[
+    { id: "predict", label: "Make a prediction", note: "images in, scores out" },
+    { id: "measure", label: "Measure how wrong it was", note: "scores and labels in, one number out" },
+    { id: "wipe", label: "Wipe the old slopes", note: "so the next ones start from zero" },
+    { id: "slopes", label: "Find a slope for every parameter", note: "one backward pass" },
+    { id: "move", label: "Move the weights", note: "against their slopes" },
+  ]}
+  items={[
+    { id: "backward", label: "loss.backward()", target: "slopes", narrower: "Which line gives each parameter its slope? It runs backpropagation, from the loss back towards the input." },
+    { id: "ce", label: "loss = F.cross_entropy(logits, labels)", target: "measure", narrower: "This line takes the scores and the true labels. What single number does it produce?" },
+    { id: "step", label: "optimizer.step()", target: "move", narrower: "Which line changes the weights, using the learning rate and the slopes? Every other line only reads them." },
+    { id: "zero", label: "optimizer.zero_grad()", target: "wipe", narrower: "Which line is about clearing out what the last batch left behind?" },
+    { id: "forward", label: "logits = model(images)", target: "predict", narrower: "Which line takes the pictures and produces ten scores for each?" },
+  ]}
+/>
+
+Here is the whole program, from loading the data to printing a line for each epoch.
+
+<Deep label="The complete training loop in PyTorch">
 
 ```python
 import torch
@@ -656,16 +1287,219 @@ for epoch in range(5):
           f"train_acc={train_acc:.1f}%, test_acc={test_acc:.1f}%")
 ```
 
-Running this on a laptop (no GPU needed):
+Running this on a laptop (no GPU needed) took about ten seconds and printed:
 
 ```
-Epoch 1/5: loss=1.2847, train_acc=78.4%, test_acc=87.3%
-Epoch 2/5: loss=0.5231, train_acc=89.1%, test_acc=91.2%
-Epoch 3/5: loss=0.4012, train_acc=91.0%, test_acc=92.4%
-Epoch 4/5: loss=0.3524, train_acc=92.2%, test_acc=93.1%
-Epoch 5/5: loss=0.3198, train_acc=93.0%, test_acc=93.6%
+Epoch 1/5: loss=1.2160, train_acc=74.7%, test_acc=86.5%
+Epoch 2/5: loss=0.4927, train_acc=87.5%, test_acc=89.4%
+Epoch 3/5: loss=0.3934, train_acc=89.3%, test_acc=90.1%
+Epoch 4/5: loss=0.3536, train_acc=90.1%, test_acc=91.0%
+Epoch 5/5: loss=0.3293, train_acc=90.7%, test_acc=91.4%
 ```
 
-From 10% to 93.6% in 30 seconds. Each epoch, the model processes all 60,000 training images in batches of 64, backpropagates through the chain rule, and updates the weights 938 times. The training accuracy (93.0%) and test accuracy (93.6%) are close - the model is generalizing, not memorizing. If the gap were large, that would indicate overfitting.
+</Deep>
 
-But 93.6% with vanilla SGD is just the start. Swapping one line of code - the optimizer - can push that to 97%+. The [next post](/blog/optimizers) covers exactly that: how Adam and its variants improve on vanilla SGD by adapting the step size per parameter, and why that matters at scale.
+From 10% to 91.4%, in about ten seconds on a laptop. Each epoch the model sees all 60,000 training images in batches of 64, and updates its weights 938 times. A fresh run gives slightly different numbers, because the starting weights and the shuffling are random, but they stay within a few tenths of a point of these.
+
+The training accuracy (90.7%) is a little lower than the test accuracy (91.4%). That is not a mistake. Training accuracy is averaged over the epoch, while the weights were still improving; the test accuracy is measured once at the end with the finished weights. If training accuracy were far *above* test accuracy, the network would be memorising its training images instead of learning from them, which is called **overfitting**, and the third post in this series is about it.
+
+Now the line people forget.
+
+<Choice
+  id="a8-zero"
+  kind="predict"
+  skill="loop"
+  prompt="Delete `optimizer.zero_grad()` from the loop, and change nothing else. What happens?"
+  choices={[
+    { label: "Nothing changes: the optimizer only uses the newest batch’s slopes", narrower: "In PyTorch, loss.backward() adds the new slopes to whatever is already in each .grad, instead of replacing it. After 100 batches without clearing, what is in .grad?" },
+    { label: "The slopes pile up, so each step uses every batch’s slope so far", correct: true },
+    { label: "The weights stop changing, because the slopes are never refreshed", narrower: "backward() does run on every batch, and it writes into .grad each time. Does it write over what is there, or add to it?" },
+  ]}
+>
+
+PyTorch’s `backward()` **adds** the new slopes to what is already stored. Without `zero_grad()`, step 100 moves the weights by the sum of the slopes of all 100 batches, and the pile keeps growing.
+
+</Choice>
+
+<Figure
+  caption="Two real runs from the same starting weights, one with the line and one without. Without it, the first epoch even looks better, because the pile-up acts like a bigger step. Then the steps grow too large and point the wrong way, and accuracy falls to 20.7% by the end."
+  invite="Compare accuracy and loss"
+>
+  <ZeroGradCurves />
+</Figure>
+
+It trains, then falls apart. That is what makes this bug dangerous: the first few hundred steps look fine.
+
+<Figure
+  caption="Back to the first picture. 784 numbers go in. The network runs the whole loop of this post on them. Draw a digit, or pick a test image. The weights are the real trained ones, shipped to your browser in about a hundred kilobytes."
+  invite="Draw a digit"
+  width="wide"
+>
+  <DrawDigit />
+</Figure>
+
+Read that result as a person who has built it. The 784 numbers are multiplied by a 784 × 128 matrix, a bias is added, and ReLU bends the result. That gives 128 numbers, which are multiplied by a 128 × 10 matrix with a bias, giving ten scores. Softmax turns them into probabilities.
+
+Every one of the 101,770 numbers in those two matrices was found by the loop above, starting from random values.
+
+It is a small network trained for seconds, so expect it to get hand-drawn digits wrong more often than the test images, which come from the same source as its training data. The network is right on 91.4% of those.
+
+And 91.4% is only where plain SGD stops. Swap one line, the optimizer, for **Adam**, with the same network from the same starting weights and the same five epochs, the test accuracy reaches 97.3% (Adam with a learning rate of 0.001).
+
+<p className="sb-next">One changed line took the same network from 91.4% to 97.3%. What does that line do? That is the [next post](/blog/optimizers).</p>
+
+</Act>
+
+## One more, for the curious
+
+Before training, every weight gets a random starting value. Why? What if we simply started them all at zero?
+
+<Choice
+  id="edge-zero"
+  role="edge"
+  kind="edge"
+  skill="bend"
+  prompt="Set every weight and bias of our network to zero before training. Does it learn?"
+  choices={[
+    { label: "No: every hidden neuron outputs 0, so only the output biases ever move", correct: true },
+    { label: "Yes, a little slower, since every neuron starts out the same", narrower: "With ReLU, what does a hidden neuron output when all its weights and its bias are zero? And what does the second layer’s slope for its weights depend on?" },
+    { label: "Yes, normally: gradient descent fixes any starting point", narrower: "Gradient descent moves weights using their slopes. If a slope is exactly zero, how far does it move that weight?" },
+  ]}
+>
+
+With all weights zero, every hidden neuron computes relu(0) = 0, and a zero output has a zero slope in the second layer’s weights, which in turn means zero slope for the first layer’s. Only the ten output biases move, and all they can learn is how common each digit is. In a real run, five epochs ended at 11.3% test accuracy.
+
+A different start has a different failure. If every weight begins at the *same* non-zero number, all hidden neurons get identical slopes, so they stay identical for ever: 128 copies of one neuron, which behaves like one. After five epochs that run reached 22.5%. Random starts break the tie. This is called **breaking the symmetry**.
+
+</Choice>
+
+<Figure
+  caption="What five epochs of training added to six hidden neurons, for three different starts. Random: six different stroke detectors. Every weight 0.05: six identical pictures. Every weight 0: nothing at all. Real runs of the same network."
+>
+  <SymmetryDemo />
+</Figure>
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs several acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-softmax"
+    skill="softmax"
+    prompt="A network gives four classes the scores 4, 4, 4 and 4. What does softmax give?"
+    choices={[
+      { label: "100% to the first class", narrower: "The four scores are equal. Softmax raises e to each, so all four exponentials are equal. What share does each get of the total?" },
+      { label: "It is undefined: the scores must differ", narrower: "Softmax divides e to each score by the total of all four. Is there anything undefined about that when the scores match?" },
+      { label: "25% each", correct: true },
+    ]}
+  />
+  <Match
+    id="f-loop"
+    skill="loop"
+    prompt="Put each line with its job."
+    targets={[
+      { id: "slopes", label: "Find a slope for every parameter" },
+      { id: "move", label: "Move the weights" },
+      { id: "measure", label: "Measure how wrong it was" },
+    ]}
+    items={[
+      { id: "step", label: "optimizer.step()", target: "move", narrower: "Which line changes the weights, using the learning rate and the slopes?" },
+      { id: "ce", label: "F.cross_entropy(logits, labels)", target: "measure", narrower: "This line takes the scores and the true labels. What does it give back?" },
+      { id: "backward", label: "loss.backward()", target: "slopes", narrower: "Which line runs backpropagation, from the loss towards the input?" },
+    ]}
+  />
+  <Choice
+    id="f-dot"
+    skill="dot"
+    prompt="What is [1, 0, −1] · [2, 5, 2]?"
+    choices={[
+      { label: "9, the sum of the second vector", narrower: "That adds up the second vector without multiplying by the first. Multiply each pair first: 1 × 2, 0 × 5, −1 × 2." },
+      { label: "0, so the vectors are at right angles", correct: true },
+      { label: "[2, 0, −2]", narrower: "That is the list of the three products. The dot product adds them up. What do 2, 0 and −2 add up to?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-layers"
+    skill="layers"
+    prompt="A network has layers of 10, 20 and 5 units: 10 inputs, a hidden layer of 20, and 5 outputs. How many parameters (weights and biases) does it have?"
+    answer={325}
+    label="Parameters"
+    hints={{
+      "300": "That counts the weights (10 × 20 + 20 × 5) but not the biases. Each of the 25 neurons has one.",
+      "320": "That is the weights plus the 20 hidden biases. The 5 output neurons have biases too.",
+    }}
+    narrower="Each layer from n to m units has n × m weights and m biases. Do the first layer, then the second, and add."
+  />
+  <Choice
+    id="f-vec"
+    skill="vectors"
+    prompt="A colour is the vector [200, 100, 0]. Which colour has the same direction, but is dimmer?"
+    choices={[
+      { label: "[100, 0, 0]", narrower: "Same direction means the numbers keep the same proportions, 2 : 1 : 0 here. Does [100, 0, 0] keep them?" },
+      { label: "[200, 100, 100]", narrower: "Adding to a number changes the proportions. What is the third number’s share now?" },
+      { label: "[100, 50, 0]", correct: true },
+    ]}
+  />
+  <NumberAnswer
+    id="f-slope"
+    skill="loss"
+    prompt="A weight is 1.0, its slope is +2 and the learning rate is 0.1. What is the weight after one step of gradient descent?"
+    answer={0.8}
+    tolerance={0.001}
+    label="New weight"
+    hints={{
+      "1.2": "That moves the weight *with* the slope. Gradient descent moves it against: w − η × slope.",
+      "0.2": "That subtracts the slope without the learning rate. The step is η × slope = 0.1 × 2.",
+    }}
+    narrower="The rule is w − η × slope. Work out η × slope first, then subtract it from 1.0."
+  />
+  <Choice
+    id="f-xor"
+    skill="bend"
+    prompt="Why can one neuron not solve XOR, whatever its weights?"
+    choices={[
+      { label: "It needs more training data than the four XOR points provide", narrower: "XOR has only four cases and no noise. Is it data, or is it the kind of line a neuron can draw?" },
+      { label: "ReLU cannot be used when the inputs are only 0 and 1", narrower: "A neuron without any bend fails the same way. What does the neuron’s boundary always look like?" },
+      { label: "One neuron draws one straight line, and no line separates XOR’s classes", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-shape"
+    skill="matmul"
+    prompt="A batch of 32 images, shape (32, 784), is multiplied by a (784, 10) matrix of templates. What comes out?"
+    choices={[
+      { label: "(32, 10): ten scores per image, 320 dot products", correct: true },
+      { label: "(784, 784): every pixel against every pixel", narrower: "The 784s are the length of each dot product and they cancel. What is left on the outside?" },
+      { label: "(10,): one score per template, averaged over the batch", narrower: "A matrix multiply keeps every image separate. How many rows does the result have?" },
+    ]}
+  />
+  <Choice
+    id="f-broken"
+    skills={["bend", "loss", "loop"]}
+    multi
+    prompt="A network of 784, 128 and 10 units was trained for five epochs. Its loss is stuck at 2.30 and it gives every digit almost exactly 10%. Which of these could explain it? Pick every one that fits."
+    choices={[
+      { label: "The learning rate was set to zero", correct: true },
+      { label: "The bend between the layers was left out", narrower: "We trained this exact network with the bend taken out: it reached 90.9%. Would a network that can reach 90.9% sit at 2.30?" },
+      { label: "The labels were shuffled, so no picture goes with its true digit", correct: true },
+      { label: "The hidden layer has 128 units instead of 784", narrower: "Our network has 128 hidden units and reaches 91.4%. Is a narrower hidden layer enough to stop learning?" },
+    ]}
+  >
+
+A loss of 2.30 is −log(0.1): the loss of a network that gives every digit 10%. With a learning rate of zero the weights never change, so the loss stays where it began. With shuffled labels nothing in the pictures predicts the label, so the best the network can do is give every digit 10%. Leaving out the bend would limit the network, but it would still learn to about 90%, as we saw in Act 4.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="bend"
+    prompt="A colleague asks why a neural network needs the bend (the activation function) between its layers. Which explanation would you give?"
+    choices={[
+      { label: "It keeps the numbers from growing too large as they pass through many layers, which makes training steadier.", narrower: "Does the bend stop numbers from growing? Think about what ten layers of multiply and add, without it, are equal to." },
+      { label: "Without it, any number of layers collapse into one multiply and add, a single straight line. The bend lets layers build on each other.", correct: true },
+      { label: "It makes training faster, because with a bend the slopes of the loss are simpler to work out.", narrower: "Does a network without a bend train faster or slower? What is the most it can learn?" },
+    ]}
+  />
+</CheckYourself>
