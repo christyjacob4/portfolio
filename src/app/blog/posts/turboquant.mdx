@@ -1,82 +1,762 @@
 ---
 title: "TurboQuant - Compressing KV Caches to 3 Bits"
 publishedAt: "2026-04-06"
-summary: "A from-scratch implementation of Google's TurboQuant algorithm. Random rotations, optimal quantizers, and 1-bit error correction — how to compress LLM key-value caches 8× with near-zero quality loss."
+summary: "A model's memory of a long chat can be bigger than the model itself. TurboQuant shrinks it to about 3 bits a number by first scrambling every vector with a random rotation. Why would scrambling help? Work it out with real numbers, one step at a time."
 image: "/blog/turboquant/cover.jpg"
 published: true
+layout: story
 ---
 
-In the [previous post on KV caching](/blog/kv-caching), we saw how caching key and value vectors eliminates redundant computation during autoregressive generation. The speedup is enormous — $O(N)$ instead of $O(N^2)$. But we also met the **memory wall**: the cache itself grows linearly with sequence length, and at long contexts it dominates GPU memory.
+<p className="sb-lede">A chat with a language model gets long. Its memory of the chat gets bigger than the model.</p>
 
-For Llama-3.1-8B at 32K tokens, the KV cache alone consumes **~4.3 GB** in FP16. At 128K tokens, it's over 17 GB — more than the model weights. Serve 8 users in parallel and you need 140 GB just for caches.
+Take Llama 3.1 8B and a conversation as long as a short novel, 131,072 tokens. The model’s own numbers, its *weights*, take about 15 GB. The notes it keeps about the chat so far, the **KV cache** from the [previous post](/blog/kv-caching), take 16 GB. Serve eight such chats at once and the notes alone take 128 GB.
 
-The brute-force solution is [quantization](/blog/model-quantization) — storing each value in fewer bits. Standard 4-bit quantization cuts cache memory by 4×. But existing methods like KIVI and KVQuant require per-block calibration constants (scales, zero-points) that eat into the compression gains, and they introduce systematic bias into attention scores.
+<Figure
+  caption="The cache of Llama 3.1 8B against its weights. Slide the length and the number of users, then shrink the bits. The sizes come from the formula in the KV caching post."
+  invite="Try 3 bits"
+>
+  <CacheBill />
+</Figure>
 
-In March 2026, a team at Google Research published **TurboQuant** (ICLR 2026), an algorithm that compresses KV caches to as few as **3 bits per value** with:
-- **No training or calibration required** — completely data-oblivious
-- **Zero memory overhead** — no scales or zero-points stored
-- **Provably near-optimal** distortion — within 2.7× of the information-theoretic limit
-- **Unbiased inner products** — attention scores have zero systematic error
+The obvious fix is to store each number in fewer bits. In 2025, researchers at Google and NYU published **TurboQuant**, a way to store each cache number in about 3 bits, with no training and no calibration data. Its first step sounds like a joke: *multiply every vector by a random rotation*, on purpose, to scramble it.
 
-This post builds TurboQuant from scratch. We'll implement every piece in Python, understand why it works mathematically, and see it compress real KV cache vectors.
+So here is the question this post answers: **why would making a vector look random make it easier to compress?** We will build the method on one key vector, piece by piece.
 
-## The Core Idea
+<Diagnostic>
+  <Choice
+    id="d1-grow"
+    skill="problem"
+    prompt="What makes the KV cache grow while a model writes?"
+    choices={[
+      { label: "The model’s weights are copied in again for each token" },
+      { label: "Only the number of users at once; the length of a chat does not matter" },
+      { label: "Every new token adds a key and a value in every layer", correct: true },
+    ]}
+  />
+  <Choice
+    id="d2-scale"
+    skill="rotation"
+    prompt="You round a vector to a grid with one scale. One of its numbers is huge, and the other hundred are tiny. What happens to the tiny ones?"
+    choices={[
+      { label: "They are rounded to a level far bigger than they are, so they are mostly lost", correct: true },
+      { label: "They keep their size, because the grid adapts to each number" },
+      { label: "They grow, to use up the range of the grid" },
+    ]}
+  />
+  <Choice
+    id="d3-rotate"
+    skill="rotation"
+    folds={["scramble-first"]}
+    prompt="You rotate two vectors by the same rotation. What happens to each one’s length, and to their dot product?"
+    choices={[
+      { label: "Both change, because every number in the vectors moves" },
+      { label: "Neither changes", correct: true },
+      { label: "The lengths change, but the dot product does not" },
+    ]}
+  />
+  <Choice
+    id="d4-lean"
+    skill="bias"
+    folds={["the-lean"]}
+    prompt="Estimator A is off by up to 5% in a random direction each time. Estimator B is always 1% too low. You add up 10,000 estimates. Which total is further from the truth?"
+    choices={[
+      { label: "B’s, because its errors all push the same way", correct: true },
+      { label: "They are about the same, since B’s error is the smaller one" },
+      { label: "A’s, because each of its errors is five times bigger" },
+    ]}
+  />
+</Diagnostic>
 
-TurboQuant solves a precise mathematical problem: given a high-dimensional vector $x \in \mathbb{R}^d$ and a bit budget of $b$ bits per coordinate, find a quantizer that minimizes distortion while keeping inner products unbiased.
+<Act id="what-has-to-survive" n={1} title="What has to survive" skill="problem" recap="A key costs 16 bits a number, and the cache is the keys and values of every token. Compressing means storing fewer bits a number and measuring the squared error as a share of the vector’s squared length. Attention only ever uses one thing from a key, its dot product with a query, so what has to survive is that number, right on average.">
 
-The algorithm has two stages:
+Start with what has to be stored. The previous post gave the size of the cache: two things (a key and a value) for every layer, every head, and every token. Llama 3.1 8B shares its keys and values between groups of heads, so it keeps 8 sets, not 32. It has 32 layers, and each head works with 128 numbers.
 
-<div className="not-prose my-12">
-  <TurboQuantPipeline />
-</div>
+<NumberAnswer
+  id="a1-size"
+  skill="problem"
+  kind="apply"
+  prompt="Each number is stored in 2 bytes (16 bits). How many KB of cache does one new token add? Use 1 KB = 1,024 bytes."
+  answer={128}
+  unit="KB"
+  label="Cache per token"
+  hints={{
+    "512": "That counts all 32 heads. This model stores keys and values for only 8 heads. Use 8.",
+    "64": "Check the first factor: a key *and* a value are stored for every head, so it is 2, not 1.",
+    "256": "That is 4 bytes a number. Here each number takes 2 bytes.",
+  }}
+  narrower="Multiply 2 (key and value) × 32 layers × 8 heads × 128 numbers × 2 bytes, then divide by 1,024."
+>
 
-**Stage 1 — PolarQuant ($b{-}1$ bits):** Randomly rotate the vector, then apply an optimal scalar quantizer to each coordinate independently. This handles most of the compression.
+2 × 32 × 8 × 128 × 2 = 131,072 bytes, which is exactly 128 KB for every token. At 131,072 tokens that is 128 KB × 131,072 = 16 GB, and the weights are about 15 GB. Try the figure again with the length at its largest.
 
-**Stage 2 — QJL Error Correction (1 bit):** Take the residual error from Stage 1, project it through a random matrix, and store only the sign bits. This single bit per coordinate eliminates the bias that Stage 1 introduces.
+</NumberAnswer>
 
-Together, the two stages use $b$ bits per coordinate and produce **unbiased** inner product estimates with **near-optimal** mean squared error. Let's build each piece.
+So the cache of one long chat holds about 8.6 billion numbers, and each costs 16 bits. Two things can be changed. We can keep fewer numbers (fewer heads, as in the last post, or fewer tokens). Or we can store each number in fewer bits, which is **quantisation**. This post is about the second, and the budget that matters is the **bits per number**. Going from 16 bits to 3 shrinks the cache by a little more than five times.
 
-## Stage 1: Random Rotation
+What does the model do with a key? It never reads the key’s numbers one by one. It takes the key’s **dot product** with the current query: multiply the matching numbers and add. That is the attention *score*, and the score alone decides how much the model looks at this token. Here is the running key of this post, 128 numbers of which three are large, beside a query.
 
-### Why rotate?
+<Choice
+  id="a1-survive"
+  skill="problem"
+  kind="predict"
+  prompt="A key is compressed and some of its 128 numbers change. The query is exact. What has to stay right for attention to keep working?"
+  choices={[
+    { label: "Every one of the 128 numbers, because any of them could matter", narrower: "The model only ever adds the 128 products together. If one product goes up and another goes down, what happens to the sum?" },
+    { label: "The score, the sum of the 128 products, at least on average", correct: true },
+    { label: "Only the three biggest numbers; the rest are noise", narrower: "The small numbers also go into the sum. Would dropping 125 of the 128 products change the score? Look at the figure below with that in mind." },
+  ]}
+>
 
-Real KV cache vectors are messy. Some coordinates carry huge values (outliers), others are near zero. The distribution varies wildly across layers, heads, and positions. A one-size-fits-all quantizer seems hopeless — you'd need to measure each vector's statistics before you could quantize it, and storing those statistics eats into your compression gains.
+Attention uses one number from each key: the sum of the products. Individual numbers may move as long as the sum comes out right. Look at the figure.
 
-Here's the core problem. Imagine a 128-dimensional key vector where most of the "meaning" is concentrated in just 3 coordinates: $[0, 0, \ldots, 4.2, \ldots, -3.8, \ldots, 2.1, \ldots, 0, 0]$. If you give every coordinate the same number of quantization bits, you're wasting 125 coordinates worth of bits on near-zero values while the 3 important coordinates don't get enough resolution. It's like giving equal shelf space to every product in a store — most of it goes to items nobody buys.
+</Choice>
 
-The solution is beautifully simple: **spread the information evenly before quantizing**. If you multiply by a random orthogonal matrix $\Pi$, the information that was concentrated in 3 coordinates gets distributed across all 128. Now every coordinate carries roughly the same amount of signal, and uniform bit allocation becomes optimal.
+<Figure
+  width="wide"
+  caption="The key (blue) and a query (amber) as 128 numbers each, in units where a perfectly even vector has every number at 1 or −1. Below, what each pair of numbers adds to the score. Switch to the compressed key."
+  illustrative="The key and the query are made up and fixed. The compressed key was made by the method this post builds."
+  invite="Switch to the compressed key"
+>
+  <ScoreIsASum />
+</Figure>
 
-There's a remarkable fact from high-dimensional geometry that makes this work: after rotation, every coordinate of the result follows nearly the same distribution — approximately $\mathcal{N}(0, 1/d)$ for large $d$. It doesn't matter what the original vector looked like. Sparse, dense, outlier-heavy — the rotation makes them all look the same.
+Many of the key’s numbers moved, and the score barely did. That is not luck of the figure. Errors that point in random directions partly cancel when 128 products are added, and across thousands of tokens they cancel again. **Errors that all lean the same way do not.** We will come back to that, because it is the second half of the method.
 
-This means a single, pre-computed quantizer works for *every* input, regardless of its original distribution. No calibration, no per-tensor statistics, no overhead.
+So there are two things to measure. The first is the **squared error**: how far the compressed vector is from the original, measured as a share of the original’s squared length. The second is whether the dot products come out right **on average**. The method below is three steps, one for each act to come.
 
-Try it yourself — the left panel shows a sparse vector where 3 coordinates carry all the information. The right panel shows the same vector after rotation. Notice how the quantization error (red) drops dramatically when the information is spread evenly:
+<Figure
+  width="wide"
+  caption="TurboQuant in one picture. Each step is built in the acts named in its box."
+>
+  <PipelineMap />
+</Figure>
 
-<div className="not-prose my-12">
-  <SparseVsDenseQuantization />
-</div>
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="problem"
+  claim="A good compression keeps every number of the key close to its true value. If the numbers are close, the attention scores will be close too."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing. If every number is close, every product is close, so the sum is close.", narrower: "Suppose every number of the key comes out 5% too small. Each one is close. What happens to the sum of the products?" },
+    { label: "Attention does not use the key’s numbers at all, only its length", narrower: "The score is a dot product of the query with the key. Is it the same for a long key pointing anywhere?" },
+    { label: "Close numbers are not enough: small errors that all lean one way add up across products and across tokens", correct: true },
+  ]}
+>
 
-And here's the same effect on a larger scale. The left histogram shows the spiky, uneven coordinate distribution before rotation. The right shows the smooth bell curve after. Crank the dimension slider up and watch the bell curve tighten:
+Small errors are fine when they point every which way, and harmful when they do not. The second half of this post is about removing that lean. The first half is about making the errors small in the first place.
 
-<div className="not-prose my-12">
-  <RandomRotationDemo />
-</div>
+</Choice>
 
-### The math
+<p className="sb-next">Three bits a number is a very coarse grid. What happens when we try rounding our key to it?</p>
 
-For a unit vector $x$ uniformly distributed on the sphere $\mathbb{S}^{d-1}$, each coordinate $x_j$ follows a Beta distribution:
+</Act>
 
-<div className="math-display">
+<Act id="scramble-first" n={2} title="Scramble first" skill="rotation" recap="Rounding a spiky vector to one grid loses its many small numbers. A random rotation keeps the vector’s length and every dot product, but spreads its size evenly over the numbers, so that they follow a bell curve whatever the vector was. That is why one fixed set of levels fits every vector, with no scale stored per key.">
 
-$$f_X(x) = \frac{\Gamma(d/2)}{\sqrt{\pi}\,\Gamma((d{-}1)/2)} \cdot (1 - x^2)^{(d-3)/2}$$
+<PipelineMap stage={1} compact />
 
-</div>
+Round the running key to a grid of 8 levels (3 bits a number). It has three big numbers, 7.6, −6.9 and 3.9, and 125 small ones of around 0.2. One grid has to serve all of them, and ordinary quantisation chooses the grid to reach out to the biggest number.
 
-As $d$ grows, this converges to $\mathcal{N}(0, 1/d)$. For KV cache vectors with $d = 128$ (a typical head dimension), the approximation is already excellent.
+<Choice
+  id="a2-small"
+  skill="rotation"
+  kind="predict"
+  prompt="The grid has 8 levels spread out to the key’s biggest number. What happens to the 125 small numbers?"
+  choices={[
+    { label: "They keep their size, because 8 levels are plenty for small numbers", narrower: "The levels are spread from −7.6 to 7.6. The closest level to zero is about 0.95 away. How close can a number of 0.2 get?" },
+    { label: "Each snaps to a level far bigger than itself and is mostly lost", correct: true },
+    { label: "They are all rounded to exactly zero", narrower: "With 8 levels spread evenly there is no level at zero. What is the nearest level to 0.2?" },
+  ]}
+>
 
-The random rotation $\Pi$ is generated once at initialization via QR decomposition of a Gaussian random matrix. Since $\Pi$ is orthogonal, it preserves norms and inner products: $\langle \Pi x, \Pi y \rangle = \langle x, y \rangle$. The rotation itself adds no distortion — it just reshapes the distribution into something we can quantize optimally.
+The levels are about 1.9 apart, the small numbers are around 0.2, so every small number lands on a level roughly five times its own size. The grid was stretched to fit three large numbers and has nothing left for the others.
 
-### Implementation
+</Choice>
+
+<Figure
+  width="wide"
+  caption="The running key snapped to 8 levels. Blue bars are the 128 numbers, ticks are where each one snaps, red is what snapping got wrong. Try the two switches: the key as it is against rotated (notice the scale of the axis), and levels fitted to this key against one fixed set."
+  illustrative="The key is made up and fixed."
+  invite="Switch the key, then the levels"
+>
+  <SnapDemo />
+</Figure>
+
+With levels fitted to the key, most of its squared length is lost. The damage is not in the big numbers. It is in the 125 small ones that the three large ones forced onto a coarse grid.
+
+The switch to **Rotated** shows the fix. What is a rotation? In two dimensions it is turning the page: a vector keeps its length, and so does every other vector, and the angle between them is unchanged. Turn the key below and watch its two numbers.
+
+<Figure
+  caption="A key and a query in two dimensions, turned together. The key starts with one big number and one tiny one."
+  invite="Turn them"
+>
+  <RotateDial />
+</Figure>
+
+In 128 dimensions it works the same way, with a 128 × 128 table of numbers in place of the angle. A **rotation matrix** keeps lengths and dot products exactly, and it can be undone, so nothing is lost by applying it. It only changes which direction the coordinate axes point. A *random* rotation spreads the key’s size over all the numbers.
+
+<Choice
+  id="a2-why"
+  skill="rotation"
+  kind="explain"
+  prompt="Rotating the key spreads out its size. Why is the score not damaged by that, provided the query is rotated the same way?"
+  choices={[
+    { label: "Because the rotated key is stored with extra bits that make up for it", narrower: "The rotation adds no bits. The key still has 128 numbers. What does the dial above say about the dot product as it turns?" },
+    { label: "Because the dot product does not change when both vectors are rotated, and the rotation can be undone", correct: true },
+    { label: "Because the score only uses the key’s length, which is the same after rotating", narrower: "The score uses the angle between the key and the query as well as the length. Does the dial show the dot product staying the same, or only the length?" },
+  ]}
+>
+
+A rotation changes how the same vector is written down, not the vector. Lengths and dot products are untouched, and turning back recovers the original. The damage only ever comes from the rounding that happens in between.
+
+</Choice>
+
+Now the part that is easy to miss. After a random rotation, the numbers of the key follow a **bell curve**, whatever the key looked like before. Below are four different keys, each with a very different shape, before and after a random rotation.
+
+<Figure
+  width="wide"
+  caption="Histograms of a key’s 128 numbers, before and after a random rotation (each bar counts numbers in a narrow range). The dashed line is the bell curve. Change the key, and change the rotation."
+  illustrative="The four keys are made up and fixed. The rotations are random draws."
+  invite="Try the four keys"
+>
+  <SameBell />
+</Figure>
+
+Every row of that figure ends in the same bell. A curve that is known in advance is something we can design for: **one fixed set of levels, chosen once, works for every key.** The levels do not depend on the key, so none of them has to be stored with it.
+
+Ordinary quantisation stores a scale (and often a zero point) for every block of numbers, because each block has its own size and shape. Those extras count against the savings. Here the only thing left per key is its length, which is divided out before rotating and put back at the end (the paper stores it in full precision).
+
+<Choice
+  id="a2-scale"
+  skill="rotation"
+  kind="explain"
+  prompt="Ordinary quantisation stores a scale with every block of numbers. Why does this method need no scale per key?"
+  choices={[
+    { label: "Because with only 3 bits a scale would make no real difference to the result", narrower: "The scale is there to make the grid fit the numbers. What would make the same grid fit every key?" },
+    { label: "Because the rotation is stored with each key and already carries the scale inside it", narrower: "There is one rotation for the whole model, not one per key. What does the rotation do to the shape of the numbers?" },
+    { label: "Because every rotated key follows the same bell curve, one set of levels fits all", correct: true },
+  ]}
+>
+
+The scale exists because blocks differ. The rotation removes the difference in shape, so the grid can be the same for everyone.
+
+</Choice>
+
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="rotation"
+  claim="A random rotation scrambles the key, so it must destroy some of the information in it."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing is lost, since it can be undone. The shape just becomes known in advance", correct: true },
+    { label: "Nothing. Scrambling always loses something, even if we cannot see it happen.", narrower: "Can the rotation be undone? What does turning back give you?" },
+    { label: "It destroys some information, but the method puts it back later with the sign bits", narrower: "The sign bits fix the error that snapping makes. Is the rotation itself the cause of any of it?" },
+  ]}
+>
+
+All the information is still there. What changed is that we now know what the numbers look like before we see them, and that is what lets us build the grid ahead of time.
+
+</Choice>
+
+<p className="sb-next">The numbers now follow a known bell curve. With a few levels to spend, where should they go?</p>
+
+</Act>
+
+<Act id="where-to-put-the-levels" n={3} title="Where to put the levels" skill="levels" recap="With a known bell curve, the best levels are not evenly spaced. Each level sits at the average of the values that snap to it, and each boundary halfway between two levels. Lloyd-Max finds them by repeating those two steps. They are computed once for the bell curve and reused for every key.">
+
+<PipelineMap stage={2} compact />
+
+After rotating, every number of every key follows the same bell curve. Now we can choose the levels once and for all. With 3 bits we get 8 of them, and we want the snapped numbers to be as close as possible to the real ones on average.
+
+<Choice
+  id="a3-where"
+  skill="levels"
+  kind="predict"
+  prompt="Most numbers of a rotated key sit near zero, and few sit far out. Where should 8 levels go?"
+  choices={[
+    { label: "Spread evenly from the far left to the far right", narrower: "Think about where the numbers are. Would an evenly spaced level far out, where almost nothing lives, be used much?" },
+    { label: "Mostly in the tails, because those numbers are the hardest to store", narrower: "The error is averaged over all the numbers. Where do most of them sit?" },
+    { label: "Closer together near the middle, where most numbers are, and further apart in the tails", correct: true },
+  ]}
+>
+
+More numbers near the middle means more numbers to serve there, so the levels crowd in. A level out in the tail serves few numbers, so the levels there can be far apart.
+
+</Choice>
+
+Try it. Below are the bell curve and the 8 levels (4 on each side, mirrored). Drag them. The red line shows where the squared error comes from, and the number at the bottom is the average squared error of a value snapped to its nearest level.
+
+<Figure
+  width="wide"
+  caption="The bell curve of a rotated key’s numbers, and 8 levels. Drag a green dot to move a level and its mirror image. The red line is the squared error each value contributes, magnified 3 times."
+  invite="Drag the levels to lower the error"
+>
+  <PlaceLevels />
+</Figure>
+
+Evenly spaced levels, with the best spacing, come out about 8% worse than the best levels. At 4 bits the gap is about 21%. The best levels are found by a simple rule that you can check on the figure: **each level sits at the average of the values that snap to it.** Otherwise moving it towards that average would lower the error.
+
+<Choice
+  id="a3-mean"
+  skill="levels"
+  kind="explain"
+  prompt="Why is the best place for a level the average of the values that snap to it?"
+  choices={[
+    { label: "The average is the point with the smallest total squared distance to all of them", correct: true },
+    { label: "The average is always exactly halfway between the two boundaries of its bin", narrower: "The bell curve is taller on the side nearer zero. Is the average of the values in a bin halfway across it, or nearer the tall side?" },
+    { label: "All the levels together have to add up to zero", narrower: "The levels are mirrored, so they already add up to zero however you place them. What sets each one’s position?" },
+  ]}
+>
+
+Squared distance is smallest at the average. The average is not the middle of the bin: on the inner side of the curve there are more values, so it is pulled towards zero.
+
+</Choice>
+
+That gives a loop. A level should be the average of its values, and a value should go to its nearest level. Each fact fixes the other. Start anywhere and repeat. This is **Lloyd-Max quantisation**, which is the same as **k-means** on one line of numbers (Max, 1960; Lloyd, 1982). The paper calls the bell-curve version a continuous k-means problem.
+
+<Figure
+  width="wide"
+  caption="The two-step loop on the bell curve. Press Assign to see the boundaries, then Move to see each level jump to the average of its values. Try the three starting points."
+  invite="Start far out, then press Run to the end"
+>
+  <LloydLoop />
+</Figure>
+
+From any start the levels end up in the same place, and the error goes down at every step. For a large key size the levels are these, in units of the bell curve’s spread. The paper gives the 1-bit and 2-bit values.
+
+| Bits | The levels |
+| --- | --- |
+| 1 | ±0.80 |
+| 2 | ±0.45 and ±1.51 |
+| 3 | ±0.245, ±0.756, ±1.344 and ±2.152 |
+
+For the 128-number keys of a real head the curve is slightly different (a Beta curve, of which the bell is the large-size limit) and the levels move by under 1%.
+
+Nothing about this depends on a particular key. The levels are worked out once, before any key is seen.
+
+<Choice
+  id="a3-cb"
+  role="callback"
+  skill="rotation"
+  kind="apply"
+  prompt="A brand new key arrives, with a shape unlike any the model has seen. Do you need to work out new levels for it?"
+  choices={[
+    { label: "Yes: every key has its own shape, so each one needs levels of its own", narrower: "What did the rotation do to the shape of the key’s numbers in Act 2?" },
+    { label: "No: after rotating, it follows the same bell curve, so the same levels fit", correct: true },
+    { label: "Only if it has a very large number in it, which would not fit the usual levels", narrower: "Act 2 showed a key with one huge number. What did its numbers look like after the rotation?" },
+  ]}
+>
+
+That is the payoff of Act 2. The rotation is what makes one set of levels enough.
+
+</Choice>
+
+<Choice
+  id="a3-uniform"
+  skill="levels"
+  kind="connect"
+  prompt="Ordinary quantisation spaces its levels evenly and fits a scale to each block of numbers. How does this method differ?"
+  choices={[
+    { label: "Its levels are uneven, fitted to the bell curve and fixed in advance, so no scale is stored", correct: true },
+    { label: "It spaces its levels evenly too, but uses smaller steps between them", narrower: "Look at the best levels: are the gaps between them the same everywhere?" },
+    { label: "It has no levels at all and instead stores the rotated numbers exactly as they are", narrower: "The numbers are still stored in 3 bits each. What are those 3 bits choosing between?" },
+  ]}
+>
+
+Uneven levels, fitted once to the bell curve, take the place of evenly spaced levels fitted to every block. The rotation is what made that possible.
+
+</Choice>
+
+<p className="sb-next">With 8 levels the error of a key is about 3.5% of its squared length. How good is that, and could any method do much better?</p>
+
+</Act>
+
+<Act id="how-good-is-that" n={4} title="How good is that" skill="guarantee" recap="The squared error of the best levels falls by a factor that climbs towards 4 with every extra bit: 0.36, 0.117, 0.035 and 0.0095 for 1 to 4 bits. The paper proves that no method can do better than 4 to the power of minus b, and that this method is never above about 2.7 times that floor.">
+
+Here is a prediction before the chart. The error of the best levels at 1, 2, 3 and 4 bits is what we can measure on the bell curve.
+
+<Choice
+  id="a4-factor"
+  skill="guarantee"
+  kind="predict"
+  prompt="Store each number in one more bit. By roughly what factor does the squared error fall?"
+  choices={[
+    { label: "About 2 times smaller: twice as many levels", narrower: "Twice as many levels halves the gaps between them. The error depends on the gap squared. What happens to a squared number when its base is halved?" },
+    { label: "About 10 times smaller", narrower: "One more bit doubles the number of levels. Halving the gaps cuts the squared error by how much?" },
+    { label: "About 4 times smaller", correct: true },
+  ]}
+>
+
+Twice as many levels means gaps half as wide, and the error goes with the gap squared, so it falls by about 4. The measured factors are a little under that, 3.1, 3.4 and 3.6, and climb towards 4 as the bits grow.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="Squared error as a share of the key’s squared length, against bits per number, on a log scale: each grid line is ten times smaller. Drag the slider to read each bit count."
+  illustrative="The floor and the ceiling are from the paper. The other two lines are computed here on the bell curve."
+  invite="Drag the slider"
+>
+  <DistortionChart />
+</Figure>
+
+Two lines on that chart come from the paper’s proofs.
+
+The **floor** is $4^{-b}$. No method whatever can have a smaller worst-case squared error with $b$ bits per number. It comes from Shannon’s source coding theory, which the paper turns into a lower bound on what any quantiser can do.
+
+The **ceiling** is $\tfrac{\sqrt{3}\,\pi}{2}\,4^{-b}$, about 2.72 times the floor. The paper proves that this method is never worse than that. In practice it does better: at 1 bit the gap is only 1.45 times, and it grows to 2.43 times at 4 bits, as the chart shows. So with a few bits a number it is within a small constant factor of the best that any method can do.
+
+<Deep label="The two bounds, written out" kind="maths">
+
+For a key scaled to length 1 and $b$ bits per number, the paper’s Theorem 1 and Theorem 3 give
+
+$$
+4^{-b} \;\le\; D_{\text{mse}} \;\le\; \frac{\sqrt{3}\,\pi}{2}\cdot 4^{-b}
+$$
+
+The measured values for $b = 1, 2, 3, 4$ are about $0.36,\ 0.117,\ 0.03,\ 0.009$. The squared error is the total over all $d$ numbers, as a share of the squared length. The error of one number is that divided by $d$.
+
+</Deep>
+
+<Choice
+  id="a4-sure"
+  kind="sure"
+  skill="guarantee"
+  claim="At 4 bits the squared error is under 1%, so the compressed key is within 1% of the original."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing is wrong: an error under 1% is an error under 1%, whatever it measures", narrower: "The 1% is a share of the squared length. What is the square root of 0.0095? That is the typical size of the error as a share of the key’s length." },
+    { label: "That is a share of squared length; in length the gap is its square root, about 10%", correct: true },
+    { label: "The error is given per number, so the whole key is off by 128 times as much", narrower: "The figure measures the whole key, added up over all 128 numbers, as a share of its squared length. Which step turns squares into lengths?" },
+  ]}
+>
+
+Squared errors add up, and lengths do not. An error of 0.0095 of the squared length is an error of about $\sqrt{0.0095} \approx 0.097$ of the length. Small, but not 1%.
+
+</Choice>
+
+<p className="sb-next">The error is small. It also has a direction, and the direction is the problem.</p>
+
+</Act>
+
+<Act id="the-lean" n={5} title="The lean" skill="bias" recap="A lean (bias) is an error that points the same way every time; random error averages out over many estimates and a lean does not. Rounding to the best levels leans towards zero: each level is the average of its values, so the snapped key is slightly shorter, and its scores come out about (1 minus the error) times their true size. Softmax turns a uniform shrink of the scores into flatter attention.">
+
+<PipelineMap stage={3} compact />
+
+A model reading a long chat combines thousands of scores. Think of a simpler version first, with a toy. Every true value is 1. Estimator A is off by up to 5% in a random direction each time. Estimator B is always 1% low. Add up a lot of estimates of each.
+
+<Choice
+  id="a5-predict"
+  skill="bias"
+  kind="predict"
+  prompt="After 10,000 estimates of each, which total is further off, and by roughly how much?"
+  choices={[
+    { label: "They are about the same, because B’s error is smaller", narrower: "B’s error is 1% every time. Add 1% of 1, ten thousand times. What do you get?" },
+    { label: "B’s, by about 30 times", correct: true },
+    { label: "B’s, by about 3 times", narrower: "Work out B’s total: 1% of 1 each, times 10,000. Then think about A: errors of different signs mostly cancel, so they grow like the square root of the count, not like the count." },
+  ]}
+>
+
+B is off by exactly $0.01 \times 10{,}000 = 100$. A’s errors cancel: their total grows only like the square root of the count, and comes out around 3. A lean grows with the number of estimates, random error with its square root.
+
+</Choice>
+
+<Figure
+  caption="The toy estimators. Choose how many to add up and look at how far each total is from the truth. The bars are scaled to the larger of the two."
+  illustrative="Made-up estimators. A is drawn from seeded random numbers."
+  invite="Add up 10, then 10,000"
+>
+  <TwoEstimators />
+</Figure>
+
+Now the real thing. Take many keys, score each against the same query, and compare the scores after rounding to the best levels with the true scores. Each dot below is one key.
+
+<Figure
+  width="wide"
+  caption="Estimated score against true score for 300 keys. The red plot is rounding alone. The green plot is rounding with one bit fewer plus the sign bit of Act 6. The solid line is the best straight line through the dots."
+  illustrative="The keys are made up: spiky like the running key, and leaning towards the query by random amounts."
+  invite="Try 2, 3 and 4 bits"
+>
+  <ScoreScatter />
+</Figure>
+
+In the red plot the dots lie below the dashed line, and the fitted slope matches what the error predicts: about 1 minus the squared error. At 2 bits the error is 0.117 and the slope is 0.89, at 3 bits it is 0.035 and the slope is 0.97. At 1 bit the paper shows the slope is $2/\pi \approx 0.64$. Every score comes out a little too small, whoever the key is.
+
+<Choice
+  id="a5-why"
+  skill="bias"
+  kind="explain"
+  prompt="Why does rounding to the best levels make scores too small, on average?"
+  choices={[
+    { label: "Rounding always moves every number towards zero, so keys shrink", narrower: "Half the numbers round up and half round down. What is each level the average of?" },
+    { label: "The rotation itself shrinks the key a little, and that carries through to the score", narrower: "In Act 2 the length of the key did not change under rotation. Where does the length get lost afterwards?" },
+    { label: "Each level is the average of the numbers snapping to it, so the snapped key is a little shorter", correct: true },
+  ]}
+>
+
+A level sits at the average of its values, and an average is pulled in from the extremes. Snapped numbers are less spread out than the real ones, so the snapped key is shorter. On average its squared length is the original’s minus the squared error. Shorter vectors have smaller dot products.
+
+</Choice>
+
+Here is what that lean does when scores are added up. Each line is a running total of the score errors, over the same keys and the same query.
+
+<Figure
+  width="wide"
+  caption="The total error of the scores after the first 10, 100, 1,000 or 10,000 keys. Rounding alone (red) drifts steadily away. With the sign bit (green) the errors cancel and the total stays near zero."
+  illustrative="The keys are made up, as above. Every key gets its own random directions for the sign bit, which is the setting the paper’s proof covers."
+  invite="Go from 10 keys to 10,000"
+>
+  <RunningTotal />
+</Figure>
+
+A lean is not the same as a big error. Each red error is smaller than the green ones, yet the red total ends up much further from the truth. Random error and a lean have different names for this reason: the first is **variance**, the second is **bias**.
+
+Why does it matter in attention? The scores go through softmax, which turns them into weights. Shrink every score by the same fraction and the weights change in a predictable way.
+
+<Figure
+  caption="Attention weights over eight tokens, from true scores (ticks) and from scores all shrunk by the same fraction (bars). Drag the fraction."
+  illustrative="Made-up scores, chosen to show the effect."
+  invite="Drag the shrink"
+>
+  <SoftmaxShrink />
+</Figure>
+
+<Choice
+  id="a5-softmax"
+  skill="bias"
+  kind="connect"
+  prompt="Every score comes out 12% too small. What happens to the attention pattern?"
+  choices={[
+    { label: "It gets flatter: the top tokens lose weight and the rest gain it", correct: true },
+    { label: "It gets sharper, because smaller scores make the winner stand out more", narrower: "Smaller scores mean smaller gaps between them. What does softmax do with small gaps?" },
+    { label: "It does not change, because softmax weights always add up to 1", narrower: "The weights do add up to 1. The question is how that 1 is shared out when the gaps between scores shrink." },
+  ]}
+>
+
+Shrinking every score by the same fraction is the same as dividing them by a constant, which raises the softmax’s temperature. The gaps between scores get smaller, so the weights even out. The model listens a little less to the best matches and a little more to everything else, in every layer.
+
+</Choice>
+
+<p className="sb-next">We cannot remove the lean by making the error smaller forever. Can we find what rounding leaves behind, without storing much of it?</p>
+
+</Act>
+
+<Act id="one-bit-to-straighten-it" n={6} title="One bit to straighten it" skill="correction" recap="Rounding leaves a leftover vector. Multiply it by random directions and keep only the sign of each result: one bit per direction. An estimate of the leftover’s dot product with any query built from those signs (the Johnson-Lindenstrauss idea, as in QJL) is right on average. Added to the rounded score it removes the lean, at the cost of more scatter in single scores.">
+
+<PipelineMap stage={3} compact />
+
+After rounding, the key is off by a leftover vector, $r$. The score error is exactly the query’s dot product with $r$. If we could add $\langle q, r\rangle$ back we would be exact. We do not know $q$ in advance, and $r$ costs as many bits to store as the key did.
+
+<Choice
+  id="a6-bits"
+  skill="correction"
+  kind="predict"
+  prompt="We want a number that is right on average for the dot product of the leftover with any query, and we will store as little as we can. How many bits per direction is enough?"
+  choices={[
+    { label: "Many bits: the numbers themselves, in full", narrower: "That would cost as much as the key. Is there a much cheaper summary of r that still points the right way on average?" },
+    { label: "None: the leftover has no effect that we could recover", narrower: "The leftover is exactly the error. Is it lost for good, or does it have a direction we could guess?" },
+    { label: "One bit: only the sign", correct: true },
+  ]}
+>
+
+One sign bit is enough, as the next figure shows.
+
+</Choice>
+
+The trick is the **Johnson-Lindenstrauss** idea: a random direction carries information about any vector. Pick a random direction and ask which side of it the leftover is on. One yes-or-no. A handful of random directions gives a handful of answers, and from them we can estimate how the leftover lines up with a query. Below, in two dimensions where you can see it, the leftover is the white arrow and the query the amber one.
+
+<Figure
+  width="wide"
+  caption="Random directions in the plane. A direction is green when the leftover lies on its positive side and red when not. The estimate of the leftover’s dot product with the query is built from those signs. The dots underneath are the estimates from 120 different sets of directions."
+  illustrative="A two-dimensional toy with made-up vectors. The estimator is the one from the paper, with the real random draws."
+  invite="Raise the number of directions"
+>
+  <SignsTwoD />
+</Figure>
+
+Whichever set of directions you draw, the average of the estimates sits on the true value: there is no lean. More directions make each estimate tighter. With one direction the estimates are all over the place.
+
+The estimate is built from the signs alone. If the directions are the rows of a random table of numbers $S$, the leftover’s sign pattern is $\operatorname{sign}(S r)$, and the estimate is
+
+<Deep label="The estimator and its guarantee" kind="maths" open>
+
+$$
+\hat r = \sqrt{\frac{\pi}{2}}\;\frac{\lVert r\rVert}{d}\; S^{\top}\operatorname{sign}(S r)
+\qquad\Longrightarrow\qquad
+\mathbb{E}\,\langle q, \hat r\rangle = \langle q, r\rangle
+$$
+
+It is right on average for every query $q$. Its variance is at most $\frac{\pi}{2d}\lVert q\rVert^2 \lVert r\rVert^2$ (the paper’s Lemma 4, from the QJL work of Zandieh, Daliri and Han). What is stored: $d$ sign bits and the single number $\lVert r\rVert$.
+
+</Deep>
+
+On the real key, with 128 directions, it looks like this.
+
+<Figure
+  width="wide"
+  caption="The running key and its query, with the rounding of Acts 3 to 5 and one sign bit per direction. Each bar counts how many of 300 random sets of directions give a score in that range. The red line is the rounded score, the dashed line the true one."
+  illustrative="The key and query are made up and fixed. The draws are computed with seeded random numbers."
+  invite="Try 2, 3 and 4 bits"
+>
+  <CorrectionSpread />
+</Figure>
+
+The bars centre on the true score. Rounding alone, the red line, is off by the same amount every time. But a single bar can be further from the truth than the red line is: the correction trades a steady miss for scatter.
+
+<Choice
+  id="a6-flaw"
+  kind="flaw"
+  skill="correction"
+  claim="The sign-bit correction makes every single attention score more accurate."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "It makes the scores right on average, but a single score can be further off than with rounding alone", correct: true },
+    { label: "Nothing: an unbiased estimate is always closer to the truth than a biased one", narrower: "Look at the figure above. Is every bar closer to the dashed line than the red line is?" },
+    { label: "It only works for scores that are already big", narrower: "The correction does not look at the size of the score. Does the estimator depend on it at all?" },
+  ]}
+>
+
+Unbiased means right on average over many draws, not close every time. In the scatter of Act 5 the green cloud is wider than the red one: the correction trades a steady miss for scatter. The paper says the same about its experiments: the sign-bit version is better at low bit-widths, and with more bits plain rounding ends up better for inner products.
+
+</Choice>
+
+<Choice
+  id="a6-cb"
+  role="callback"
+  skill="bias"
+  kind="apply"
+  prompt="Quantiser X has a random error of ±0.05 on every score. Quantiser Y has a random error of only ±0.02 on every score, but always leans 0.01 low. You add up 10,000 scores. Which total is closer to the truth?"
+  choices={[
+    { label: "Y, because each of its errors is smaller, so its total should be smaller too", narrower: "Y leans 0.01 every time. Add that up 10,000 times. Then think about how X’s random errors grow over 10,000 scores." },
+    { label: "X: its errors cancel to about 5, Y’s lean adds up to 100", correct: true },
+    { label: "They are about equal, since both have errors of similar size", narrower: "Compare how the two kinds of error grow. One grows with the count, the other with its square root." },
+  ]}
+>
+
+X’s random errors grow like the square root of the count: $0.05 \times 100 = 5$ or so. Y’s lean grows with the count: $0.01 \times 10{,}000 = 100$. The bigger random error wins.
+
+</Choice>
+
+The code for the two-stage quantiser follows. It is the method as the paper describes it, with Stage 1 at $b-1$ bits.
+
+<Deep label="TurboQuantProd: rounding plus signs (30 lines)">
+
+```python
+class TurboQuantProd:
+    """Full TurboQuant with QJL error correction for unbiased inner products."""
+    
+    def __init__(self, dim: int, bits: int, seed: int = 42):
+        self.dim = dim
+        self.bits = bits
+        rng = np.random.RandomState(seed)
+        
+        # Stage 1: MSE quantizer with (b-1) bits
+        self.mse_quantizer = TurboQuantMSE(dim, bits - 1, seed)
+        
+        # Stage 2: Random projection matrix for QJL
+        self.S = rng.randn(dim, dim) / np.sqrt(dim)
+    
+    def quantize(self, x: np.ndarray):
+        """Two-stage quantization: (b-1)-bit MSE + 1-bit QJL."""
+        # Stage 1: MSE quantization
+        indices, norm = self.mse_quantizer.quantize(x)
+        x_hat_mse = self.mse_quantizer.dequantize(indices, norm)
+        
+        # Compute residual
+        residual = x - x_hat_mse
+        residual_norm = np.linalg.norm(residual)
+        
+        # Stage 2: QJL - project and keep only sign bits
+        projected = self.S @ residual
+        qjl_bits = np.sign(projected).astype(np.int8)
+        
+        return indices, norm, qjl_bits, residual_norm
+    
+    def dequantize(self, indices, norm, qjl_bits, residual_norm):
+        """Reconstruct with MSE + QJL correction."""
+        # Stage 1 reconstruction
+        x_hat_mse = self.mse_quantizer.dequantize(indices, norm)
+        
+        # Stage 2 correction
+        scale = np.sqrt(np.pi / (2 * self.dim)) * residual_norm
+        x_hat_qjl = scale * (self.S.T @ qjl_bits.astype(float))
+        
+        return x_hat_mse + x_hat_qjl
+```
+
+</Deep>
+
+<p className="sb-next">All three steps are built. Put them together on one key, count the bits, and ask when the method is the wrong tool.</p>
+
+</Act>
+
+<Act id="the-whole-thing" n={7} title="The whole thing" skill="pipeline" recap="TurboQuant stores a key as its length, b minus 1 bits per number for the rotated and snapped values, one sign bit per number for the leftover, and the leftover’s length. Reading it back means looking up the levels, undoing the rotation and adding the sign correction. It suits large caches below 8 bits; it is the wrong tool for short contexts, for weights during training, or when a simpler format already fits.">
+
+<PipelineMap />
+
+Before the walk-through, a count. The running key has 128 numbers. Stage 1 uses 2 bits a number and the sign step 1 bit a number, 3 bits in all. Two more numbers are stored in 16 bits each: the key’s own length, divided out before rotating, and the length of the leftover that the sign step needs.
+
+<NumberAnswer
+  id="a7-bits"
+  skill="pipeline"
+  kind="apply"
+  prompt="How many bits does this one key take when stored?"
+  answer={416}
+  unit="bits"
+  label="Bits stored"
+  hints={{
+    "384": "That is the 128 numbers at 3 bits. Two more numbers are stored, each in 16 bits.",
+    "2048": "That is the key at 16 bits a number, before compressing.",
+    "352": "Check the signs: there is one sign bit for each of the 128 numbers, not one for each pair.",
+  }}
+  narrower="Add the rounded numbers (128 × 2 bits), the signs (128 × 1 bit), and the two lengths (2 × 16 bits)."
+>
+
+128 × 2 + 128 × 1 + 2 × 16 = 416 bits, against 2,048 at 16 bits a number: 4.9 times smaller.
+
+The two lengths are the only extras: there is no scale or zero point for any block of numbers, which is what “no overhead” means here. It is still not literally nothing.
+
+</NumberAnswer>
+
+Now the whole method, with the real numbers of the running key at every step.
+
+<Steps
+  figure={<PipelineLive />}
+  caption="The running key through the three steps. Each number on screen is computed."
+  illustrative="The key and the query are made up and fixed."
+>
+<Step>
+
+**The key.** 128 numbers, three of them large, stored as 2,048 bits. Its score against the query is <Point to="live:ledger">0.550</Point>. That number is what we must keep.
+
+</Step>
+<Step>
+
+**Rotate.** The same key, in new coordinates. The squared length is unchanged, the score with the rotated query is unchanged, and the largest number has fallen from 7.6 to 2.8.
+
+</Step>
+<Step>
+
+**Snap.** Each number goes to the nearest of 4 fixed levels and only its 2-bit number is kept. About 11% of the squared length is lost, and the score drops to 0.465: a lean.
+
+</Step>
+<Step>
+
+**Keep the signs.** What snapping got wrong is multiplied by random directions and only the signs are kept, one bit each, plus the leftover’s length.
+
+</Step>
+<Step>
+
+**Read it back.** Look up the levels, add the correction, rotate back if the full key is needed. The score is <Point to="live:ledger">0.535</Point>, against 0.550 exact. This is one key, with one draw of random directions. Over many draws the correction is right on average (Act 6).
+
+</Step>
+</Steps>
+
+Here is everything in Python. The classes and the test are the same ones as in the earlier acts, assembled.
+
+<Deep label="TurboQuantMSE: rotation and Lloyd-Max (30 lines)">
 
 ```python
 import numpy as np
@@ -92,7 +772,8 @@ class TurboQuantMSE:
         self.rotation = ortho_group.rvs(dim, random_state=rng)
         
         # Pre-compute optimal centroids for the Beta distribution
-        self.centroids, self.boundaries = self._compute_lloyd_max(bits)
+        # (compute_lloyd_max is the function in the next listing)
+        self.centroids, self.boundaries = compute_lloyd_max(dim, bits)
     
     def quantize(self, x: np.ndarray) -> tuple[np.ndarray, float]:
         """Compress a vector to b-bit indices + norm."""
@@ -120,37 +801,9 @@ class TurboQuantMSE:
         return x_hat * norm
 ```
 
-## Stage 1: Lloyd-Max Quantization
+</Deep>
 
-The rotation gives us coordinates with a known distribution — a bell curve. Now we need the best possible way to map those continuous values to $2^b$ discrete levels. This is the **Lloyd-Max quantizer** — the optimal scalar quantizer for a given probability distribution.
-
-### The intuition
-
-Consider 2-bit quantization: we get 4 discrete levels to represent the entire bell curve. Where should we place them?
-
-The naive approach is **uniform quantization**: space the levels evenly across the range. But think about where the values actually live. The bell curve peaks at zero — the vast majority of values cluster near the center. Very few values sit in the tails. Uniform quantization gives equal resolution to the crowded center and the empty tails. It's like putting the same number of bus stops in downtown Manhattan and rural Wyoming.
-
-**Lloyd-Max** does the obvious-in-hindsight thing: put more levels where more values live. It packs centroids densely near zero (where the bell curve peaks) and spaces them out in the tails (where values are rare). Each centroid is placed at the *average* of the values it represents, minimizing the squared distance to its assigned points. This is k-means in 1D, and it converges to the provably optimal quantizer for any given distribution.
-
-Since we know the exact distribution (the Beta distribution from the rotation step), we can pre-compute these optimal centroids once and reuse them forever.
-
-<div className="not-prose my-12">
-  <LloydMaxQuantizer />
-</div>
-
-Move the bit-width slider and watch the centroids rearrange. At 1 bit (2 levels), you get a crude positive/negative split. At 4 bits (16 levels), the centroids pack tightly around zero where most values live, giving fine resolution where it matters most.
-
-### How it works
-
-The Lloyd-Max algorithm alternates two steps until convergence:
-
-1. **Update boundaries:** Place each decision boundary at the midpoint between adjacent centroids: $t_i = \frac{c_i + c_{i+1}}{2}$
-
-2. **Update centroids:** Move each centroid to the conditional mean of the distribution within its region: $c_i = \frac{\int_{t_{i-1}}^{t_i} x \cdot f(x)\,dx}{\int_{t_{i-1}}^{t_i} f(x)\,dx}$
-
-This is essentially k-means in 1D, optimized for minimum MSE. The resulting quantizer is provably optimal for the given distribution and bit-width.
-
-### Implementation
+<Deep label="compute_lloyd_max: the levels for the Beta curve (35 lines)">
 
 ```python
 from scipy.stats import beta as beta_dist
@@ -196,131 +849,9 @@ def compute_lloyd_max(dim: int, bits: int, iterations: int = 50):
     return centroids, boundaries
 ```
 
-### Distortion guarantees
+</Deep>
 
-TurboQuant proves that this approach achieves MSE distortion:
-
-<div className="math-display">
-
-$$D_{\text{mse}} \leq \frac{\sqrt{3\pi}}{2} \cdot \left(\frac{1}{4}\right)^b \approx 2.72 \cdot 4^{-b}$$
-
-</div>
-
-The information-theoretic lower bound (Shannon source coding) is $D_{\text{lower}} = 4^{-b}$. So TurboQuant is within a factor of $\sqrt{3\pi}/2 \approx 2.72$ of the theoretical optimum at every bit-width. No quantizer can beat the Shannon bound — and TurboQuant nearly matches it.
-
-<div className="not-prose my-12">
-  <DistortionExplorer />
-</div>
-
-At 4 bits, the MSE is just **0.009** — meaning the average squared error per coordinate is less than 1%. At 3 bits, it's 0.03. This is why TurboQuant can compress to 3 bits without visible quality degradation.
-
-## Stage 2: QJL Error Correction
-
-Stage 1 achieves excellent MSE, but it has a subtle problem: the quantized inner products are **biased**. When we compute $\langle y, \hat{x} \rangle$ where $\hat{x}$ is the Stage 1 reconstruction, we get:
-
-<div className="math-display">
-
-$$\mathbb{E}[\langle y, \hat{x} \rangle] \neq \langle y, x \rangle$$
-
-</div>
-
-### Why bias matters more than error
-
-You might think: the MSE is tiny, who cares about bias? The issue is what happens *after* the inner product. Attention scores pass through softmax, which computes $e^{x}$. Softmax doesn't just amplify errors — it amplifies them **exponentially**.
-
-An analogy: imagine you're weighing packages on a slightly miscalibrated scale that always reads 0.1 kg too high. For a single measurement, 0.1 kg is nothing. But if you're computing compound interest on those measurements over 1,000 packages, the systematic error in one direction compounds into a large drift. A scale with random noise of 0.2 kg but zero bias would actually be better for the total, because random errors cancel out over many measurements.
-
-That's exactly what happens in attention. A biased quantizer makes the model systematically over-attend to certain positions and under-attend to others. Over a 32K-token context with thousands of key vectors, this systematic drift accumulates and degrades generation quality. An unbiased quantizer with slightly more variance is safer — the random errors average out across tokens.
-
-The visualization below shows this in action. The biased quantizer shifts attention weights away from the correct positions, and the problem gets worse as context length grows. The unbiased quantizer stays close to the true distribution:
-
-<div className="not-prose my-12">
-  <BiasAccumulation />
-</div>
-
-### The Johnson-Lindenstrauss trick
-
-The **Quantized Johnson-Lindenstrauss (QJL)** transform fixes the bias with a single additional bit per coordinate. The idea:
-
-1. Compute the Stage 1 residual: $r = x - \hat{x}_{\text{mse}}$ — this is the error that Stage 1 made
-2. Project through a random Gaussian matrix $S \in \mathbb{R}^{d \times d}$: $z = S \cdot r$ — this scrambles the error into a random basis
-3. Store only the **sign bits**: $\text{qjl} = \text{sign}(z) \in \{-1, +1\}^d$ — throw away the magnitudes, keep only "positive or negative"
-4. Also store $\|r\|_2$ (the residual norm — a single scalar, telling us how big the total error was)
-
-The intuition: the sign of a random projection tells you which *direction* the error points in. It's like asking 128 random people "was the error more to the left or the right?" — each answer is crude (just +1 or -1), but averaging 128 independent noisy estimates gives a surprisingly accurate correction. The random projection ensures these estimates are independent and unbiased.
-
-The dequantized residual correction is:
-
-<div className="math-display">
-
-$$\hat{x}_{\text{qjl}} = \sqrt{\frac{\pi}{2d}} \cdot \|r\|_2 \cdot S^T \cdot \text{qjl}$$
-
-</div>
-
-The magic: this estimator is **unbiased**. $\mathbb{E}[\langle y, \hat{x}_{\text{qjl}} \rangle] = \langle y, r \rangle$, which exactly cancels the bias from Stage 1. The combined estimator $\hat{x} = \hat{x}_{\text{mse}} + \hat{x}_{\text{qjl}}$ gives:
-
-<div className="math-display">
-
-$$\mathbb{E}[\langle y, \hat{x} \rangle] = \langle y, x \rangle$$
-
-</div>
-
-Zero bias. The cost? Just 1 bit per coordinate for the sign, plus one scalar for the residual norm.
-
-### Implementation
-
-```python
-class TurboQuantProd:
-    """Full TurboQuant with QJL error correction for unbiased inner products."""
-    
-    def __init__(self, dim: int, bits: int, seed: int = 42):
-        self.dim = dim
-        self.bits = bits
-        rng = np.random.RandomState(seed)
-        
-        # Stage 1: MSE quantizer with (b-1) bits
-        self.mse_quantizer = TurboQuantMSE(dim, bits - 1, seed)
-        
-        # Stage 2: Random projection matrix for QJL
-        self.S = rng.randn(dim, dim) / np.sqrt(dim)
-    
-    def quantize(self, x: np.ndarray):
-        """Two-stage quantization: (b-1)-bit MSE + 1-bit QJL."""
-        # Stage 1: MSE quantization
-        indices, norm = self.mse_quantizer.quantize(x)
-        x_hat_mse = self.mse_quantizer.dequantize(indices, norm)
-        
-        # Compute residual
-        residual = x - x_hat_mse
-        residual_norm = np.linalg.norm(residual)
-        
-        # Stage 2: QJL - project and keep only sign bits
-        projected = self.S @ residual
-        qjl_bits = np.sign(projected).astype(np.int8)
-        
-        return indices, norm, qjl_bits, residual_norm
-    
-    def dequantize(self, indices, norm, qjl_bits, residual_norm):
-        """Reconstruct with MSE + QJL correction."""
-        # Stage 1 reconstruction
-        x_hat_mse = self.mse_quantizer.dequantize(indices, norm)
-        
-        # Stage 2 correction
-        scale = np.sqrt(np.pi / (2 * self.dim)) * residual_norm
-        x_hat_qjl = scale * (self.S.T @ qjl_bits.astype(float))
-        
-        return x_hat_mse + x_hat_qjl
-```
-
-### A practical caveat
-
-The paper's QJL stage provides mathematically unbiased inner products — a clean theoretical result. However, community implementations have found that for KV cache compression specifically, the variance introduced by QJL can be amplified by softmax, sometimes degrading generation quality. In practice, many implementations dedicate all $b$ bits to the MSE stage and skip QJL, achieving better empirical results at the cost of slight bias.
-
-The lesson: unbiased doesn't always mean lower error. Softmax's exponential nonlinearity means low-variance biased estimators can outperform high-variance unbiased ones. The right choice depends on your context length and quality requirements.
-
-## Putting It All Together
-
-Here's the complete TurboQuant pipeline, end to end:
+<Deep label="The complete TurboQuant class (60 lines)">
 
 ```python
 import numpy as np
@@ -396,12 +927,16 @@ class TurboQuant:
         return x_hat * compressed["norm"]
 ```
 
-### Testing it
+</Deep>
+
+And a test. Run it with the sign bit, then with all 4 bits on rounding.
+
+<Deep label="Testing it on a random key (15 lines and its output)" open>
 
 ```python
 # Create quantizer for typical KV cache dimensions
 dim = 128  # head dimension
-bits = 4   # 4-bit quantization (8× compression vs FP32)
+bits = 4   # 4 bits a number (8× smaller than FP32, not counting the two lengths)
 
 tq = TurboQuant(dim=dim, bits=bits, use_qjl=True)
 
@@ -425,24 +960,39 @@ print(f"Compression:     {32 / bits}× vs FP32")
 ```
 
 ```
-MSE:             0.000847
-Cosine similarity: 0.999153
+MSE:             0.013490
+Cosine similarity: 0.979204
 Compression:     8.0× vs FP32
 ```
 
-At 4 bits per coordinate, we lose less than 0.1% of the information. The cosine similarity of 0.999 means the reconstructed vector is nearly identical to the original.
+With `use_qjl=False`, all 4 bits go to rounding and the same test prints an MSE of 0.002740 and a cosine similarity of 0.995048. As the paper notes, for reconstruction alone (and for inner products at higher bit-widths) plain rounding wins. The sign bit buys an average that is right, not a smaller error.
 
-## Using TurboQuant in Practice
+</Deep>
 
-### With HuggingFace Transformers
+<Choice
+  id="a7-cb"
+  role="callback"
+  skill="levels"
+  kind="apply"
+  prompt="The test above with use_qjl=False gives a smaller squared error than with use_qjl=True, at the same 4 bits. Why?"
+  choices={[
+    { label: "Without the sign bit there are 16 levels, not 8, so the error falls as in Act 4", correct: true },
+    { label: "Without the sign bit the rotation is skipped, and rotation only ever adds error", narrower: "Both runs rotate. What differs between them is what the fourth bit is spent on." },
+    { label: "The sign bit itself adds a little error of its own to every single number", narrower: "The sign bit is stored separately and adds the estimate of the leftover. How many levels does Stage 1 get in each run?" },
+  ]}
+>
 
-The simplest way to use TurboQuant today is through the community `turboquant` package:
+With the sign bit, rounding has 3 bits (8 levels); without it, 4 bits (16 levels). One more bit cuts the squared error by about 3.6 (Act 4), from 0.035 to 0.0095. The sign bit spends that bit on being right on average instead.
+
+</Choice>
+
+### Using it with a model
+
+<Deep label="A sketch of plugging a compressed cache into generation (the package name and class are illustrative)">
 
 ```bash
 pip install turboquant
 ```
-
-Three lines to compress your model's KV cache:
 
 ```python
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -464,78 +1014,201 @@ outputs = model.generate(
 print(tokenizer.decode(outputs[0]))
 ```
 
-### Practical tips
+</Deep>
 
-**Bit allocation matters.** Keys need more precision than values. Keys determine *where* the model attends (via $QK^T$), while values are *averaged* together (weighted by attention scores). A common sweet spot is 4-bit keys + 2-bit values, giving ~5× compression with working generation.
+### What the paper measured
 
-**Protect the residual window.** Keep the most recent 128-256 tokens in full FP16 precision and only compress older tokens. The model relies most heavily on recent context, so preserving it at full precision is cheap insurance.
+The paper is *TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate*, by Amir Zandieh, Majid Daliri, Majid Hadian and Vahab Mirrokni (Google Research, NYU and Google DeepMind). It appeared on arXiv in April 2025 and was accepted at ICLR 2026.
 
-**Layer-adaptive precision.** The first and last transformer layers are disproportionately important. Allocating an extra bit to these layers (e.g., 5-bit for first/last, 3-bit for the rest) improves output quality with minimal memory increase.
+These are the paper’s own numbers for Llama-3.1-8B-Instruct.
 
-## Benchmark Results
+<Figure
+  width="wide"
+  caption="Three results from the paper. Top left: LongBench average over six task groups. Top right: needle-in-a-haystack recall, with each method given a cache four times smaller than the full one. Bottom: the time to quantise a set of vectors, in seconds. The fractional bit counts come from giving a set of outlier channels more bits than the rest."
+>
+  <PaperResults />
+</Figure>
 
-TurboQuant was evaluated on Llama-3.1-8B-Instruct and Mistral-7B-Instruct across several long-context benchmarks:
+At 3.5 bits the paper’s LongBench average equals the full cache’s, and at 2.5 bits it is a little lower. A 5-bit KIVI configuration scores slightly higher than both, so the claim is not that this method wins on quality at every size, but that it reaches the full-precision score at about 3.5 bits, with no calibration and with almost no quantisation time.
 
-| Method | Bits | LongBench | Needle-in-Haystack | Overhead |
-|--------|------|-----------|-------------------|----------|
-| Full FP16 | 16 | 50.06 | 0.997 | — |
-| KIVI | 5 | 50.16 | 0.981 | Per-block scales |
-| PolarQuant | 3.9 | 49.78 | 0.995 | None |
-| **TurboQuant** | **3.5** | **50.06** | **0.997** | **None** |
-| **TurboQuant** | **2.5** | **49.44** | **0.993** | **None** |
+Two things to know about these results. They are the authors’ own runs. And other researchers have since questioned them. A technical note by Gao et al. (2026) says some of the paper’s runtime and recall results could not be reproduced from its released code, and that a method called RaBitQ does at least as well in most of the settings they tried. A note by Ben-Basat et al. (2026) points out that rotating and then applying Lloyd-Max levels is a special case of earlier schemes, DRIVE (2021) and EDEN (2022), and that EDEN scores higher in the tests they ran. The ideas in this post, the rotation, the bell-shaped levels and the sign-bit correction, stand. How much better they are than the alternatives is still being argued.
 
-At 3.5 bits, TurboQuant **matches full FP16 performance** on LongBench while using **4.5× less memory**. Even at the extreme 2.5-bit setting, degradation is minimal.
+### Where it came from
 
-On H100 GPUs, 4-bit TurboQuant achieves up to **8× speedup** on attention logit computation compared to unquantized 32-bit keys. The compressed cache is not just smaller — it's faster to compute with, because less data needs to move from HBM to compute cores.
+- **QJL** (Zandieh, Daliri and Han, 2024) is the sign-bit transform of Act 6, introduced for KV caches.
+- **PolarQuant** (Han, Kacham, Karbasi, Mirrokni and Zandieh, 2025) is a separate method that quantises in polar coordinates. It is a baseline in the TurboQuant paper, not the first stage of it.
+- **KIVI** (Liu et al., 2024) and **KVQuant** (Hooper et al., 2024) are earlier ways of quantising the KV cache.
 
-### Quantization speed
+### When not to use it
 
-Unlike Product Quantization or RabitQ, which require expensive offline indexing, TurboQuant quantizes vectors in **microseconds**:
+The paper tests a cache, and nearest-neighbour search over embeddings. Other cases are a matter of judgement, and what follows is back-of-envelope reasoning from what we built, not results from the paper.
 
-| Method | Indexing Time (d=1536) |
-|--------|----------------------|
-| TurboQuant | 0.002 seconds |
-| Product Quantization | 494 seconds |
-| RabitQ | 3,957 seconds |
+<Match
+  id="a7-match"
+  skill="pipeline"
+  prompt="Put each situation with the tool that fits it."
+  targets={[
+    { id: "tq", label: "TurboQuant is a good fit", note: "large stores of vectors, below 8 bits" },
+    { id: "other", label: "Something else fits better", note: "a simpler format, or a different job" },
+  ]}
+  items={[
+    { id: "long", label: "Serving 128,000-token chats of an 8B model, where the cache fills the GPU", target: "tq", narrower: "Is the cache a large share of the memory here? Act 1 gave its size." },
+    { id: "short", label: "Chats of a few hundred tokens, where the cache is tiny next to the weights", target: "other", narrower: "How much memory is there to save when the cache is a few megabytes?" },
+    { id: "train", label: "Storing the weights of a model while it is being trained", target: "other", narrower: "The method is for data that is written once and read a few times. Are weights written once?" },
+    { id: "fp8", label: "A cache that already fits with 8 bits a number, on hardware with built-in support for 8 bits", target: "other", narrower: "What does the method add over a format that already fits, and what does it cost?" },
+    { id: "search", label: "Storing a million embedding vectors for similarity search, with new vectors arriving all day", target: "tq", narrower: "The paper tests this too. Does each new vector need any training or preparation before it can be stored?" },
+  ]}
+/>
 
-This is what "online" and "data-oblivious" buys you. No preprocessing, no calibration dataset, no waiting. Each vector is quantized independently using the pre-computed rotation matrix and codebook.
+<Deep label="Rotation cost and the Hadamard alternative">
 
-## The Paper Landscape
+For the 128-number heads of the running example, the rotation is a 128 × 128 table: 16,384 numbers, 64 KB at 4 bytes each. It is stored once. For much longer vectors the table grows as the square of the length: at 4,096 numbers it has about 16.8 million entries, 64 MB at 4 bytes each, and applying it costs about $d^2$ multiplications. Both the TurboQuant paper and the EDEN line of work (see the Ben-Basat note above) mention that a randomised Hadamard transform can stand in for the full rotation, at a cost of about $d \log d$ steps and with no table to store.
 
-TurboQuant builds on and connects to several lines of research:
+</Deep>
 
-- **[QJL](https://arxiv.org/abs/2406.03482)** (Zandieh, Daliri, Han, 2024) — Introduced the 1-bit Quantized Johnson-Lindenstrauss transform for KV cache compression with zero overhead. The theoretical foundation for Stage 2.
+So, the question we started with. **Why does making a vector look random make it easier to compress?** Because a compressor needs to know what it will be given. A random rotation gives every key the same bell-curve shape, so one set of levels, made once, serves all of them and nothing per key has to be stored except two lengths. The price of snapping to those levels is a small error that leans, and a single sign bit per number takes the lean out.
 
-- **[PolarQuant](https://arxiv.org/abs/2502.02617)** (Han, Kacham, Karbasi, Mirrokni, Zandieh, AISTATS 2026) — Uses polar coordinate transformation for quantization. TurboQuant's random rotation approach is simpler and achieves better theoretical bounds.
+</Act>
 
-- **KIVI** (Liu et al., 2024) — Per-channel quantization with asymmetric key/value precision. Strong practical results but requires storing per-block statistics.
+## One more, for the curious
 
-- **KVQuant** (Hooper et al., 2024) — Sensitivity-aware KV cache quantization. Good empirical performance but requires calibration data.
+<Choice
+  id="edge-rotation"
+  role="edge"
+  kind="edge"
+  skill="rotation"
+  prompt="The rotation matrix for a 128-number head is 128 × 128. Does a model have to store one for every key it compresses?"
+  choices={[
+    { label: "Yes: each key needs its own random rotation, or the bell curve would not come out", narrower: "Does the bell curve depend on which rotation it was, or only on its being a random rotation?" },
+    { label: "No: the rotation is not stored, because it is recomputed from each key", narrower: "The rotation is random, not computed from the key. What has to be the same when a stored key is read back?" },
+    { label: "No: one rotation, made once from a seed, is shared by every key of that size, so it costs 64 KB in all", correct: true },
+  ]}
+>
 
-TurboQuant's key contribution is unifying the theoretical and practical: it proves optimality bounds while being simpler to implement than methods that require training or calibration.
+The rotation is drawn once (the paper’s Algorithm 1 generates it as a global parameter) and reused for every key and every query of that size. A stored key can be read back because the same rotation is applied in reverse. The random directions of the sign step are likewise a single table that all keys share.
 
-## When NOT to Use TurboQuant
+One consequence worth knowing: because the table is shared, each key’s sign-bit estimate is right on average over the choice of table, but keys that share a table share its luck. Act 5’s running-total figure draws fresh directions for every key so that the errors stay independent.
 
-TurboQuant isn't a silver bullet. Here's when other approaches are better:
+</Choice>
 
-**Short contexts (< 1K tokens).** The KV cache is tiny and not the bottleneck. The overhead of the rotation matrix multiply and centroid lookup costs more than it saves. At short contexts, the model weights dominate memory, not the cache.
+## Check yourself
 
-**When you have calibration data.** Methods like GPTQ and AWQ exploit the *specific* weight distribution of your model to achieve lower distortion at the same bit-width. TurboQuant's advantage is being data-oblivious — it works without calibration. If you can afford a calibration pass, calibration-aware methods will beat it for weight quantization.
+One question for each act, in mixed order, then two that need several acts at once, and last, how you would explain the idea to a colleague. They count towards your map.
 
-**When FP8 is good enough.** FP8 KV cache (8-bit) is simpler, has native hardware support on H100/GB200, and adds zero compute overhead. If your context length fits in memory with FP8, the added complexity of TurboQuant isn't worth it. TurboQuant shines when you need to go below 8 bits — the 3-4 bit regime where FP8 can't go.
+<CheckYourself>
+  <Choice
+    id="f-levels"
+    skill="levels"
+    prompt="Lloyd-Max levels for a bell curve are found by repeating two steps. Which two?"
+    choices={[
+      { label: "Double the number of levels, then keep the ones that sit closest to zero", narrower: "The number of levels stays the same throughout. What moves?" },
+      { label: "Send every value to its nearest level, then move each level to the average of its values", correct: true },
+      { label: "Round each value, then add the rounding error back on", narrower: "That is closer to the sign-bit step. Lloyd-Max only moves levels. What decides where a level goes?" },
+    ]}
+  />
+  <Choice
+    id="f-problem"
+    skill="problem"
+    prompt="A compressed key changes many of its 128 numbers. When is attention still fine?"
+    choices={[
+      { label: "Only if every number stays within 1% of its true value", narrower: "The model never reads the numbers one by one. What does it compute from them?" },
+      { label: "When its dot products with queries come out right, at least on average", correct: true },
+      { label: "When its length is unchanged", narrower: "A vector can keep its length and point somewhere else. What does attention use: the length, or the dot product?" },
+    ]}
+  />
+  <Choice
+    id="f-guarantee"
+    skill="guarantee"
+    prompt="At 2 bits the best levels give a squared error of 0.117 of the key’s squared length. About what should 3 bits give?"
+    choices={[
+      { label: "About 0.06, half as much", narrower: "One more bit doubles the number of levels and the error falls with the square of the gap. By what factor?" },
+      { label: "About 0.0015, a hundred times smaller", narrower: "Each extra bit cuts the error by a factor that climbs to 4. Is a factor of 100 close to that?" },
+      { label: "About 0.035, a bit over three times smaller", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-rotation"
+    skill="rotation"
+    prompt="Which is true of a random rotation of a key?"
+    choices={[
+      { label: "It spreads the key’s size over all its numbers and keeps its length and dot products", correct: true },
+      { label: "It keeps the key’s numbers exactly as they were but stores them in a new order", narrower: "Reordering the numbers would not change their sizes. What happens to a key with one huge number after the rotation?" },
+      { label: "It shrinks the key, which is what makes it easier to store", narrower: "Does the length of the key change under a rotation? Look at the dial in Act 2." },
+    ]}
+  />
+  <Choice
+    id="f-bias"
+    skill="bias"
+    prompt="Quantiser P leans 2% low on every score. Quantiser Q is off by a random ±10% on every score. You add up 100,000 scores. Which total is closer to the truth, about?"
+    choices={[
+      { label: "P’s: the lean is only 2%", narrower: "Add up 2% of each score, a hundred thousand times. Compare it with how far ±10% errors wander when they cancel." },
+      { label: "They are about equal, since both have errors of similar size, since neither is zero", narrower: "Compare how the two kinds of error grow with the count." },
+      { label: "Q’s: its errors cancel and P’s pile up", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-correction"
+    skill="correction"
+    prompt="What does the sign-bit step store for each number of the leftover?"
+    choices={[
+      { label: "Its sign, one bit, along with one number for the leftover’s length", correct: true },
+      { label: "Its size rounded to the nearest 16 levels", narrower: "That would be 4 bits. How many bits does the sign step use?" },
+      { label: "Nothing, because it recomputes the leftover from the rotation", narrower: "The leftover depends on the key. Could it be recomputed without the key?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-pipeline"
+    skill="pipeline"
+    prompt="A head has 64 numbers per key. Stage 1 uses 3 bits a number and the sign step 1 bit. Two 16-bit lengths are stored. How many bits does one key take?"
+    answer={320}
+    unit="bits"
+    label="Bits stored"
+    hints={{
+      "256": "That is 64 × 4 bits. Two more numbers are stored, each in 16 bits.",
+      "1024": "That is the key at 16 bits a number before compressing.",
+    }}
+    narrower="64 × 3 + 64 × 1 + 2 × 16."
+  />
+  <Choice
+    id="f-skip"
+    skills={["rotation", "levels", "guarantee"]}
+    prompt="Someone skips the rotation to save time and keeps everything else, with levels made for the bell curve. What is true about typical keys?"
+    choices={[
+      { label: "The error is the same as before, because the levels only depend on the bell curve itself", narrower: "The levels were made for a bell curve. Does a key that has not been rotated follow one? Look at the histograms in Act 2." },
+      { label: "The error on a spiky key can be far above the ceiling, since its numbers do not follow the bell", correct: true },
+      { label: "The error is smaller, because the bell curve levels are closer to the unrotated numbers", narrower: "The running key snapped with fixed levels lost about 45% of its squared length at 3 bits. Is that smaller than 3.5%?" },
+    ]}
+  >
 
-**Training weights and gradients.** Model weights must be stored at full precision during training — any approximation compounds over millions of gradient steps. TurboQuant is designed for ephemeral data (KV cache entries, embeddings for retrieval) that is written once and read a few times, not for parameters that are updated continuously.
+On the running key at 3 bits, the fixed levels without rotating lose about 45% of the squared length (the switch in Act 2), against about 3% after rotating. The guarantee of Act 4, a factor of at most 2.72 above the floor, is a statement about rotated vectors. Without the rotation it no longer holds, and no single set of levels fits every key.
 
-**The rotation matrix is $O(d^2)$.** For d_head=128, the rotation matrix is 128×128 = 16K floats (64KB). Trivial. But for high-dimensional embeddings (d=4096), it's 64M floats (256MB). At those dimensions, consider the Walsh-Hadamard transform instead — it achieves a similar decorrelation effect in $O(d \log d)$ time and $O(d)$ space.
+  </Choice>
+  <Choice
+    id="f-integrated"
+    skills={["bias", "correction", "pipeline"]}
+    multi
+    prompt="You must pick a quantiser for the keys of a long-context chat. Its errors will be added up across thousands of tokens by attention. Which two things should you look at?"
+    choices={[
+      { label: "Whether its scores lean one way on average", correct: true },
+      { label: "Whether it stores a scale for every block of numbers", narrower: "A scale is an overhead that eats into the savings, but it does not decide whether the scores come out right on average. Which property makes errors add up?" },
+      { label: "How much scatter each single score has", correct: true },
+      { label: "Whether the keys were rotated before the values were", narrower: "Keys and values are compressed by their own settings. Which properties of the scores decide what attention adds up?" },
+    ]}
+  >
 
-## What We Built
+A lean adds up with the number of scores, scatter with its square root, so both matter, and they trade against each other: the sign bit removes the first and increases the second.
 
-We started with a problem: KV caches consuming tens of gigabytes of GPU memory. We built a solution in three pieces:
-
-1. **Random rotation** — a linear algebra trick that transforms arbitrary distributions into a predictable bell curve, enabling a universal quantizer
-2. **Lloyd-Max quantization** — the information-theoretically optimal scalar quantizer, pre-computed once and reused forever  
-3. **QJL error correction** — a 1-bit sign-based estimator that eliminates bias in inner products
-
-Together, these compress 32-bit floating-point values to 3-4 bits with provably near-optimal distortion and zero systematic error. No training. No calibration. No overhead.
-
-The result: models that once needed 80GB GPUs for long-context inference can now run on consumer hardware. That's the kind of efficiency gain that changes who gets to use these models — and that matters.
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="rotation"
+    prompt="A colleague asks why rotating a vector at random makes it easier to compress. Which explanation would you give?"
+    choices={[
+      { label: "A rotation keeps a vector’s length and dot products but spreads its size evenly, so every vector’s numbers follow one known bell curve and one fixed set of levels fits them all.", correct: true },
+      { label: "A rotation removes the information that does not matter, so there is less left to store and what remains fits in fewer bits, with no loss that anyone could notice.", narrower: "Can the rotation be undone? What does that say about how much information is removed?" },
+      { label: "A rotation makes all the numbers of the vector come out equal, so it is enough to store a single number and the vector’s length, and nothing else.", narrower: "After rotating, the numbers follow a bell curve, with different values. Do they all come out equal?" },
+    ]}
+  />
+</CheckYourself>

@@ -1,280 +1,542 @@
 ---
 title: "Mixture of Experts - Scaling Without the Compute Tax"
 publishedAt: "2026-04-03"
-summary: "How Mixture of Experts lets language models have trillions of parameters while only using a fraction per token. From gating networks to Switch Transformers to Mixtral - with interactive visualizations and PyTorch code."
+summary: "Mixtral is called 8x7B, yet it has 46.7 billion parameters and each token uses only 12.9 billion. How can a model be big and cheap at once, and what is the catch? Route real tokens through a row of experts, watch a router collapse onto its favourites, and find out what you really save."
 image: "/blog/mixture-of-experts/cover.jpg"
 published: true
+layout: story
 ---
 
-There is a simple recipe for making language models better: **make them bigger**. More parameters, more data, more compute. GPT-2 had 1.5 billion parameters. GPT-3 had 175 billion. GPT-4 likely exceeded a trillion. Every generation, the numbers went up, and so did the capabilities.
+<p className="sb-lede">Mixtral is called “8x7B”.</p>
+
+Eight experts of seven billion parameters each would come to 56 billion. Mixtral has 46.7 billion, which is already less than its name says. And each token it reads uses only 12.9 billion of them.
+
+<Figure
+  caption="What the name suggests, what Mixtral holds, and what one token uses. Sizes from *Mixtral of Experts* (Jiang et al., 2024)."
+>
+  <NameVsNumbers />
+</Figure>
+
+So here is the question this post answers: **how can a model be big and cheap at the same time, and what is the catch?** The idea is called a *mixture of experts*. We will build it from one token’s point of view: who chooses what it uses, what goes wrong when the chooser is left alone, and where the savings stop.
+
+<Diagnostic>
+  <Choice
+    id="d1-dense"
+    skill="dense"
+    folds={["paying-for-everything"]}
+    prompt="In an ordinary language model, how much of the model does one token pass through?"
+    choices={[
+      { label: "About half: the parts that fit the token" },
+      { label: "All of it, for every token", correct: true },
+      { label: "It depends on the token: a comma uses less than a word" },
+    ]}
+  />
+  <Choice
+    id="d2-sparse"
+    skill="sparse"
+    folds={["using-part-of-it"]}
+    prompt="A layer has 8 experts and each token uses 2. Compared with running all 8, what happens to the arithmetic per token and to the memory needed to hold the model?"
+    choices={[
+      { label: "A quarter of the arithmetic, but the memory for all 8", correct: true },
+      { label: "A quarter of the arithmetic and a quarter of the memory" },
+      { label: "The same arithmetic, in a quarter of the memory" },
+    ]}
+  />
+  <Choice
+    id="d3-collapse"
+    skill="collapse"
+    folds={["favourites"]}
+    prompt="A router is trained with no extra rules. After a while it sends nearly every token to 2 of the 8 experts. Why does that feed on itself?"
+    choices={[
+      { label: "The other six are deleted once they fall behind" },
+      { label: "The router has a bug that always picks the first two experts" },
+      { label: "The chosen experts get the training and improve, so they get chosen more", correct: true },
+    ]}
+  />
+  <Choice
+    id="d4-designs"
+    skill="designs"
+    prompt="A dense model is turned into one with 8 experts in every layer. Which parts are copied 8 times?"
+    choices={[
+      { label: "Every layer, so the whole model is 8 times bigger" },
+      { label: "Only the feed-forward block in each layer", correct: true },
+      { label: "Only the attention in each layer" },
+    ]}
+  />
+</Diagnostic>
+
+<Act id="paying-for-everything" n={1} title="Paying for everything" skill="dense" recap="In an ordinary (dense) model every token passes through every parameter, so a model with N parameters costs about 2N operations per token, and about 6 × N × D operations to train on D tokens. Bigger means more expensive, for every token alike.">
+
+There is a simple recipe for a better language model: make it bigger. Kaplan et al. (2020) found that a model’s loss falls smoothly as its size, its data and its compute go up. So models grew. GPT-2 had 1.5 billion parameters. GPT-3 had 175 billion.
+
+Bigger has a price, and it is paid again for every token. In an ordinary model, which we will call **dense**, every token passes through every parameter. (A *token* is a word or a piece of one.) Each parameter is used once to multiply and once to add. Before you scroll on, work out what that comes to.
+
+<NumberAnswer
+  id="a1-ops"
+  skill="dense"
+  kind="predict"
+  prompt="A dense model has 175 billion parameters. Each one is used for one multiplication and one addition per token. About how many billions of operations does one token cost?"
+  answer={350}
+  tolerance={10}
+  label="Billions of operations"
+  hints={{
+    "175": "That counts each parameter once. Each one is used twice: once to multiply, once to add.",
+    "700": "That is four operations per parameter. It is two: one multiply and one add.",
+  }}
+  narrower="Each parameter is used for two operations. How many parameters are there?"
+>
+
+175 billion × 2 = 350 billion. The rule of thumb is about 2 × N operations per token for a model with N parameters. It is a back-of-envelope estimate: it leaves out the extra cost of attention over long texts.
+
+</NumberAnswer>
+
+Here is that rule, with a slider. Three tokens go in. Look at how much of the model each one uses.
+
+<Figure
+  width="wide"
+  caption="A dense model. Every token passes through every square. The training line follows the rule of about 6 × parameters × tokens (Kaplan et al., 2020), with GPT-3’s 300 billion training tokens (Brown et al., 2020) as the example."
+  invite="Drag the size"
+>
+  <DenseCost />
+</Figure>
+
+Double the parameters and both costs double. Training adds up the per-token work over every token in the training set, which gives about 6 × N × D operations for D tokens. For GPT-3 that is about 3 × 10<sup>23</sup> operations. A dense model with a trillion parameters would cost about six times as much again for every token it ever reads.
+
+And look at the three rows. The word *to*, the variable *x* and the number *42* each pass through all of it. Nothing about the token changes the bill.
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="dense"
+  claim="A comma is easy, so an ordinary model spends less on it than on a hard word."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "The model stops early once the token is clear, so it is only a little wrong", narrower: "An ordinary model has a fixed set of layers. Is there any step where it checks whether the token is clear and leaves?" },
+    { label: "Every token runs through every parameter, easy or hard, so the comma costs the same", correct: true },
+    { label: "Only the feed-forward part costs the same for every token; attention varies", narrower: "Attention also multiplies every token by the same matrices. Does the amount of arithmetic depend on what the token is?" },
+  ]}
+>
+
+An ordinary model has no way to say “this one is easy”. The same matrices multiply every token, so the same number of operations runs whether the token is a comma or the key word of a hard sentence.
+
+</Choice>
+
+<p className="sb-next">Does a comma really need the same machinery as a line of code?</p>
+
+</Act>
+
+<Act id="using-part-of-it" n={2} title="Using part of it" skill="sparse" recap="Conditional computation keeps many expert blocks but runs only a few per token. Parameters held grow with the number of experts, parameters used per token grow with how many run. So a model can hold many times more parameters with the same arithmetic per token. Memory still has to hold every expert.">
+
+Here is a sentence we will follow for the rest of the post: *Call f(x) to get 42*. It splits into eight tokens: *Call*, *f*, *(*, *x*, *)*, *to*, *get* and *42*. Some are prose, some are code, one is a number.
+
+Inside a Transformer block, attention lets tokens look at each other. Then comes the **feed-forward network**: a small network that treats each token on its own. (The [Attention](/blog/attention-is-all-you-need) post builds the block.) In Mistral 7B, the model Mixtral is built on, about four fifths of the parameters live in these feed-forward parts. Suppose we keep that part, but make 8 copies of it, each with its own weights, and let each token use only 2. Each copy is called an **expert**.
+
+<NumberAnswer
+  id="a2-ops"
+  skill="sparse"
+  kind="predict"
+  prompt="Each of the 8 experts is as big as the original feed-forward block, and a token uses 2 of them. Compared with the ordinary model, how many times more feed-forward arithmetic does one token need?"
+  answer={2}
+  unit="times"
+  label="Times the arithmetic"
+  hints={{
+    "8": "That is how many experts exist. Only the ones a token uses do any arithmetic.",
+    "16": "That multiplies 8 by 2. The arithmetic depends only on how many experts run for the token.",
+  }}
+  narrower="The arithmetic is the cost of the blocks that run. How many blocks run for one token, compared with the one block in the ordinary model?"
+>
+
+Two blocks run where an ordinary model runs one, so the feed-forward arithmetic per token is 2 times. But the model holds 8 blocks. Try it below.
+
+</NumberAnswer>
+
+<Figure
+  width="wide"
+  caption="One layer split into experts. Change how many experts there are and how many a token uses. Each square is a feed-forward block of 176 million parameters (Mixtral’s size in one layer). The routing is made up: the next act shows where it comes from."
+  invite="Drag the sliders, then click a token"
+  illustrative="Made-up routing for the running sentence."
+>
+  <SplitIntoExperts />
+</Figure>
+
+Two counters now say different things. **Held** is every parameter the model has: the number of experts times the size of one. **Used** is what one token touches: the number that run times the size of one. Add experts and *held* grows. Keep the number that run the same and *used* does not move. That is **conditional computation**: the model’s size and its per-token cost come apart.
+
+The idea is old. Jacobs et al. proposed “adaptive mixtures of local experts” in 1991, and Shazeer et al. (2017) scaled it up to layers with thousands of feed-forward experts and reported more than a thousand times the model capacity at a small loss in computational efficiency. Think of a hospital. It holds the knowledge of hundreds of specialists, but a patient sees two or three, chosen by a triage nurse at the door.
+
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="sparse"
+  claim="So a sparse model needs much less memory than a dense model of the same total size."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "The next token might need any expert, so all of them have to be loaded", correct: true },
+    { label: "Nothing: idle experts can stay on disk until they are needed", narrower: "Suppose the next token wants an expert that is on disk. How long can the whole model wait? And which experts will the token after that want?" },
+    { label: "It needs less memory only if the experts are small", narrower: "The claim compares models of the same *total* size. Does the size of each expert change how much has to be held in all?" },
+  ]}
+>
+
+The router picks experts one token at a time, and the next token could pick any of them. So every expert has to be ready. Sparse models save *arithmetic*, not memory. We will come back to that at the end.
+
+</Choice>
+
+<p className="sb-next">Something has to decide which experts a token gets. What does that chooser look like?</p>
+
+</Act>
+
+<Act id="the-router" n={3} title="The router" skill="router" recap="A router is a small linear layer that scores every expert for a token. Softmax turns the scores into probabilities, the top k are kept and the rest never run, the kept weights are divided by their total so they add to 1, and the output is the weighted sum of the chosen experts’ answers.">
+
+The chooser is a **router**: a tiny network that reads the token and gives each expert a score. Here is the whole sentence, routed. Every token gets a probability for each of the 8 experts, and only the top ones run.
+
+<NumberAnswer
+  id="a3-runs"
+  skill="router"
+  kind="predict"
+  prompt="8 tokens each pick their top 2 of 8 experts. Out of the 64 possible (token, expert) pairs, how many actually run?"
+  answer={16}
+  label="Pairs that run"
+  hints={{
+    "64": "That is every pair: what a dense model with all 8 experts would run. Here each token uses only 2.",
+    "8": "That is one per token. Each token uses 2.",
+  }}
+  narrower="Each of the 8 tokens runs 2 experts. How many runs is that in all?"
+>
+
+8 × 2 = 16 of 64. Now look at which experts do the work.
+
+</NumberAnswer>
+
+<Figure
+  width="wide"
+  caption="The router’s probabilities for each token (rows) and expert (columns), in percent. Green cells run; grey cells never do. The bars count how many tokens each expert runs. Click a token for its weights."
+  illustrative="Made-up router scores for the running sentence."
+  invite="Change k, add noise, click a token"
+>
+  <RouteTokens />
+</Figure>
+
+Some things to see. Every token has all 8 probabilities, but only *k* of them lead to any work. The load is uneven even in this small case: with k = 2, one expert runs four tokens and one runs none. Raise *k* and more cells light up. Add noise and near-misses change places. We will use both facts in a moment.
+
+Now one token, by hand. Take *x*, in the middle of the sentence. Its eight scores are made up, chosen so you can check the arithmetic.
+
+<Steps
+  figure={<RouterByHand />}
+  caption="The token *x* through a router: scores, probabilities, the top 2, their weights, and the mixed answer."
+  illustrative="Made-up scores and expert outputs, chosen so the arithmetic can be checked by hand."
+>
+<Step>
+
+**Scores.** The router multiplies *x*’s vector by a learned matrix with one row per expert. Out come 8 numbers, one for each expert. Higher means the router thinks that expert suits this token better.
 
-But this recipe has a problem. A fatal one.
+</Step>
+<Step>
 
-If you double the number of parameters in a dense model, you approximately **double the compute cost per token**. Every single token - from the word "the" to a complex multi-step reasoning chain - flows through *every single parameter*. A 175B-parameter model must execute 175 billion parameter operations for the word "the." That feels wasteful.
+**Probabilities.** Softmax turns the scores into probabilities: raise *e* to each score, divide by the total. (Attention does the same to its scores.) Now they add up to 1. *E5* has the most, 0.33. *E8* is next with 0.22.
 
-What if the model could *choose* which parameters to use, depending on the input? What if a trillion-parameter model could route different tokens through different subsets of its parameters, using only a fraction of them for each token?
+</Step>
+<Step>
 
-This is the central idea behind **Mixture of Experts (MoE)** - and it is one of the most important architectural innovations in modern AI.
+**Keep the top 2.** The other six never run for this token. Together, *E5* and *E8* hold only about half of the probability, so they cannot be used as weights yet: a mix should add up to 1.
 
-## The Scaling Dilemma
-
-Let's quantify the problem. Training compute scales roughly as:
-
-<div className="math-display">
-
-$$C \approx 6ND$$
-
-</div>
-
-where $C$ is total floating-point operations, $N$ is the number of parameters, and $D$ is the number of training tokens (Kaplan et al., 2020). Inference cost per token is proportional to $N$.
-
-For a **dense model**, every token activates every parameter. The relationship is linear and inescapable:
-
-| Model | Total Params | Active Params/Token | FLOPs/Token |
-|-------|-------------|--------------------:|------------:|
-| GPT-2 | 1.5B | 1.5B | ~3B |
-| GPT-3 | 175B | 175B | ~350B |
-| Dense 1T | 1T | 1T | ~2T |
-
-That last row is the wall. Training a 1-trillion-parameter dense model would require approximately $6 \times 10^{12} \times D$ FLOPs. At current hardware prices, this is economically impractical for most organizations. And at inference time, every user query would burn through a trillion operations per token.
-
-We need a way to decouple **model capacity** (total parameters = knowledge storage) from **compute cost** (active parameters per token).
-
-## The MoE Idea: Conditional Computation
-
-The insight dates back to 1991, when Jacobs et al. proposed the original Mixture of Experts paper. The idea is elegant:
-
-> Instead of one massive network that processes everything, use a **collection of smaller specialist networks** (experts) and a learned **gating function** that decides which experts to consult for each input.
-
-Think of it like a hospital. A hospital has hundreds of specialists - cardiologists, neurologists, dermatologists, radiologists. When a patient arrives, they don't see every doctor. A triage nurse (the *router*) examines the patient and directs them to the relevant specialists. The hospital has vast total expertise, but each patient only uses a small fraction of it.
-
-In neural network terms:
-
-- **Experts** = independent feed-forward networks (FFNs), each with their own parameters
-- **Router/Gate** = a small network that assigns each input token to the top-K experts
-- **Sparsity** = only K out of N experts activate per token (typically K=1 or K=2)
-
-<div className="not-prose my-8">
-  <DenseVsSparse />
-</div>
-
-### Dense vs Sparse: The Key Trade-off
-
-In a **dense model**, the feed-forward network (FFN) in each transformer layer has, say, $d_{\text{model}} \times d_{\text{ff}}$ parameters, and every token flows through all of them.
-
-In a **sparse MoE model**, we replace that single FFN with $N$ independent expert FFNs, but each token only activates $K$ of them:
-
-<div className="math-display">
-
-$$\text{Dense FLOPs per token} = 2 \cdot d_{\text{model}} \cdot d_{\text{ff}}$$
-
-</div>
-
-<div className="math-display">
-
-$$\text{MoE FLOPs per token} = K \cdot 2 \cdot d_{\text{model}} \cdot d_{\text{ff}}^{\text{expert}}$$
-
-</div>
-
-If each expert is the same size as the original dense FFN, the total parameters increase by $N\times$, but the compute only increases by $K\times$ (where $K \ll N$). If we shrink each expert to keep total compute constant, we get $N\times$ more parameters for **free** in terms of compute.
-
-This is the fundamental value proposition of MoE: **scale parameters independently of compute**.
-
-## Gating Networks: The Router
-
-The router is the brain of the MoE system. It receives a token representation $x \in \mathbb{R}^{d_{\text{model}}}$ and produces a probability distribution over all $N$ experts.
-
-### Softmax Gating
-
-The simplest gating mechanism is a learned linear projection followed by softmax:
-
-<div className="math-display">
-
-$$G(x) = \text{Softmax}(W_g \cdot x)$$
-
-</div>
-
-where $W_g \in \mathbb{R}^{N \times d_{\text{model}}}$ is the gating weight matrix. This produces a vector $G(x) \in \mathbb{R}^N$ where each entry represents the probability of routing to that expert.
-
-### Top-K Routing
-
-We don't use all experts. Instead, we select the top-K experts by gating probability and zero out the rest:
-
-<div className="math-display">
-
-$$G_{\text{sparse}}(x) = \text{TopK}\big(\text{Softmax}(W_g \cdot x),\; K\big)$$
-
-</div>
-
-The final MoE output for a single token is:
-
-<div className="math-display">
-
-$$y = \sum_{i \in \text{TopK}} G_{\text{sparse}}(x)_i \cdot E_i(x)$$
-
-</div>
-
-where $E_i(x)$ is the output of expert $i$ applied to input $x$. The gating weights $G_{\text{sparse}}(x)_i$ serve as the mixing coefficients - they determine how much each selected expert contributes to the final output.
-
-<div className="not-prose my-8">
-  <RouterVisualization />
-</div>
-
-### Noisy Top-K Gating (Shazeer et al., 2017)
-
-A critical improvement from the landmark 2017 paper "Outrageously Large Neural Networks" was adding **noise** to the gating logits before the softmax. This encourages exploration during training and prevents the router from collapsing to always select the same experts:
-
-<div className="math-display">
-
-$$H(x) = W_g \cdot x + \epsilon \cdot \text{Softplus}(W_{\text{noise}} \cdot x)$$
-
-</div>
-
-<div className="math-display">
-
-$$G(x) = \text{TopK}\big(\text{Softmax}(H(x)),\; K\big)$$
-
-</div>
-
-where $\epsilon \sim \mathcal{N}(0, 1)$ is standard Gaussian noise and $W_{\text{noise}}$ is a learned noise scale. The noise injection is only applied during training, not inference.
-
-### Why Top-K and Not Full Softmax?
-
-Using the full softmax distribution (all experts weighted) would make the model **dense** again - every expert would process every token, just with different weights. The sparsity comes precisely from the hard Top-K selection, which zeros out $N - K$ experts entirely.
-
-This raises a subtle question: **can you backpropagate through a hard Top-K selection?** Yes - the gradients flow through the selected experts normally (their gating weights are differentiable through the softmax), and the non-selected experts receive zero gradient for that token. Over many tokens in a batch, each expert sees enough gradient signal to learn.
-
-## The Load Balancing Problem
-
-Here is where MoE gets interesting - and difficult. Left to its own devices, the router will **collapse**. It will learn to send almost all tokens to one or two experts, leaving the rest idle. This is called **expert collapse**, and it is the central challenge of training MoE models.
-
-### Why Does Collapse Happen?
-
-It's a positive feedback loop. Early in training, one expert might be slightly better than the others by random chance. The router sends more tokens to it. With more tokens, it gets more gradient updates and improves faster. The router notices it's even better now and sends even more tokens. Within a few thousand steps, a single expert handles 90%+ of all tokens, and the rest are essentially dead parameters.
-
-### The Load Balancing Loss
-
-The fix is an auxiliary loss that penalizes uneven routing. The most common formulation (from Shazeer et al., 2017, refined in Switch Transformer) is:
-
-<div className="math-display">
-
-$$\mathcal{L}_{\text{aux}} = \alpha \cdot N \cdot \sum_{i=1}^{N} f_i \cdot P_i$$
-
-</div>
-
-where:
-- $N$ = number of experts
-- $f_i$ = fraction of tokens actually routed to expert $i$ in the batch
-- $P_i$ = average router probability assigned to expert $i$ across the batch
-- $\alpha$ = a small coefficient (typically $10^{-2}$ to $10^{-1}$)
-
-This loss is minimized when $f_i = P_i = \frac{1}{N}$ for all experts (perfect balance). The intuition: if an expert is receiving too many tokens ($f_i$ high) and the router is assigning it high probability ($P_i$ high), the product $f_i \cdot P_i$ is large, and the loss pushes back.
-
-<div className="not-prose my-8">
-  <ExpertCapacity />
-</div>
-
-### Expert Capacity and Token Dropping
-
-Even with the balancing loss, imbalances still occur. To handle this at the implementation level, each expert has a **capacity factor** $C$ that limits how many tokens it can process:
-
-<div className="math-display">
-
-$$\text{Expert Capacity} = C \cdot \frac{\text{tokens in batch}}{N}$$
-
-</div>
-
-where $C$ is typically 1.0 to 1.5. If more tokens are routed to an expert than its capacity allows, the overflow tokens are **dropped** - they skip the MoE layer entirely and pass through via the residual connection.
-
-This sounds alarming, but in practice it works because:
-1. The load balancing loss keeps drops rare
-2. Dropped tokens still have the residual connection (the MoE layer is additive)
-3. The capacity factor $C > 1$ provides headroom
-
-## The Expert Networks
-
-Each expert is typically a standard feed-forward network (FFN), identical in architecture to the FFN in a normal transformer layer:
-
-<div className="math-display">
-
-$$E_i(x) = W_2^{(i)} \cdot \sigma(W_1^{(i)} \cdot x)$$
-
-</div>
-
-where $W_1^{(i)} \in \mathbb{R}^{d_{\text{ff}} \times d_{\text{model}}}$, $W_2^{(i)} \in \mathbb{R}^{d_{\text{model}} \times d_{\text{ff}}}$, and $\sigma$ is a non-linearity (ReLU, GELU, or SwiGLU in modern architectures).
-
-### Shared vs. Independent Experts
-
-Some architectures include a **shared expert** that processes every token, combined with specialized sparse experts:
-
-<div className="math-display">
-
-$$y = E_{\text{shared}}(x) + \sum_{i \in \text{TopK}} G(x)_i \cdot E_i(x)$$
-
-</div>
-
-The shared expert captures common patterns (basic syntax, frequent collocations), while the sparse experts specialize. DeepSeek-MoE (2024) uses this approach with 2 shared experts and 64 routed experts, arguing it reduces redundancy among the routed experts.
-
-### What Do Experts Specialize In?
-
-This is a fascinating research question. Analysis of trained MoE models reveals that experts develop distinct specializations, though not always in ways humans would predict:
-
-- **Linguistic domains**: Some experts handle punctuation and formatting; others handle content words
-- **Positional patterns**: Certain experts preferentially activate for tokens at specific sequence positions
-- **Semantic categories**: In multilingual models, experts sometimes specialize by language
-- **Frequency-based**: Common tokens tend to route to a small set of "generalist" experts, while rare tokens activate different specialists
-
-However, the specialization is **soft** - experts have overlapping capabilities, and the routing is statistical rather than categorical.
-
-## The Switch Transformer: Simplified Routing
-
-In 2021, Fedus et al. published the **Switch Transformer**, which made a bold simplification: **use Top-1 routing instead of Top-2**.
-
-### Why Top-1 Works
-
-This was counterintuitive. Surely using two experts per token gives more capacity? But Switch Transformer showed three advantages of Top-1:
-
-**1. Halved compute per token.** With $K=1$, each token only runs through one expert FFN instead of two. This doubles the number of experts you can afford for the same compute budget.
-
-**2. Simpler routing.** No need to compute weighted combinations of multiple expert outputs. The output is simply $G(x)_{i^*} \cdot E_{i^*}(x)$ where $i^* = \arg\max_i G(x)_i$.
-
-**3. Reduced communication.** In distributed settings, each token only needs to be sent to one device (where its chosen expert resides) instead of two.
-
-### Switch Transformer Architecture
-
-The Switch Transformer replaces the FFN in every other transformer layer with a Switch layer:
-
-```
-Standard Transformer Layer:
-  x → LayerNorm → Multi-Head Attention → + → LayerNorm → FFN → +
-       (residual connection)                    (residual connection)
-
-Switch Transformer Layer:
-  x → LayerNorm → Multi-Head Attention → + → LayerNorm → Switch(MoE) → +
-       (residual connection)                    (residual connection)
-```
-
-The attention mechanism is **completely unchanged**. MoE only modifies the FFN component. This is a crucial design point: the attention layers remain dense because every token potentially needs to attend to every other token, but the FFN computation (which processes each token independently) can be safely sparsified.
-
-### Scaling Results
-
-The Switch Transformer demonstrated remarkable scaling properties:
-
-| Model | Expert Count | Total Params | Active Params | Speedup vs Dense |
-|-------|:-----------:|:------------:|:-------------:|:----------------:|
-| Switch-Base | 128 | 7.4B | 223M | 7x |
-| Switch-Large | 128 | 26B | 783M | 7x |
-| Switch-XXL | 128 | 395B | 3.1B | 4x |
-
-The "speedup" here means: to reach the same loss as a dense model, the Switch Transformer needs that factor fewer training steps. A Switch-Base model with 7.4 billion total parameters reaches the same quality as a dense model in **one-seventh the training time**, despite only using 223 million parameters per token.
-
-<div className="not-prose my-8">
-  <MoEArchitecture />
-</div>
-
-### Selective Precision
-
-One practical contribution of Switch Transformer was showing that MoE layers are more sensitive to numerical precision than dense layers. The paper found that casting the router computation to **float32** (while keeping expert computation in bfloat16) stabilized training significantly. This selective precision approach has become standard practice.
+<NumberAnswer
+  id="a3-renorm"
+  skill="router"
+  kind="try"
+  prompt="The two kept probabilities are about 0.33 and 0.22. Divide each by their total. What is the weight of *E5*?"
+  answer={0.6}
+  tolerance={0.03}
+  label="Weight of E5"
+  hints={{
+    "0.33": "That is its probability before dividing. Add the two kept probabilities first, then divide 0.33 by that total.",
+    "0.55": "That is the total of the two. Divide *E5*’s 0.33 by it.",
+    "0.4": "That is the weight of *E8*. *E5* has the larger probability.",
+  }}
+  narrower="Add 0.33 and 0.22 to get their total. Then divide 0.33 by it."
+>
+
+0.33 ÷ 0.55 = 0.6. *E8* gets 0.4. Mixtral gets the same weights by applying the softmax to the two kept scores alone (Jiang et al., 2024): the results are identical.
+
+</NumberAnswer>
+
+</Step>
+<Step>
+
+**Renormalise.** Divide each kept probability by their total, so the two weights add up to 1: about 0.60 for *E5* and 0.40 for *E8*. Each chosen expert now gets a say in proportion to how much the router liked it.
+
+<NumberAnswer
+  id="a3-mix"
+  skill="router"
+  kind="try"
+  prompt="*E5* returns [5, 0, 10] and *E8* returns [0, 5, 5]. With weights 0.6 and 0.4, what is the third number of the mixed answer?"
+  answer={8}
+  tolerance={0.2}
+  label="Third number"
+  hints={{
+    "15": "That adds 10 and 5 with no weights. Multiply each by its weight first.",
+    "7.5": "That is the plain average of 10 and 5. The weights are 0.6 and 0.4, not equal.",
+  }}
+  narrower="Multiply *E5*’s third number by 0.6 and *E8*’s third number by 0.4, then add."
+>
+
+0.6 × 10 + 0.4 × 5 = 6 + 2 = 8.
+
+</NumberAnswer>
+
+</Step>
+<Step>
+
+**Combine.** Each expert returns a vector of the same length as the token. Multiply each by its weight and add: 0.6 × [5, 0, 10] + 0.4 × [0, 5, 5] = [3, 2, 8]. That is the layer’s output for *x*. The other six experts did no work at all.
+
+</Step>
+</Steps>
+
+That is the whole mechanism. In symbols, for a token vector *x* and a router matrix *W*, the layer’s output is a weighted sum over the chosen experts:
+
+<Deep label="The router and the layer in maths" kind="maths">
+
+$$
+G(x) = \text{Softmax}\big(\text{TopK}(W_g x)\big), \qquad y = \sum_{i} G(x)_i \, E_i(x)
+$$
+
+$\text{TopK}$ keeps the $k$ largest scores and sets the rest to $-\infty$, so their softmax weight is exactly 0. This is the form Mixtral uses (Jiang et al., 2024). Shazeer et al. (2017) add noise to the scores before choosing:
+
+$$
+H(x)_i = (W_g x)_i + \epsilon_i \cdot \text{Softplus}\big((W_{\text{noise}}\, x)_i\big), \qquad \epsilon_i \sim \mathcal{N}(0, 1)
+$$
+
+</Deep>
+
+<Choice
+  id="a3-topk"
+  kind="explain"
+  skill="router"
+  prompt="Why keep only the top 2, instead of mixing all 8 experts with their (small) weights?"
+  choices={[
+    { label: "The small weights would add up to more than 1", narrower: "After softmax all 8 weights add up to exactly 1. Think about what it costs to run an expert whose weight is 0.02." },
+    { label: "Experts with small weights give wrong answers", narrower: "It is not that they are wrong. A weight of 0.02 barely changes the mix. What would it still cost to run that expert?" },
+    { label: "Every expert would run for every token, so nothing is saved", correct: true },
+  ]}
+>
+
+A weight of 0.02 still means the expert has to run. Mixing all 8 would make the model dense again: all the parameters held, all of them used. The saving comes from the hard cut at *k*.
+
+</Choice>
+
+Two more details. First, can the router learn, if it makes a hard choice? Yes. The weights that multiply the chosen experts’ outputs come from a softmax, so the gradient reaches the router through them, and the experts that ran get their own gradient. The ones that did not run get none for that token. Shazeer et al. (2017) had guessed that routing to at least two experts was needed for the router to learn at all. The Switch Transformer, in Act 5, showed that one is enough.
+
+Second, the noise slider in the figure. Shazeer et al. added random noise to the scores before choosing, to give experts that just missed the cut an occasional chance. Notice who it helps: not the experts far behind, only the ones close to the line.
+
+<p className="sb-next">Now let the router train, and see where the tokens go.</p>
+
+</Act>
+
+<Act id="favourites" n={4} title="Favourites" skill="collapse" recap="Left alone, a router collapses: an expert that starts slightly better gets more tokens, improves faster, and is chosen still more, until two or three experts do nearly all the work. A balancing loss, α × N × Σ f·P, penalises uneven use. Too much makes routing ignore the token. Capacity limits give each expert a fixed number of seats, and tokens that do not get one skip the layer.">
+
+Picture a router at the start of training. Its scores are almost random. One expert is, by chance, slightly better than the rest, so it gets slightly more tokens. With more tokens it trains more. It gets better. The router notices and sends it still more. Here is a toy version of that loop, with 64 tokens per step and the top 2 experts chosen for each.
+
+<Estimate
+  id="a4-share"
+  skill="collapse"
+  prompt="The router trains for 1,000 steps with nothing to keep the load even. What share of all the work do the two busiest experts handle at the end? A fair share for two of eight would be 25%."
+  min={0}
+  max={1}
+  step={0.01}
+  initial={0.25}
+  answer={0.93}
+  tolerance={0.07}
+  format="percent"
+  bar
+  valueLabel="Share handled by the two busiest experts"
+  minLabel="a fair share"
+  maxLabel="all of it"
+  tooLow="An expert that gets more tokens gets better at them, and the router rewards that. Does a loop like that settle at a fair share, or does it keep running away?"
+>
+
+About 93% in this toy. The loop has no brake: better experts get chosen more, so they improve more. Real routers have more ways to wander, but this positive feedback is the reason for the problem’s name, **expert collapse**. The other six experts are parameters that are paid for and hardly used.
+
+</Estimate>
+
+<Figure
+  width="wide"
+  caption="A toy run of 1,000 training steps. Each row is an expert; darker means a bigger share of each batch. Drag the balancing strength. The grid below shows where each type of token went at the end."
+  illustrative="A toy model with made-up dynamics (experts get better with practice, the router rewards them), not a trained network."
+  invite="Drag the balancing strength"
+>
+  <CollapseSim hideUntil="a4-share" />
+</Figure>
+
+The fix is a term added to the training loss that punishes uneven use. Fedus et al. (2021) use the simplest one. For each batch and each expert, let *f* be the fraction of tokens sent to that expert, and *P* the average router probability it received. Multiply the two for each expert and add them up over all *N* experts. The extra loss is α × N × Σ *f* × *P*. They set α to 0.01.
+
+<Figure
+  caption="The balancing loss at its two extremes, with 8 experts. Bars show the share of tokens (and of probability) each expert gets. Even routing gives 1. Try the blank below."
+  illustrative="Two hand-picked cases, with f and P equal for each expert."
+>
+  <BalanceLoss hideUntil="a4-loss" />
+</Figure>
+
+<NumberAnswer
+  id="a4-loss"
+  skill="collapse"
+  kind="apply"
+  prompt="Fill the blank: with 8 experts and every token sent to one of them (which has probability 1), what is N × Σ f·P?"
+  answer={8}
+  label="N × Σ f·P"
+  hints={{
+    "1": "That is the even case. Here the sum is one term, 1 × 1, and you then multiply by N.",
+    "64": "The sum has one term, 1 × 1 = 1. Multiply it by N = 8, not 8 × 8.",
+  }}
+  narrower="Only one expert has a nonzero *f* and *P*. Its term is 1 × 1. What do you get when you multiply that sum by N = 8?"
+>
+
+The sum is 1 × 1 = 1 and N = 8, so the loss is 8α: eight times the best case. The loss is smallest, at α, when the load is even, and it pushes on any expert that gets both a big share of the tokens and a big share of the probability. Fedus et al. simplified an earlier design by Shazeer et al. (2017), which used two separate balancing losses.
+
+</NumberAnswer>
+
+Now turn the strength up in the figure. Around “about right” the shares even out and each type of token still has its own favourites. Far past that, the shares are perfectly even, but the four rows of the grid look the same. The router has stopped telling token types apart.
+
+<Choice
+  id="a4-flaw"
+  kind="flaw"
+  skill="collapse"
+  claim="Perfectly equal load is the goal, so the stronger the balancing, the better."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: equal load means every expert is pulling its weight", narrower: "Look at the setting “far too strong” in the figure. The load is perfectly even there. Can you tell, from an expert’s number, which kind of token it handles?" },
+    { label: "Equal load is impossible to reach, because tokens are not equal", narrower: "At the stronger settings the shares were nearly perfect. So it is reachable. The question is whether it is the right aim." },
+    { label: "Too much balancing makes routing ignore the token, and the experts stop specialising", correct: true },
+  ]}
+>
+
+Balance is easy to get by ignoring the token. The aim is even load while routing still follows what the token is. That is why the coefficient is small (0.01 in the Switch paper, enough to balance the load without overwhelming the main objective), and why it is tuned.
+
+</Choice>
+
+Even with a good balancing loss, a single batch can land unevenly. The hardware also wants fixed shapes: every expert must be given the same number of slots. So each expert gets a fixed number of **seats**: (tokens in the batch ÷ number of experts) × a **capacity factor**. Tokens that arrive when an expert’s seats are full are **dropped**. Dropped does not mean lost: the layer is skipped for that token, and its vector is carried on to the next layer by the shortcut (Fedus et al., 2021).
+
+<Figure
+  width="wide"
+  caption="32 tokens go to 8 experts, one each. Every expert has a fixed number of seats. Tokens without a seat are dropped. Routing comes from the toy run above, at the balancing strength you pick."
+  illustrative="The shares come from the toy run; the tokens are not real."
+  invite="Drag both sliders"
+>
+  <SeatsPerExpert />
+</Figure>
+
+A capacity factor of 1.0 gives every expert exactly its fair share of seats, so any imbalance drops tokens. A higher factor adds spare seats, which are paid for whether they are used or not. In the Switch paper, with a balancing loss, typically fewer than 1% of tokens were dropped (Fedus et al., 2021). Without it, the figure shows why that matters: most tokens go nowhere.
+
+<Choice
+  id="a4-noise"
+  role="callback"
+  skill="router"
+  kind="apply"
+  prompt="Back to the router. The token *get* has scores 1.4, 1.3, 1.2 and 1.0 for E1, E8, E4 and E5. Every other expert scores 0.6 or less. With noise added before choosing the top 2, which experts are most likely to be pulled in?"
+  choices={[
+    { label: "E3 and E6, because they have the lowest scores and so the most to gain", narrower: "Noise of size 1 moves a score by about 1. How likely is it that a score of −0.4 jumps over one of 1.4?" },
+    { label: "E4 and E5, the runners-up just behind the top two", correct: true },
+    { label: "None: the top 2 stay E1 and E8 whatever the noise", narrower: "E8 has 1.3 and E4 has 1.2. Could a small random nudge put E4 above E8?" },
+  ]}
+>
+
+Noise only changes the outcome where scores are close. The runners-up, 0.1 or 0.3 behind the line, swap in often. Experts far below almost never do. So noise spreads tokens among experts that were near the top anyway, which is what a router needs if it is to keep trying its near-favourites.
+
+</Choice>
+
+<p className="sb-next">Two experts per token, or one? The next design made a surprising simplification.</p>
+
+</Act>
+
+<Act id="one-expert-per-token" n={5} title="One expert per token" skill="switch" recap="The Switch Transformer routes each token to a single expert. That halves the router’s work and each expert’s batch, and simplifies communication, at no loss in quality. Only the feed-forward part is split. With the same arithmetic per token as a dense model, it holds many times more parameters and trains several times faster.">
+
+In 2021 Fedus et al. published the **Switch Transformer**. Until then, Shazeer et al. had guessed that a token needed at least two experts, so that the router could compare them and learn. The Switch paper used one. Each token goes to a single expert, picked by a plain argmax. Here is the question that raises.
+
+<Choice
+  id="a5-predict"
+  kind="predict"
+  skill="switch"
+  prompt="Switch gives each token one expert where the older design gave it two. At the smallest capacity factor (1.0), and after the same number of training steps, how does it do against top-2?"
+  choices={[
+    { label: "Worse quality but faster: it gave up an expert", narrower: "Compare the quality of the two designs at capacity 1.0 in the figure below. Did giving up the second expert cost quality there?" },
+    { label: "Better quality and faster", correct: true },
+    { label: "About the same on both: one expert is as good as two", narrower: "Running one expert instead of two is less arithmetic per token. Would you expect the speed to be exactly the same?" },
+  ]}
+>
+
+Better on both, in the paper’s head-to-head (Fedus et al., 2021, Table 1). At a capacity factor of 1.0, Switch scored −1.561 to top-2’s −1.572 (higher is better) and ran at 1,000 examples a second to 860. At the largest capacity factor, 2.0, top-2 edges ahead on quality, −1.547 to −1.554, but Switch is still faster. Try the switch in the figure.
+
+</Choice>
+
+<Figure
+  caption="Top-2 against top-1 at the same number of training steps, from Table 1 of Fedus et al. (2021): 128 experts, an expert layer at every other feed-forward layer, trained for 100,000 steps. Quality is negative log perplexity, so higher is better."
+  invite="Try the three capacity factors"
+>
+  <SwitchVsTop2 />
+</Figure>
+
+The paper gives three reasons. The router has less to compute. The batch each expert has to handle can be at least halved. And the implementation is simpler and the communication cheaper, which Act 6 will make concrete.
+
+Now where does the split happen? Here is one block of the model, before and after. Watch what stays the same.
+
+<Steps
+  figure={<SwitchLayer />}
+  caption="One block of a Switch model, with the token *x* from Act 3."
+  illustrative="The probability 0.33 comes from the made-up scores of Act 3."
+>
+<Step>
+
+**An ordinary block.** Attention, then a feed-forward block, each followed by a shortcut and a rescaling. Every token uses both.
+
+</Step>
+<Step>
+
+**Split the feed-forward part.** It becomes a router and 8 experts, each as large as the old block. Attention is untouched. Attention is where tokens look at one another, and every token needs that. The feed-forward part treats each token on its own, so it can be split without cutting any of those links. In the paper’s experiments, a layer like this replaced every other feed-forward block.
+
+</Step>
+<Step>
+
+**Route.** The router scores the eight experts for *x* and picks the largest: *E5*. Only *E5* runs. Its output is multiplied by the router’s probability for it, 0.33, which is also how the router receives a learning signal.
+
+</Step>
+<Step>
+
+**The bill.** The arithmetic for *x* is one feed-forward block, exactly what the ordinary model does. The weights held are eight blocks. The model is eight times bigger in the feed-forward part and costs the same per token.
+
+</Step>
+</Steps>
+
+That is the trick in one line: same arithmetic per token, many more parameters. The paper builds pairs of models with matching arithmetic and compares them.
+
+<Figure
+  caption="Sparse models and the dense models with the same arithmetic per sequence. Table 9 of Fedus et al. (2021). Green rows are Switch models."
+>
+  <SameWork />
+</Figure>
+
+Switch-Base, with 7 billion parameters, does the same work per token as T5-Base with 0.2 billion. A 64-expert Switch-Base reached T5-Base’s quality in one seventh of the time. A Switch-XXL of 395 billion parameters was matched to the 11-billion T5-XXL. And the paper’s trillion-parameter model, Switch-C (1.6 trillion parameters, 2,048 experts), reached a fixed quality four times faster than T5-XXL at the same compute budget.
+
+<Choice
+  id="a5-sure"
+  kind="sure"
+  skill="switch"
+  claim="If each token uses one expert instead of two, the model holds half as many parameters."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: one expert instead of two means half the feed-forward parameters", narrower: "Count the experts in the figure: how many exist, and how many run for one token? Which of the two does *k* change?" },
+    { label: "Parameters held depend on how many experts exist, not on how many a token uses", correct: true },
+    { label: "It holds twice as many, because the router needs a bigger matrix to pick one", narrower: "The router is a small matrix with one row per expert. Does it get bigger when *k* goes from 2 to 1?" },
+  ]}
+>
+
+*k* only says how many experts run. How many exist is a separate choice, and Switch models usually have many (128 in the paper’s comparisons). The parameters held did not change when *k* went from 2 to 1. What changed is the work.
+
+</Choice>
+
+One practical finding from the paper, in two sentences. Large sparse models were unstable in low-precision bfloat16. Casting only the router’s input to float32 inside the router, and casting back to bfloat16 for the experts, made training stable at nearly the speed of bfloat16.
+
+<Figure caption="The same 32-expert model trained three ways, early in training. Quality is negative log perplexity, so higher is better. Table 2 of Fedus et al. (2021).">
+  <PrecisionTable />
+</Figure>
+
+<Deep label="Selective precision for the router (pseudocode)">
 
 ```python
 # Pseudocode for selective precision in Switch routing
@@ -292,33 +554,71 @@ def switch_route(x, gate_weights):
     return top1_idx, top1_weight.to(x.dtype)
 ```
 
-## GShard and Expert Parallelism
+</Deep>
 
-When you have 128 or more experts, they don't fit on a single GPU. This introduces a new parallelism dimension: **expert parallelism**.
+<p className="sb-next">Eight experts fit on one chip. Hundreds do not. What happens to a token whose expert lives on another machine?</p>
 
-### The Parallelism Landscape
+</Act>
 
-Modern large model training uses multiple types of parallelism simultaneously:
+<Act id="tokens-that-travel" n={6} title="Tokens that travel" skill="travel" recap="With expert parallelism each device holds some experts. The router decides at runtime where each token must go, so tokens are sent to the devices holding their experts (all-to-all), computed, and sent back. A layer finishes when its slowest device does, so an overloaded expert makes an overloaded machine while the rest wait.">
 
-**Data Parallelism (DP):** Replicate the entire model across devices, split the data batch. Each device processes a different subset of tokens. Gradients are synchronized via all-reduce.
+A model with 128 experts, or 2,048 of them, does not fit on one chip. The experts are spread over many devices. Say 8 experts live on 4 devices, two each.
 
-**Tensor Parallelism (TP):** Split individual weight matrices across devices. Each device holds a slice of every layer. Requires communication within each layer's forward pass.
+<Choice
+  id="a6-where"
+  kind="predict"
+  skill="travel"
+  prompt="A token sits on device 1. Its router picks an expert that lives on device 3. What has to happen before that expert can process it?"
+  choices={[
+    { label: "Device 3 sends the expert’s weights to device 1", narrower: "An expert holds hundreds of millions of parameters. A token is a vector of a few thousand numbers. Which is cheaper to move?" },
+    { label: "Nothing: the devices share one memory", narrower: "Each device has its own memory, and the expert’s weights live in device 3’s. Where can they be used?" },
+    { label: "The token’s vector is sent to device 3", correct: true },
+  ]}
+>
 
-**Pipeline Parallelism (PP):** Split layers across devices. Device 1 runs layers 1-10, device 2 runs layers 11-20. Tokens flow through the pipeline.
+Move the small thing, not the big thing. The token’s vector, a few thousand numbers, travels to where the expert’s hundreds of millions of parameters already are. Then the result comes back (Jiang et al., 2024).
 
-**Expert Parallelism (EP):** Each device holds a subset of experts. Tokens are dynamically routed to the device hosting their assigned expert.
+</Choice>
 
-Expert parallelism is unique because the communication pattern is **data-dependent**. In DP, TP, and PP, you know in advance which data goes where. In EP, the routing decision happens at runtime, so you need an **all-to-all** communication operation.
+Big models are already split in several ways. **Data parallelism** gives every device a full copy of the model and different data. **Tensor parallelism** cuts each weight matrix across devices. **Pipeline parallelism** gives each device a range of layers. **Expert parallelism** gives each device some of the experts.
 
-### All-to-All Communication
+Expert parallelism is different in one way. In the other three you know in advance which data goes where. Here the router decides at runtime, token by token, so the traffic is not known until the tokens are routed. Every device may have to send tokens to every other device at once. That pattern is called an **all-to-all**. Watch it happen with 16 tokens.
 
-In expert parallelism, the all-to-all operation works as follows:
+<Steps
+  figure={<AllToAll />}
+  caption="Four devices, two experts each, 4 tokens on each device (the letters). Colour shows the device that holds a token’s chosen expert."
+  illustrative="Made-up routing for 16 tokens, one expert each."
+>
+<Step>
 
-1. Each device has a batch of tokens and a subset of experts
-2. The router on each device determines which expert each local token needs
-3. Tokens are sent to the device hosting their assigned expert (all-to-all dispatch)
-4. Each device runs its local experts on all received tokens
-5. Results are sent back to the originating devices (all-to-all combine)
+**A batch on every device.** Each device holds 4 tokens of the batch, and two experts. Tokens wait on their home device.
+
+</Step>
+<Step>
+
+**Route.** Each token’s router picks an expert. The tag shows which, and the colour shows the device that holds it. Most tokens want an expert somewhere else.
+
+</Step>
+<Step>
+
+**Send.** Every device sends each token to the device holding its expert. This exchange, with everyone sending to everyone, is the all-to-all dispatch. Afterwards each device holds exactly the tokens its experts must process, grouped by expert.
+
+</Step>
+<Step>
+
+**Compute.** Each device runs its experts on the tokens it received. The layer is finished when the slowest device is. With even routing every device has 4 tokens of work. Switch to uneven routing in the figure: one device now has 11 and the others almost none, so the machines are busy only a third of the time.
+
+</Step>
+<Step>
+
+**Send back.** A second all-to-all returns each result to the device the token came from, in its original place. The token goes on to the next layer.
+
+</Step>
+</Steps>
+
+GShard (Lepikhin et al., 2020) showed this at scale: a multilingual translation model of more than 600 billion parameters, trained on 2,048 TPU v3 accelerators in 4 days. It expressed the model with lightweight annotations to the compiler, rather than hand-written communication. It replaced every other feed-forward block with an expert layer, and used a more elaborate gating for the second expert of each token than the simple top-2 of Mixtral (Jiang et al., 2024).
+
+<Deep label="The all-to-all dispatch in pseudocode">
 
 ```python
 # Simplified all-to-all dispatch pseudocode
@@ -344,184 +644,437 @@ def expert_parallel_forward(tokens, router, experts, world_size):
     return reassemble(result_buffers, top1_expert)
 ```
 
-### GShard (Lepikhin et al., 2020)
+</Deep>
+
+<Choice
+  id="a6-connect"
+  role="callback"
+  skill="collapse"
+  kind="connect"
+  prompt="In Act 4 the balancing loss kept experts equally busy. With experts spread over four devices, why does that matter in a new way?"
+  choices={[
+    { label: "An overloaded expert is an overloaded device, and the other devices wait for it", correct: true },
+    { label: "An overloaded expert runs out of memory to store its weights", narrower: "An expert’s weights are fixed in size, whatever tokens arrive. What changes with the load is the number of tokens the device has to compute. What do the devices with fewer tokens do meanwhile?" },
+    { label: "Balanced routing means fewer tokens have to travel between devices", narrower: "In the figure, a token travels whenever its expert is on another device, balanced or not. Which setting changed how much work the busiest device had to do?" },
+  ]}
+>
+
+The Mixtral paper says the same in its own words: expert parallelism “introduces challenges in load balancing, as it is essential to distribute the workload evenly across the GPUs to prevent overloading individual GPUs or hitting computational bottlenecks”. A layer is only as fast as its busiest device.
+
+</Choice>
+
+<p className="sb-next">We now have every part. How do the models people actually use put them together?</p>
+
+</Act>
+
+<Act id="reading-real-designs" n={7} title="Reading real designs" skill="designs" recap="Only the feed-forward blocks are copied per expert. Attention, embeddings and norms are stored once. Mixtral 8x7B: about 1.6 billion shared plus 8 experts of 5.64 billion each is 46.7 billion held, and 1.6 plus 2 × 5.64 is 12.9 billion used per token. DeepSeekMoE uses many small experts, so tokens have far more ways to combine them, plus shared experts that every token uses.">
+
+Now we can read a real design. Mixtral 8x7B has 32 layers, and in each one the feed-forward block is replaced by 8 experts with a top-2 router (Jiang et al., 2024, Table 1). The same paper says it has the architecture of Mistral 7B, except that each layer holds 8 feed-forward blocks instead of one. That explains the name, and the numbers.
+
+<Choice
+  id="a7-why56"
+  kind="explain"
+  skill="designs"
+  prompt="The name suggests 56 billion parameters, but Mixtral has 46.7 billion. Why?"
+  choices={[
+    { label: "Only the feed-forward blocks are copied 8 times; the rest exists once", correct: true },
+    { label: "Some experts were deleted after training to save memory, which cut the total", narrower: "Every layer has all 8 experts in the published model. What else might the “7B” in the name be counting eight times?" },
+    { label: "The experts share weights with each other, so their parameters overlap", narrower: "Each expert has its own weights. Think about what a 7-billion-parameter model contains besides feed-forward blocks." },
+  ]}
+>
+
+A 7-billion-parameter model is not all feed-forward. It also has attention in every layer and a table of embeddings. Copy the feed-forward blocks 8 times and the rest stays put.
+
+</Choice>
+
+Here are the sizes, from the paper’s Table 1, and the arithmetic that follows from them. A feed-forward block in Mixtral has three weight matrices, each 4,096 × 14,336, so one expert in one layer has 3 × 4,096 × 14,336 = 176,160,768 parameters. Across 32 layers that is 5.64 billion. Everything else (attention, the two embedding tables, and small norms) adds up to 1.61 billion.
+
+| Part | Size |
+|---|---|
+| Model width, layers, feed-forward width | 4,096, 32, 14,336 |
+| One expert across all 32 layers | 5.64 billion |
+| Shared: attention, embeddings, norms | 1.61 billion |
+
+<NumberAnswer
+  id="a7-total"
+  skill="designs"
+  kind="apply"
+  prompt="Shared parts once, plus 8 experts of 5.64 billion each. How many billions of parameters does Mixtral hold?"
+  answer={46.7}
+  tolerance={0.3}
+  label="Billions of parameters"
+  hints={{
+    "45.1": "That is the 8 experts alone. The attention and embeddings are there too: add the shared 1.61.",
+    "56": "That is 8 × 7, from the name. The shared parts are counted once, and an expert is 5.64 billion, not 7.",
+  }}
+  narrower="Eight experts of 5.64 billion is 45.1 billion. What else does the model hold, once?"
+>
+
+1.61 + 8 × 5.64 = 46.7 billion. It is also Mistral 7B’s 7.24 billion with 7 more copies of its feed-forward blocks: 7.24 + 7 × 5.64 = 46.7.
+
+</NumberAnswer>
+
+<Figure
+  width="wide"
+  caption="The calculator for the layout above. Experts are copied; the shared part is counted once. With one expert it is Mistral 7B. Sizes computed from Table 1 of Jiang et al. (2024)."
+  invite="Change the experts and how many run"
+>
+  <ParamCalculator hideUntil="a7-total" />
+</Figure>
+
+<NumberAnswer
+  id="a7-active"
+  skill="designs"
+  kind="apply"
+  prompt="Each token uses the shared parts and 2 experts. How many billions of parameters is that?"
+  answer={12.9}
+  tolerance={0.3}
+  label="Billions used per token"
+  hints={{
+    "11.3": "That is the two experts alone. The shared parts (attention and embeddings) are used by every token too.",
+    "46.7": "That is everything held. A token uses only 2 of the 8 experts.",
+  }}
+  narrower="Two experts are 2 × 5.64 billion. Add the shared 1.61."
+>
+
+1.61 + 2 × 5.64 = 12.9 billion, about 28% of what is held. The paper’s abstract says the same: access to 47 billion parameters, but only 13 billion active during inference.
+
+</NumberAnswer>
+
+<Deep label="Where 176 million and 5.64 billion come from" kind="maths">
+
+With width $d = 4096$, feed-forward width $d_{ff} = 14336$, and 32 layers, a SwiGLU expert has three matrices:
+
+$$
+3 \times 4096 \times 14336 = 176{,}160{,}768 \quad\text{per layer},\qquad \times\, 32 = 5{,}637{,}144{,}576
+$$
 
-GShard was one of the first systems to scale MoE to 600 billion parameters across 2048 TPU cores. Key innovations included:
+Attention per layer: queries and outputs are $4096 \times 4096$; keys and values use 8 key-value heads of 128, so they are $4096 \times 1024$ each. That is 41.9 million per layer, 1.34 billion in all. Two embedding tables of $32000 \times 4096$ add 0.26 billion. Small norms and the routers ($4096 \times 8$ per layer) add about 1 million more.
 
-**Random routing for the second expert.** In top-2 routing, the first expert is selected deterministically (highest gate value), but the second expert is selected *proportionally* to its gate probability. This increases exploration and load balance.
+</Deep>
 
-**Local group dispatching.** Instead of global all-to-all over all devices, GShard groups tokens locally and dispatches within groups. This reduces communication overhead at the cost of slightly less optimal routing.
-
-**Compiler-based optimization.** GShard expressed the MoE computation as XLA operations and let the compiler handle partitioning and communication insertion, rather than manually coding the distributed logic.
-
-## Mixtral and Modern MoE
-
-In December 2023, Mistral AI released **Mixtral 8x7B**, which brought MoE to the open-source frontier and demonstrated that MoE could match dense models 3-4x its active size.
-
-### Mixtral 8x7B Architecture
-
-Mixtral's naming is revealing: **8 experts, each 7B parameters in the FFN layers**. But the total model is **not** 56B parameters:
-
-- **Shared parameters** (embedding, attention layers, layer norms): ~6.7B
-- **Expert parameters** (8 expert FFNs across all layers): ~39.1B
-- **Total parameters**: ~46.7B
-- **Active parameters per token**: ~12.9B (shared + 2 active experts)
-
-The model uses **top-2 routing** with 8 experts per MoE layer, replacing the FFN in every transformer layer (32 layers total). Each expert FFN uses SwiGLU activation:
-
-<div className="math-display">
-
-$$E_i(x) = W_3^{(i)} \cdot (\text{SiLU}(W_1^{(i)} \cdot x) \odot W_2^{(i)} \cdot x)$$
-
-</div>
-
-where $\odot$ is element-wise multiplication and SiLU is the Sigmoid Linear Unit.
-
-### Why 8x7B is Not 56B
-
-This is a common source of confusion. Here's the accounting:
-
-```
-Per MoE Layer:
-  - Router:     d_model × 8 parameters        (tiny)
-  - 8 experts:  8 × (3 × d_model × d_ff)      (3 weight matrices per SwiGLU expert)
-  - Active:     2 × (3 × d_model × d_ff)      (only top-2 experts run)
-
-Per Attention Layer:
-  - Q, K, V, O projections                     (always active, same as dense)
-  - Layer norms                                (always active)
-
-Result:
-  - Total param count ≈ 46.7B (all experts exist)
-  - Active param count ≈ 12.9B (only 2/8 experts compute per token)
-  - Inference FLOPs ≈ equivalent to a ~13B dense model
-  - Quality ≈ comparable to a ~34B dense model
-```
-
-The magic: you get the **knowledge capacity** of a 47B model with the **inference cost** of a 13B model. The extra parameters store specialized knowledge that is conditionally accessed.
-
-### Mixtral Performance
-
-On standard benchmarks, Mixtral 8x7B matched or exceeded LLaMA 2 70B (a dense model with **5.4x more active parameters**) on most tasks:
-
-- **MMLU**: Mixtral 8x7B (70.6) vs LLaMA 2 70B (68.9)
-- **HellaSwag**: Mixtral (86.7) vs LLaMA 2 (87.3) - roughly tied
-- **ARC-Challenge**: Mixtral (66.4) vs LLaMA 2 (64.6)
-- **Code (HumanEval)**: Mixtral (40.2) vs LLaMA 2 (29.9) - significant gap
-
-This is the promise of MoE: dense-model quality at a fraction of the compute.
-
-### Expert Specialization in Mixtral
-
-Analysis of Mixtral's routing patterns reveals interesting specialization. Unlike earlier theoretical expectations of clean domain separation, the pattern is more nuanced:
-
-- **No expert is specialized in a single domain.** Each expert handles a broad mix of inputs.
-- **Specialization is syntactic, not semantic.** Experts tend to specialize in token types (punctuation, operators, content words) rather than topics (science vs. law).
-- **Routing is surprisingly consistent across layers.** A given token tends to be routed to similar expert IDs across different layers, suggesting a form of "expert affinity."
-- **The first token of each sentence often routes differently** from subsequent tokens, suggesting experts learn position-dependent patterns.
-
-## DeepSeek-MoE: Fine-Grained Experts
-
-DeepSeek (2024) pushed MoE further with two innovations: **fine-grained expert segmentation** and **shared experts**.
-
-### Fine-Grained Experts
-
-Instead of 8 large experts, DeepSeek-MoE uses **64 small experts** with top-6 routing. The idea: smaller experts can specialize more narrowly, reducing redundancy. If each expert is smaller, you need to activate more of them (higher K), but the total activated parameters can still be less.
-
-<div className="math-display">
-
-$$\text{Standard: } 8 \text{ experts, } K=2 \implies 25\% \text{ activated}$$
-
-</div>
-
-<div className="math-display">
-
-$$\text{DeepSeek: } 64 \text{ experts, } K=6 \implies 9.4\% \text{ activated}$$
-
-</div>
-
-Fewer total parameters activated, but more distinct specialization paths. DeepSeek-MoE 16B (2.8B active) matched the performance of a dense 7B model - a 2.5x efficiency gain.
-
-### Shared Experts
-
-DeepSeek added 2 shared experts that process every token, regardless of routing:
-
-<div className="math-display">
-
-$$y = \sum_{s=1}^{N_s} E_s^{\text{shared}}(x) + \sum_{i \in \text{TopK}} G(x)_i \cdot E_i^{\text{routed}}(x)$$
-
-</div>
-
-The shared experts capture universal patterns (basic language structure), freeing the routed experts to focus purely on specialized knowledge. This reduced expert redundancy and improved performance.
-
-## Training Challenges
-
-Training MoE models is significantly harder than training dense models. Here are the major challenges and their solutions.
-
-### 1. Training Instability
-
-MoE models are notoriously unstable during training. The router creates a discrete, data-dependent computation graph that changes every step. Small perturbations in the router weights can cause large shifts in which experts see which tokens.
-
-**Solutions:**
-- **Router z-loss** (Zoph et al., 2022): An additional penalty on the magnitude of router logits before softmax, preventing them from becoming too large and causing numerical issues:
-
-<div className="math-display">
-
-$$\mathcal{L}_z = \frac{1}{B} \sum_{x} \left(\log \sum_{i=1}^{N} e^{z_i(x)}\right)^2$$
-
-</div>
-
-where $z_i(x)$ are the raw router logits. This keeps the logits in a numerically stable range.
-
-- **Selective precision** (mentioned above): float32 for router, bfloat16 for experts
-- **Lower learning rate for router**: Some practitioners use a 10x smaller learning rate for the gating weights compared to expert weights
-- **Gradient clipping**: Aggressive gradient clipping (max norm 0.3-1.0) prevents individual steps from destabilizing routing
-
-### 2. Expert Collapse
-
-As described earlier, experts collapse when the router learns to always select the same few experts:
-
-**Solutions:**
-- **Auxiliary load balancing loss** (see above)
-- **Random routing noise** during training (Shazeer et al., 2017)
-- **Expert dropout**: Randomly disable experts during training to force the router to use alternatives
-- **Batch-prioritized routing** (Riquelme et al., 2021): Process the highest-priority tokens first, ensuring important tokens are never dropped
-
-### 3. Memory Overhead
-
-While MoE reduces compute, it doesn't reduce memory. All expert parameters must be stored, even though most are idle for any given token:
-
-```python
-# Memory comparison
-dense_7b_memory = 7e9 * 2       # 14 GB in float16
-moe_47b_memory  = 46.7e9 * 2    # 93.4 GB in float16
-
-# Compute comparison (FLOPs per token)
-dense_7b_flops = 14e9            # proportional to params
-moe_13b_active_flops = 25.8e9    # proportional to active params
-
-# The paradox: MoE uses less compute but MORE memory
-```
-
-This is the **MoE memory paradox**: you save FLOPs but pay in memory. Solutions include expert offloading (keeping inactive experts on CPU/disk), expert pruning (removing underutilized experts after training), and quantization (MoE models are often good candidates for aggressive quantization because individual experts are less sensitive to precision loss).
-
-### 4. Fine-tuning Difficulty
-
-MoE models can be harder to fine-tune than dense models because:
-- The router may not adapt well to a new domain's token distribution
-- Fine-tuning data is typically much smaller, so many experts see very few examples
-- Load balancing dynamics change with the new data distribution
-
-**Solutions:**
-- Freeze the router during fine-tuning and only update expert weights
-- Use a higher auxiliary loss coefficient during fine-tuning
-- Fine-tune only the top-K most utilized experts for the target domain
-
-## PyTorch Implementation
-
-Let's build a complete MoE layer from scratch. We'll implement the router, experts, top-K selection, and load balancing loss.
-
-### The Expert FFN
+<Choice
+  id="a7-cb"
+  role="callback"
+  skill="sparse"
+  kind="apply"
+  prompt="Suppose Mixtral used 4 experts per token instead of 2, with the same 8 experts. Which number changes?"
+  choices={[
+    { label: "Only the parameters used go up; the ones held stay the same", correct: true },
+    { label: "Both parameters held and parameters used per token would double", narrower: "How many experts exist did not change. Which of the two counters depends on that?" },
+    { label: "Neither: *k* only changes the mixing weights", narrower: "More experts running means more matrices multiplied for every token. Does that change the arithmetic?" },
+  ]}
+>
+
+The 8 experts are all still held, 46.7 billion in all. But each token now runs 4 of them, so it uses 1.61 + 4 × 5.64 = 24.2 billion instead of 12.9.
+
+</Choice>
+
+Mixtral’s experts are big: 8 of them, and two run. DeepSeekMoE (Dai et al., 2024) takes the other road, in two moves. **Fine-grained experts**: cut each expert into smaller ones and run more of them. **Shared experts**: set a couple aside that every token always uses.
+
+<Figure
+  width="wide"
+  caption="One layer of each design. Squares are experts, drawn at their relative size: DeepSeekMoE’s are a quarter of a full-size block. In DeepSeekMoE 16B each token runs 2 shared experts and 6 of 64 routed ones (Dai et al., 2024). The counts of possible choices are computed."
+>
+  <DesignCompare />
+</Figure>
+
+Work out the compute. Each DeepSeekMoE expert is a quarter of a standard block, so 2 shared plus 6 routed is 8 quarters, which is 2 full blocks of work per token, the same arithmetic as top-2 in Mixtral. What changes is choice. Picking 2 of 8 gives 28 possible pairs. Picking 6 of 64 gives about 75 million. (The paper’s own illustration: 2 of 16 gives 120 combinations, and splitting each into 4 and picking 8 of 64 gives 4,426,165,368.) Their argument is that more combinations let each token get a more precise mix of knowledge.
+
+<Choice
+  id="a7-shared"
+  kind="explain"
+  skill="designs"
+  prompt="Why would you want some experts that every token visits?"
+  choices={[
+    { label: "They make the model faster, because shared experts need no router", narrower: "Shared experts run for every token, so they add arithmetic. What might they save the routed experts from having to learn?" },
+    { label: "They keep the router from collapsing onto favourites", narrower: "Collapse is handled by the balancing loss. The paper’s stated reason for shared experts is about what the routed experts each have to contain." },
+    { label: "They hold what every token needs, so the routed experts do not each have to relearn it", correct: true },
+  ]}
+>
+
+That is the paper’s argument: a shared expert captures common knowledge, so the routed experts can be more specialised and less redundant (Dai et al., 2024). DeepSeekMoE 16B has 16.4 billion parameters and uses 2.8 billion per token. The paper reports performance comparable to LLaMA2 7B, with about 40% of the computation.
+
+</Choice>
+
+The trend has carried on. DeepSeek-V3 has 671 billion parameters with 37 billion used per token (DeepSeek-AI, 2024): 5.5% of the model. It also balances load without an auxiliary loss, using a different strategy, which its authors describe as auxiliary-loss-free.
+
+What do the experts end up specialising in? The Mixtral authors looked, and the answer is less tidy than “one for code, one for French”. They measured which experts handled text from different subjects in The Pile (arXiv papers, biology, philosophy) and found no obvious pattern by topic: the distributions were very similar. Routing followed **syntax** instead. The word *self* in Python code and the word *Question* in English text often go to the same expert, and indentation tokens in code go to the same experts. Consecutive tokens are often sent to the same expert (Jiang et al., 2024).
+
+<p className="sb-next">It all sounds like a free lunch. It is not. What did we trade?</p>
+
+</Act>
+
+<Act id="the-catch" n={8} title="The catch" skill="catch" recap="A sparse model saves arithmetic, not memory: every expert must be held, so Mixtral needs the memory of a 47 billion-parameter model while using the arithmetic of a 13 billion-parameter one. Training is also harder: routing can be unstable, and fine-tuning on small datasets can overfit. Sparse models fit large serving clusters better than a single small GPU or a tiny dataset.">
+
+Mixtral uses about 13 billion parameters for each token. Suppose you want to run it on a single GPU.
+
+<NumberAnswer
+  id="a8-memory"
+  skill="catch"
+  kind="predict"
+  prompt="How many gigabytes of memory do the weights alone need, if each parameter is stored as a 16-bit number (2 bytes)?"
+  answer={93}
+  tolerance={4}
+  unit="GB"
+  label="Gigabytes"
+  hints={{
+    "26": "That is the 13 billion parameters one token *uses*, times 2 bytes. All of the experts have to be loaded, not just the ones in use.",
+    "47": "That is the parameter count in billions. Each parameter takes 2 bytes.",
+  }}
+  narrower="The memory has to hold every parameter, used or not. How many parameters does Mixtral hold, and how many bytes is each?"
+>
+
+46.7 billion × 2 bytes = 93.4 GB. That is more than any single 80 GB GPU holds. The 13 billion used per token set the *arithmetic*. The 46.7 billion held set the *memory*.
+
+</NumberAnswer>
+
+<Figure
+  width="wide"
+  caption="Memory to hold each model and the arithmetic for one token, for Mixtral and two dense models, as back-of-envelope figures (2 bytes per parameter; 2 operations per parameter used). Mixtral’s arithmetic is that of a 13 billion-parameter model. Its memory is that of a 47 billion-parameter one."
+>
+  <TheCatch />
+</Figure>
+
+So here is the opening question, answered in two halves. How can a model be big and cheap? It is big in *memory* and cheap in *arithmetic*. Next to a dense model that costs the same per token, it holds far more. Next to a dense model of equal quality (Mixtral matches or beats Llama 2 70B on the paper’s benchmarks), it needs less of both. The catch is in the price of the memory.
+
+There are more costs. **Training is less steady.** The router makes a discrete choice that can flip from step to step. The Switch paper found low-precision training diverged until the router was computed in float32, and its 395-billion-parameter model was sometimes unstable even so. The ST-MoE paper (Zoph et al., 2022) names instability and uncertain quality when fine-tuning as what held sparse models back, and adds a term to the loss that keeps the router’s raw scores from growing too large:
+
+<Deep label="The router z-loss" kind="maths">
+
+$$
+\mathcal{L}_z = \frac{1}{B} \sum_{x} \left(\log \sum_{i=1}^{N} e^{z_i(x)}\right)^2
+$$
+
+Here $z_i(x)$ are the router’s raw scores for token $x$ and $B$ is the number of tokens in the batch. Large scores make the softmax numerically fragile; this term penalises them (Zoph et al., 2022).
+
+</Deep>
+
+**Fine-tuning can overfit.** A sparse model has many more parameters than a dense model with the same arithmetic. On a small fine-tuning set that can mean worse overfitting. Fedus et al. (2021) raised the dropout inside the experts to 0.4 during fine-tuning, leaving 0.1 elsewhere, and improved on four small tasks.
+
+<Match
+  id="a8-match"
+  skill="catch"
+  kind="apply"
+  prompt="Is a sparse model a good fit for each situation?"
+  targets={[
+    { id: "good", label: "A good fit", note: "memory is plentiful, arithmetic is the bill" },
+    { id: "poor", label: "A poor fit, or harder", note: "memory is short, or the data is small" },
+  ]}
+  items={[
+    { id: "cluster", label: "Serving millions of requests on a large cluster", target: "good", narrower: "Memory is spread across many machines and each token costs a fraction of the arithmetic. Which of the two costs does a big cluster have to spare?" },
+    { id: "gpu", label: "Running on one GPU with little memory", target: "poor", narrower: "Count the memory the weights need: every expert, or only the two that run?" },
+    { id: "tune", label: "Fine-tuning on a few hundred examples", target: "poor", narrower: "Recall the fine-tuning finding: many more parameters than a dense model with the same arithmetic, and very few examples to train them on." },
+  ]}
+/>
+
+<Choice
+  id="a8-cb-sparse"
+  role="callback"
+  skill="sparse"
+  kind="apply"
+  prompt="A team grows a sparse model from 8 experts to 64, still using 2 per token. What happens to the memory needed for the experts, and to the arithmetic per token?"
+  choices={[
+    { label: "Expert memory grows 8 times; arithmetic per token barely moves", correct: true },
+    { label: "Both grow 8 times, because there are 8 times as many experts", narrower: "The number of experts that *run* did not change. Which of the two costs depends on that?" },
+    { label: "Both stay the same, because only 2 experts run either way", narrower: "Are the other 56 new experts held in memory, even though they are idle for a given token?" },
+  ]}
+>
+
+Held goes up with the number of experts. Used goes up with how many run. Routing still has a few more scores to compute, but that is tiny.
+
+</Choice>
+
+<Choice
+  id="a8-cb-collapse"
+  role="callback"
+  skill="collapse"
+  kind="apply"
+  prompt="A Switch layer has a capacity factor of 1.0 and the router becomes lopsided. What happens to a token that is sent to an expert whose seats are full?"
+  choices={[
+    { label: "It waits in a queue until the expert has a free seat", narrower: "Each expert has a fixed number of seats per batch, so the shapes are fixed for the hardware. Is there a queue that carries over?" },
+    { label: "It is sent to the second-best expert instead", narrower: "In the Switch design each token has exactly one choice. If that expert is full, where does the token’s vector go?" },
+    { label: "It skips the layer, and its vector is carried on by the shortcut", correct: true },
+  ]}
+>
+
+Computation is skipped for that token and its representation goes straight on to the next layer through the residual connection (Fedus et al., 2021).
+
+</Choice>
+
+<Figure
+  caption="The opening numbers again. Mixtral holds 46.7 billion parameters and each token uses 12.9 billion. Big in memory, cheap in arithmetic."
+>
+  <NameVsNumbers />
+</Figure>
+
+That is the whole bargain. You pay for memory, and you get arithmetic: a bigger model for the same cost per token, if you can hold it, and if you can keep the router honest.
+
+<p className="sb-next">One last puzzle, for anyone who wants to go further: what changes when only a single token arrives?</p>
+
+</Act>
+
+## One more, for the curious
+
+<Choice
+  id="edge-batch1"
+  role="edge"
+  kind="edge"
+  skill="collapse"
+  prompt="At inference, a single token arrives alone (a batch of one). Which of these still does something: the capacity limit, or the balancing loss?"
+  choices={[
+    { label: "Both, exactly as in training", narrower: "Capacity limits how many tokens *compete* for an expert’s seats. How many tokens are competing when there is only one? And is a loss computed when no training is happening?" },
+    { label: "Only the balancing loss: it decides which two experts the token picks", narrower: "A loss is something the training process minimises. At inference there are no weight updates. Where does its effect live?" },
+    { label: "Neither does anything right then: no other tokens compete for seats, and no loss is computed", correct: true },
+  ]}
+>
+
+With one token nothing can overflow, so the capacity limit has no one to refuse. The balancing loss is computed and minimised during training. At inference its effect is baked into the router’s weights. It still matters to the model you got, and with big batches the load on each expert matters for speed again. But for a batch of one, neither is doing anything at that moment.
+
+</Choice>
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs several acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-switch"
+    skill="switch"
+    prompt="What did the Switch Transformer change about routing?"
+    choices={[
+      { label: "It sent each token to all experts, with learned weights", narrower: "That would run every expert for every token. What is the saving in conditional computation?" },
+      { label: "It sent each token to one expert instead of two", correct: true },
+      { label: "It made attention sparse instead of the feed-forward part", narrower: "In a Switch layer it is the feed-forward part that is split. Which part was left untouched?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-dense"
+    skill="dense"
+    prompt="A dense model has 70 billion parameters. About how many billions of operations does one token cost?"
+    answer={140}
+    tolerance={4}
+    label="Billions of operations"
+    hints={{
+      "70": "That counts each parameter once. Each is used for a multiply and an add.",
+    }}
+    narrower="Each parameter is used for two operations per token. Multiply."
+  />
+  <Choice
+    id="f-router"
+    skill="router"
+    prompt="A router gives three experts the scores 2.0, 2.0 and 0. With top 2, what weights do the two kept experts get?"
+    choices={[
+      { label: "0.47 and 0.47, their probabilities from the softmax", narrower: "Those two weights add up to 0.94. What must the weights of the experts that ran add up to?" },
+      { label: "1.0 and 1.0", narrower: "A mix with weights of 1 and 1 would double the size of the output. What should the weights add up to?" },
+      { label: "0.5 and 0.5", correct: true },
+    ]}
+  />
+  <NumberAnswer
+    id="f-sparse"
+    skill="sparse"
+    prompt="A layer has 16 experts, each as big as an ordinary feed-forward block, and each token uses 4. How many times the feed-forward arithmetic of an ordinary model does one token cost?"
+    answer={4}
+    unit="times"
+    label="Times the arithmetic"
+    hints={{
+      "16": "That is how many times more feed-forward parameters the model holds. Arithmetic follows the experts that run.",
+      "0.25": "That is the fraction of the experts that run, 4 of 16. The ordinary model runs 1 block. How many run here?",
+    }}
+    narrower="Arithmetic follows the number of blocks that run for a token. The ordinary model runs 1. How many run here?"
+  />
+  <Choice
+    id="f-collapse"
+    skill="collapse"
+    prompt="Which of these says a router has collapsed?"
+    choices={[
+      { label: "Every expert gets exactly the same share of tokens", narrower: "That is the opposite: a perfectly even load. What does collapse look like?" },
+      { label: "A few tokens are dropped when capacity is 1.25", narrower: "A few dropped tokens are normal: the Switch paper saw under 1%. Does that mean every token is choosing the same experts?" },
+      { label: "Two experts get most of the tokens and the others almost none", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-travel"
+    skill="travel"
+    prompt="What moves between devices in expert parallelism?"
+    choices={[
+      { label: "The experts’ weights, to wherever the tokens are", narrower: "Weights run to hundreds of millions of parameters per expert. Which is cheaper to send: those, or a token’s vector?" },
+      { label: "The token vectors, to the device holding their expert, and the results back", correct: true },
+      { label: "Nothing: each device only handles the tokens from its own batch", narrower: "If tokens stayed home, then each token could only use the experts on its own device. Would routing still be free to choose?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-designs"
+    skill="designs"
+    prompt="A model has 2 billion shared parameters and 10 experts of 3 billion each, using 2 per token. How many billions of parameters does a token use?"
+    answer={8}
+    label="Billions used per token"
+    hints={{
+      "32": "That is the total held: 2 + 10 × 3. A token uses only 2 of the 10 experts.",
+      "6": "That is the two experts alone. The shared parts are used too.",
+    }}
+    narrower="Shared parts plus 2 experts of 3 billion. Add them up."
+  />
+  <Choice
+    id="f-catch"
+    skill="catch"
+    prompt="Which is the best description of what a sparse model saves compared with a dense model of the same total size?"
+    choices={[
+      { label: "Memory, because the idle experts need not be loaded", narrower: "The next token may need any expert. Which of those can be left out of memory?" },
+      { label: "Both memory and arithmetic, in proportion to the experts used", narrower: "Memory holds every expert. Which of the two savings is really only for the experts that run?" },
+      { label: "Arithmetic per token, not memory", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-toofar"
+    skill="collapse"
+    prompt="You raise the balancing strength a lot, and the expert shares look perfectly even. What should you check before you call it a success?"
+    choices={[
+      { label: "Whether routing still follows the token type", correct: true },
+      { label: "Whether the balancing term can be made even larger to improve it further", narrower: "Look at what the balancing term does at “far too strong” in Act 4. Does more of it keep improving routing?" },
+      { label: "Whether the router’s probabilities still add up to exactly 1", narrower: "Softmax always adds to 1. Which part of the routing can still go wrong when the load is perfectly even?" },
+    ]}
+  >
+
+Perfectly even shares can be bought by making routing ignore the token: each expert then gets an equal, random slice and nothing is specialised. Look at the per-type grid: if every row looks alike, balancing has been pushed too far.
+
+  </Choice>
+  <Choice
+    id="f-mix"
+    skills={["collapse", "travel"]}
+    prompt={
+      <>
+        A training dashboard shows the numbers below (made up for this question). Two experts take 45% of the tokens each, six get almost none, the loss has stopped improving, and one device is at full load while three sit nearly idle. Experts 1 and 2 live on device 1. Which is the best diagnosis and first change?
+        <Dashboard />
+      </>
+    }
+    choices={[
+      { label: "The capacity factor is too low, so raise it to 2 so that nothing is dropped", narrower: "A higher capacity factor adds seats. Does it change how many tokens the two favourites are sent, or only what happens to the extras? And does it move work off device 1?" },
+      { label: "Routing has collapsed onto two experts on one device. Raise the balancing strength a little", correct: true },
+      { label: "The model is too sparse, so use all 8 experts for every token", narrower: "Using all 8 experts for every token makes the model dense again. Which saving would you lose?" },
+    ]}
+  >
+
+It is the collapse of Act 4 seen through the devices of Act 6: the two favourites are on one machine, so that machine does nearly all the work and the others wait. The loop has run away, and a balancing term, raised a little, is the first thing to try. What to watch as you raise it: that routing still follows the token, and that the loss improves rather than just the shares looking even.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="collapse"
+    prompt="A colleague asks why a mixture-of-experts router needs a balancing term at all. Which explanation would you give?"
+    choices={[
+      { label: "Experts that get no tokens are deleted from the model, so the balancing term is there to keep them alive.", narrower: "Are unused experts deleted? They are still held in memory. What actually makes them unused?" },
+      { label: "Without it, experts that start a little better get more tokens, improve more, and get chosen even more, until a few do all the work.", correct: true },
+      { label: "Without it, the router’s probabilities stop adding up to 1, so the mix of the experts’ answers is wrong.", narrower: "Softmax always adds up to 1, however the router is trained. What changes over training is which experts the scores favour." },
+    ]}
+  />
+</CheckYourself>
+
+## Reference
+
+<Deep label="The PyTorch implementation: the expert">
 
 ```python
 import torch
@@ -543,7 +1096,9 @@ class ExpertFFN(nn.Module):
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 ```
 
-### The Router
+</Deep>
+
+<Deep label="The PyTorch implementation: the router with its balancing loss">
 
 ```python
 class TopKRouter(nn.Module):
@@ -617,7 +1172,11 @@ class TopKRouter(nn.Module):
         return top_k_weights, top_k_indices, aux_loss
 ```
 
-### The Full MoE Layer
+With `top_k = 2`, each token counts in two experts’ `f`, so the fractions add up to 2, not 1. A perfectly balanced router then gives an `aux_loss` of 2.0 rather than 1.0, and the loss is multiplied by the coefficient before it is added to the training loss.
+
+</Deep>
+
+<Deep label="The PyTorch implementation: the full MoE layer">
 
 ```python
 class MoELayer(nn.Module):
@@ -711,7 +1270,9 @@ class MoELayer(nn.Module):
         return output, aux_loss
 ```
 
-### Putting It in a Transformer Block
+</Deep>
+
+<Deep label="The PyTorch implementation: a Transformer block with MoE">
 
 ```python
 class MoETransformerBlock(nn.Module):
@@ -753,9 +1314,9 @@ class MoETransformerBlock(nn.Module):
         return x, aux_loss
 ```
 
-### Training Loop Integration
+</Deep>
 
-The key difference from a standard training loop is incorporating the auxiliary loss:
+<Deep label="A training step with the auxiliary loss">
 
 ```python
 def train_step(model, batch, optimizer, aux_loss_coeff=0.01):
@@ -785,7 +1346,9 @@ def train_step(model, batch, optimizer, aux_loss_coeff=0.01):
     }
 ```
 
-### Testing Our Implementation
+</Deep>
+
+<Deep label="Testing the implementation, with its parameter counts">
 
 ```python
 # Quick sanity check
@@ -824,25 +1387,24 @@ print(f"Active per token:  {active_params:,}")
 print(f"Sparsity ratio:    {1 - active_params / total_params:.1%}")
 ```
 
-Expected output:
+The shapes and counts are deterministic. The auxiliary loss depends on the random input, but for a fresh router with top-2 it lands close to 2.0, the value for perfectly even routing.
+
 ```
 Input shape:  torch.Size([4, 32, 512])
 Output shape: torch.Size([4, 32, 512])
-Aux loss:     0.1254
+Aux loss:     about 2.0
 
-Total parameters:  16,589,312
+Total parameters:  13,639,680
 Expert parameters: 12,582,912
-Active per token:   7,152,256
-Sparsity ratio:     56.9%
+Active per token:   4,202,496
+Sparsity ratio:     69.2%
 ```
 
-## Efficient MoE: Implementation Tricks
+The totals follow from the sizes: each expert has 3 × 512 × 1,024 = 1,572,864 parameters, so 8 of them have 12,582,912. Attention has 1,050,624, the two layer norms 2,048 and the router 4,096.
 
-The naive loop-over-experts implementation above works for understanding, but is impractical for real systems. Here are the key optimizations:
+</Deep>
 
-### Batched Expert Computation
-
-Instead of looping over experts sequentially, group all tokens by their assigned expert and use a single batched matrix multiplication per expert:
+<Deep label="Running the experts in batches instead of a loop">
 
 ```python
 def efficient_moe_forward(x_flat, weights, indices, experts, num_experts, top_k):
@@ -891,9 +1453,11 @@ def efficient_moe_forward(x_flat, weights, indices, experts, num_experts, top_k)
     return output
 ```
 
-### Megablocks: Sparse Matrix Approach
+</Deep>
 
-The most efficient approach, used in libraries like Megablocks (Gale et al., 2023), formulates the entire MoE computation as a **sparse matrix multiplication**. Instead of grouping tokens by expert, they construct a block-sparse matrix that maps tokens to experts:
+<Deep label="Megablocks: the same routing as a sparse matrix">
+
+Megablocks (Gale et al., 2023) casts the expert computation as a block-sparse matrix multiplication, which handles experts with different numbers of tokens without padding. Mixtral’s authors added support to the vLLM serving library, which integrates these kernels (Jiang et al., 2024). The routing below is a small example: each row is a token, each column an expert, and a nonzero entry is the gate weight.
 
 ```
 Tokens:  [t0, t1, t2, t3, t4, t5]
@@ -912,54 +1476,25 @@ Sparse dispatch matrix (non-zero = gating weight):
 This sparse matrix × stacked expert weights = output
 ```
 
-This approach eliminates Python loops entirely and leverages optimized sparse CUDA kernels.
+</Deep>
 
-## The Broader Landscape
+<Deep label="Some sparse models, with the sizes their papers report">
 
-MoE has become a dominant architecture pattern. Here's a summary of the major models:
+| Model | Reported size |
+|---|---|
+| Shazeer et al. (2017) | mixture-of-experts layers of up to 137 billion parameters, inside LSTM models |
+| GShard (2020) | more than 600 billion parameters, 2,048 TPU v3 accelerators, 4 days |
+| Switch-XXL (2021) | 395 billion parameters, arithmetic of the 11-billion T5-XXL |
+| Switch-C (2021) | 1.6 trillion parameters, 2,048 experts |
+| GLaM (2021) | 1.2 trillion parameters, about 7 times GPT-3, with half the inference arithmetic and a third of the training energy |
+| ST-MoE (2022) | 269 billion parameters, with the compute of a 32 billion-parameter dense model |
+| Mixtral 8x7B (2023) | 46.7 billion held, 12.9 billion used per token |
+| DeepSeekMoE 16B (2024) | 16.4 billion held, 2.8 billion used per token |
+| DeepSeek-V3 (2024) | 671 billion held, 37 billion used per token |
 
-| Year | Model | Experts | Top-K | Total Params | Active Params |
-|------|-------|:-------:|:-----:|:------------:|:-------------:|
-| 2017 | Shazeer et al. | 2048 | 2 | 137B | ~1B |
-| 2020 | GShard | 2048 | 2 | 600B | ~1.5B |
-| 2021 | Switch Transformer | 128 | 1 | 395B | 3.1B |
-| 2021 | GLaM | 64 | 2 | 1.2T | 97B |
-| 2023 | Mixtral 8x7B | 8 | 2 | 46.7B | 12.9B |
-| 2024 | DeepSeek-MoE | 64+2 | 6 | 16.4B | 2.8B |
-| 2024 | Mixtral 8x22B | 8 | 2 | 141B | 39B |
-| 2024 | DBRX | 16 | 4 | 132B | 36B |
-| 2024 | Grok-1 | 8 | 2 | 314B | ~80B |
-| 2025 | DeepSeek-V3 | 256+1 | 8 | 671B | 37B |
+From the abstracts and tables of each model’s paper. Open questions people are exploring include whether a token should get a variable number of experts instead of a fixed *k*, whether routing should go through a tree of clusters rather than a flat list, and whether new experts can be added later to teach a model new things without retraining the old ones.
 
-The trend is clear: more experts, finer granularity, and increasingly sophisticated routing.
-
-## Open Problems
-
-MoE is far from a solved problem. Active research areas include:
-
-**1. Expert Merging.** Can we train an MoE model and then merge experts back into a dense model for more efficient inference? Early results show this is possible with some quality loss.
-
-**2. Dynamic K.** Instead of fixed top-K routing, can the router dynamically choose how many experts each token needs? Simple tokens might need $K=1$; complex tokens might need $K=4$.
-
-**3. Hierarchical Routing.** Instead of flat routing to a list of experts, route through a tree: first select a cluster of experts, then select within the cluster. This reduces the router's decision space.
-
-**4. Multi-Modal Experts.** In multi-modal models, should different modalities (text, images, audio) have dedicated experts? Initial evidence suggests that cross-modal expert sharing can be beneficial.
-
-**5. Continual Learning.** MoE's modular structure makes it a natural fit for continual learning: new knowledge could be added by adding new experts without retraining existing ones. This is largely unexplored.
-
-## Key Takeaways
-
-1. **MoE decouples model capacity from compute cost.** Total parameters determine knowledge storage; active parameters determine inference speed. These can be scaled independently.
-
-2. **The router is the critical component.** Everything depends on learning a good token-to-expert assignment. Load balancing is essential to prevent collapse.
-
-3. **MoE modifies only the FFN.** Attention layers remain dense. The modification is surgical and composable with other architectural improvements.
-
-4. **The trade-off is memory.** MoE saves FLOPs but requires storing all expert parameters in memory. Expert parallelism across multiple devices is the standard solution.
-
-5. **Modern MoE works.** Mixtral proved that open-source MoE models can match dense models with 3-4x more active parameters. DeepSeek showed that fine-grained experts push this ratio further.
-
-The Mixture of Experts architecture represents a fundamental shift in how we think about scaling. Instead of the brute-force approach of making every parameter participate in every computation, MoE introduces a principle from biological neural networks: **specialization**. Not every neuron fires for every stimulus. Not every expert processes every token. And that selective activation is what makes truly massive models practically deployable.
+</Deep>
 
 ---
 

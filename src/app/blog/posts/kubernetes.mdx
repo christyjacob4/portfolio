@@ -1,109 +1,500 @@
 ---
 title: "Kubernetes: Zero to One"
 publishedAt: "2025-04-12"
-summary: "A comprehensive guide to understanding Kubernetes architecture, components, and getting started with your first deployment"
+summary: "At 3 a.m. a machine dies and nobody wakes up. Follow what Kubernetes does about it: you say what should be true, and loops keep making it true. Break a simulated cluster, follow one request through every part, then write a Pod, a Deployment and a Service."
 published: false
+layout: story
 ---
 
+<p className="sb-lede">It is 3 a.m. The machine your program runs on has just died.</p>
 
-Kubernetes (often abbreviated as K8s) has become the de facto standard for container orchestration in modern cloud-native environments. This guide will take you from fundamental concepts to creating your first workloads, providing a solid foundation for your Kubernetes journey.
+Nobody is awake. Four things still have to happen before the program is back. Someone has to **notice** the machine is gone. Someone has to **decide** where the program should run now. Someone has to **start** it there. And someone has to **tell** everything that was talking to it where it went.
 
-# What is Kubernetes?
+On a few machines you would do all four by hand. Kubernetes is the system that does them for you, on as many machines as you like. Try it on the small cluster below. It is a simulation written for this post. All you need to know is what a container is: a packaged program that runs the same anywhere.
 
-Kubernetes is an open-source platform designed to automate deploying, scaling, and operating application containers. It groups containers that make up an application into logical units for easy management and discovery.
+<Figure
+  width="wide"
+  caption="Three machines, three copies of a web app, and a Service in front of them. Switch a machine off. Each question fills in with the part of the cluster that answered it."
+  invite="Switch a machine off"
+  illustrative="Simulated: a small cluster written for this post that follows the rules a real one follows. The clock is simulated too. Names and addresses are made up."
+>
+  <NightShift />
+</Figure>
 
-Originally developed by Google based on their experience running containers in production, Kubernetes is now maintained by the Cloud Native Computing Foundation (CNCF) and has a thriving ecosystem of tools and services.
+Each answer came from a different part. Two of them were slow on purpose, and we will see why. Here is the question this post answers: **how does a cluster do all of that with no one awake?**
 
-# Kubernetes System Architecture
+The answer is one idea. You never tell Kubernetes what to do. You tell it **what should be true**, and loops keep making it true. The rest of the post is that idea, taken apart and then built up: the parts, one request through all of them, and then the three things you write yourself, a Pod, a Deployment and a Service.
 
-Kubernetes follows a distributed architecture consisting of a **Control Plane** and a **Data Plane** (sometimes called the worker nodes). Let's explore both in detail.
+<Diagnostic>
+  <Choice
+    id="d1-crash"
+    skill="desired-state"
+    folds={["say-what-should-be-true"]}
+    prompt="You ask for three copies of a program and one crashes. Nobody is awake. What should happen?"
+    choices={[
+      { label: "An alert is sent and the cluster waits for a person" },
+      { label: "A new copy is started, so there are three again", correct: true },
+      { label: "Nothing: a crashed copy stays down until someone restarts it" },
+    ]}
+  />
+  <Choice
+    id="d2-sched"
+    skill="control-plane"
+    folds={["the-deciders"]}
+    prompt="Which part of the cluster decides which machine a new pod runs on?"
+    choices={[
+      { label: "The kubelet" },
+      { label: "The API server" },
+      { label: "The scheduler", correct: true },
+    ]}
+  />
+  <Choice
+    id="d3-etcd"
+    skill="trace"
+    folds={["follow-one-request"]}
+    prompt="Where is the cluster’s record of what should exist kept?"
+    choices={[
+      { label: "In etcd, and only the API server reads and writes it", correct: true },
+      { label: "On each machine, in its own kubelet" },
+      { label: "In kubectl, on the laptop that ran the command" },
+    ]}
+  />
+  <Choice
+    id="d4-ip"
+    skill="services"
+    folds={["services"]}
+    prompt="A pod crashes and is replaced. Does the new pod have the same IP address?"
+    choices={[
+      { label: "Yes, Kubernetes keeps the address for the replacement" },
+      { label: "No, it is a new pod and gets a new address", correct: true },
+      { label: "Yes, as long as it lands on the same machine" },
+    ]}
+  />
+</Diagnostic>
 
-## Cluster Components
+<Act id="say-what-should-be-true" n={1} title="Say what should be true" skill="desired-state" recap="You give Kubernetes a desired state: what should exist. Controllers keep comparing it with the actual state and act on the difference. They react to a mismatch, not to an event, which is why a machine that vanishes without a word is handled too.">
 
-A Kubernetes cluster consists of a set of nodes (physical or virtual machines) that run containerized applications. The cluster provides a higher level of abstraction to manage these containerized applications and their networking, storage, and other requirements.
+Start with something small. Three copies of the web app are running. You delete one by hand.
 
-<Mermaid chart={`
-graph TD
-    subgraph "Kubernetes Cluster"
-        subgraph "Control Plane"
-            A[API Server] 
-            B[etcd] 
-            C[Controller Manager]
-            D[Cloud Controller Manager]
-            E[Scheduler]
-            A --- B
-            A --- C
-            A --- D
-            A --- E
-        end
-        
-        subgraph "Data Plane (Worker Nodes)"
-            F[Kubelet]
-            G[Kube Proxy]
-            H[Container Runtime]
-            I[Pods/Containers]
-            F --- H
-            G --- H
-            H --- I
-        end
-        
-        A -.-> F
-        F -.-> A
-    end
-`} />
+<Choice
+  id="a1-delete"
+  kind="predict"
+  skill="desired-state"
+  prompt="Nobody touches anything else. What happens next?"
+  choices={[
+    { label: "Nothing. A deleted pod stays deleted until you start another", narrower: "Think about what you asked for when you started the three. Is three still what you asked for?" },
+    { label: "The cluster sends you an alert and waits for you to act", narrower: "Does the cluster need you to tell it what to do? What did you tell it when you set this up?" },
+    { label: "A new pod appears, because the cluster now has two and you asked for three", correct: true },
+  ]}
+>
 
-### Control Plane Components
+What you asked for is still on record: three copies. What exists is two. Something noticed the gap and closed it.
 
-The Control Plane manages the worker nodes and the Pods in the cluster. In production environments, the control plane usually runs across multiple computers for high availability, typically with a minimum of three nodes.
+</Choice>
 
-- **API Server (kube-apiserver)**: The front-end of the Kubernetes control plane, exposing the Kubernetes API. All communications between components and external users go through the API server.
+The note that says “keep three” is called a **Deployment**. You will write one in Act 6. For now it is just a number held in the cluster’s records. Delete a pod and watch the numbers at the top.
 
-- **etcd**: A consistent and highly-available key-value store used as Kubernetes' backing store for all cluster data. Always have a backup plan for etcd's data.
+<Figure
+  width="wide"
+  caption="Wanted is what the Deployment asks for. Actual is how many pods are running. Delete a pod and watch both numbers and the log."
+  invite="Click a pod to delete it"
+  illustrative="Simulated: a small cluster written for this post that follows the rules a real one follows. The clock is simulated too. Names and addresses are made up."
+>
+  <BreakIt />
+</Figure>
 
-- **Controller Manager (kube-controller-manager)**: Runs controller processes that regulate the state of the cluster. Examples include:
-  - Node Controller: Monitors node health and responds when nodes go down
-  - Replication Controller: Maintains the correct number of pods
-  - Endpoints Controller: Populates endpoint objects (service-pod linkage)
-  - Service Account & Token Controllers: Create default accounts and API access tokens
+Here is the idea, in three terms.
 
-- **Cloud Controller Manager (CCM)**: Links the cluster with your cloud provider's API, separating components that interact with the cloud platform from components that only interact with your cluster. This is crucial for multi-cloud deployments.
+The **desired state** is what you wrote down: three copies of this program. The **actual state** is what exists right now. A **controller** is a loop that looks at both and acts on the difference. It runs forever. The Kubernetes documentation uses a thermostat to explain it: you set the temperature you want, and the thermostat turns the heating on or off to bring the room toward it.
 
-- **Scheduler (kube-scheduler)**: Watches for newly created Pods with no assigned node, and selects a node for them to run on based on resource requirements, constraints, and other factors like data locality and inter-workload interference.
+<Figure
+  caption="The same loop twice. Drag the actual value away from the wanted one, then run a round and watch the controller move it back."
+  invite="Drag the actual value"
+>
+  <LoopDial />
+</Figure>
 
-### Data Plane Components
+Notice what the controller never does. It does not wait to be told that something broke. It only compares two numbers, every time it looks. That is why this works for failures nobody reports, such as a machine that loses power and sends no goodbye.
 
-The Data Plane consists of worker nodes that execute and manage the actual containerized applications.
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="desired-state"
+  claim="Kubernetes keeps programs alive because it is told when one crashes, and then fixes that one."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing. It is notified about each crash and reacts to it", narrower: "In the opening, the machine lost power. Who sent the message saying so?" },
+    { label: "It does not fix crashes at all; it only raises an alert", narrower: "You watched it close a gap by itself a moment ago. What did it do?" },
+    { label: "It is never told. It compares wanted with actual, so any gap shows up", correct: true },
+  ]}
+>
 
-- **Kubelet**: An agent that runs on each node in the cluster. It ensures containers are running in a Pod and healthy. The kubelet takes a set of PodSpecs and ensures the containers described are running and in the desired state.
+A dead machine cannot report that it died. The loop never needs the report: two pods where three are wanted is a gap however it came about.
 
-- **Kube-proxy**: A network proxy that runs on each node, implementing part of the Kubernetes Service concept. It maintains network rules that allow network communication to your Pods from inside or outside of your cluster.
+</Choice>
 
-- **Container Runtime**: The software responsible for running containers. Kubernetes supports container runtimes such as containerd, CRI-O, and any implementation of the Kubernetes CRI (Container Runtime Interface).
+What is the part that looks? There is more than one, each with one job. Meet the cast.
 
-## Key Interfaces
+<p className="sb-next">Which part holds the record, which one compares, which one picks a machine, and which one actually starts the program?</p>
 
-Kubernetes leverages several interfaces to interact with external components:
+</Act>
 
-- **Container Runtime Interface (CRI)**: Enables kubelet to use different container runtimes without recompilation. Popular CRI implementations include:
-  - **containerd**: A lightweight, high-performance container runtime that is the default for most Kubernetes deployments
-  - **CRI-O**: A lightweight alternative specifically designed for Kubernetes
-  
-  *Note: Docker is no longer directly compatible with the CRI, and requires dockershim for compatibility (which has been deprecated from the core Kubernetes code since v1.24)*
+<Act id="the-deciders" n={2} title="The deciders" skill="control-plane" recap="The control plane is the brain: the API server (the only front door), etcd (the records), the scheduler (picks machines), the controller manager (runs the loops), and optionally a cloud controller manager. Every other part talks only to the API server.">
 
-- **Container Network Interface (CNI)**: A specification and libraries for writing plugins to configure network interfaces in Linux containers. Popular CNI plugins include Calico, Cilium, and Flannel.
+A cluster has a brain and hands. The brain is the **control plane**: five parts, each with one job. Before you meet them, a question about how they work together.
 
-- **Container Storage Interface (CSI)**: Standardizes the way that Kubernetes orchestration interacts with different storage systems. CSI allows storage vendors to develop a plugin once and have it work across different container orchestration systems.
+<Choice
+  id="a2-hub"
+  kind="predict"
+  skill="control-plane"
+  prompt="The scheduler, the controllers and the machines’ agents all need to read and change the cluster’s records. How do you think they do it?"
+  choices={[
+    { label: "Each of them reads and writes the database directly", narrower: "If every part wrote to the database, who would check that a change is valid before it is saved?" },
+    { label: "They send each other messages: the scheduler tells a machine to start a pod", narrower: "If parts messaged each other, what would happen to a message sent while its receiver was restarting?" },
+    { label: "All of them go through one front door, which is the only part that touches the database", correct: true },
+  ]}
+>
 
-# Using kubectl: The Kubernetes Command-Line Tool
+That front door is the **API server**. It is the centre of the picture below, and nothing else talks to the database.
 
-`kubectl` is the primary command-line interface for interacting with your Kubernetes cluster. It allows you to deploy applications, inspect and manage cluster resources, and view logs.
+</Choice>
 
-## Essential kubectl Resources
+<Figure
+  width="wide"
+  caption="The control plane, with the worker machines dimmed. Click a part to read its one job."
+  invite="Click a part"
+>
+  <MapExplorer focus="control" />
+</Figure>
 
-- [Official Cheatsheet](https://kubernetes.io/docs/reference/kubectl/quick-reference/)
-- [Docker CLI to kubectl Migration Guide](https://kubernetes.io/docs/reference/kubectl/docker-cli-to-kubectl/)
+One sentence each, from the Kubernetes documentation.
 
-## Useful kubectl Commands
+- The **API server** exposes the Kubernetes API. Everything else, including you, goes through it. It checks each request and records it.
+- **etcd** is a consistent, highly available key-value store that holds all the cluster’s data. Always have a backup plan for it.
+- The **scheduler** looks for pods that have no machine yet, and assigns each one to a suitable machine, weighing things like resource needs and constraints.
+- The **controller manager** runs the controllers. Some you will meet: the node controller (watches machines and reacts when one goes quiet), the Deployment and ReplicaSet controllers (keep the right number of pods), the EndpointSlice controller (tracks which pods sit behind a Service) and the ServiceAccount controller.
+- The **cloud controller manager** is optional. It connects the cluster to a cloud provider’s API and keeps that cloud-specific code apart from the rest of the control plane.
+
+In production the control plane usually runs across several computers, often three, so that one failing does not take the brain down.
+
+<Pick
+  id="a2-compare"
+  skill="control-plane"
+  kind="try"
+  prompt="Which part runs the loops that compare wanted with actual and ask for changes?"
+  figure={<MapPick />}
+  answer="controller"
+  answerText="the **controller manager**. It runs the controllers, and each controller is one of the loops from Act 1."
+  narrowers={{
+    scheduler: "The scheduler does one job: it picks a machine for a pod that already exists. Who makes the pod exist in the first place?",
+    apiserver: "The API server checks and stores what it is given. Does it decide anything on its own, or does it wait for a request?",
+    etcd: "etcd only stores records. Does a database ever act on what it holds?",
+    kubelet: "The kubelet works on one machine, for the pods assigned to it. Which part watches the whole cluster?",
+  }}
+  narrower="Look for the part whose job is to run loops over the whole cluster, not to store, check or place anything."
+  hint="Click a part."
+>
+
+Every line in the log of Act 1 that said “wanted 3, found 2” came from a controller.
+
+</Pick>
+
+The control plane only writes things down and decides. Nothing in it starts a program. That is the hands’ job.
+
+<p className="sb-next">When the scheduler writes “worker-2” on a pod, what on worker-2 reads it?</p>
+
+</Act>
+
+<Act id="the-hands" n={3} title="The hands on every machine" skill="node-parts" recap="Each worker machine runs a kubelet (watches for pods assigned to its machine and keeps their containers running), a container runtime (starts containers) and usually kube-proxy (keeps the network rules for Services). The scheduler only writes down a machine name; the kubelet does the starting.">
+
+The scheduler’s entire output is a machine’s name, written on a pod. Someone has to act on it.
+
+<Choice
+  id="a3-flaw"
+  kind="flaw"
+  skill="node-parts"
+  claim="The scheduler picks a machine for the pod and then starts the container on it."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "It only writes a machine’s name on the pod. That machine’s kubelet does the starting", correct: true },
+    { label: "The scheduler does not pick machines, the controller manager does", narrower: "The scheduler’s whole job in the documentation is assigning pods to machines. So is the claim wrong about the picking, or about what comes after?" },
+    { label: "Nothing. Picking a machine and starting the container are one step, done by one part", narrower: "When the scheduler writes a name on the pod, has any container started? Which part of the cluster runs on the chosen machine?" },
+  ]}
+>
+
+The scheduler decides and records. It has no contact with any machine. Each machine’s **kubelet** watches the API server for pods with its own machine’s name on them.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="The same map, now with the parts on every machine in view. Click one to read its job."
+  invite="Click a part"
+>
+  <MapExplorer focus="node" />
+</Figure>
+
+Every worker machine runs three things.
+
+- The **kubelet** is an agent that makes sure the pods assigned to its machine are running, with their containers healthy.
+- The **container runtime** is the software that actually runs containers. The kubelet asks it to pull an image and start one.
+- **kube-proxy** keeps the network rules on the machine that let traffic for a Service reach its pods. It is optional: some network plugins do the same job themselves.
+
+The kubelet does not know how to run containers itself. It asks the runtime through a standard socket, and there are three such sockets where other people’s software plugs in.
+
+<Deep label="The three plug-in interfaces: CRI, CNI and CSI">
+
+- **Container Runtime Interface (CRI)** is where the software that runs containers plugs in. It lets the kubelet use different runtimes without being rebuilt. Examples: containerd, the default for most clusters, and CRI-O.
+- **Container Network Interface (CNI)** is where plugins that set up network interfaces for containers plug in. Examples: Calico, Cilium and Flannel.
+- **Container Storage Interface (CSI)** is where storage systems plug in. A vendor writes one plugin and it works across orchestrators.
+
+Docker Engine does not speak the CRI. Kubernetes used a built-in adapter called dockershim to support it, deprecated in v1.20 and removed in v1.24. Images built with Docker still run everywhere, because they follow the standard image format.
+
+</Deep>
+
+Now put the whole cast to work. The four questions of the opening each have an answer. Match them.
+
+<Match
+  id="a3-match"
+  skill="node-parts"
+  prompt="Put each job with the part that does it."
+  targets={[
+    { id: "kubelet", label: "kubelet", note: "on each machine" },
+    { id: "controller", label: "Controller manager", note: "runs the loops" },
+    { id: "proxy", label: "kube-proxy", note: "on each machine" },
+    { id: "scheduler", label: "Scheduler", note: "control plane" },
+  ]}
+  items={[
+    { id: "notice", label: "Notices that a machine has gone quiet", target: "controller", narrower: "Noticing a gap between what is wanted and what exists is the loops’ work. Which part runs them?" },
+    { id: "decide", label: "Picks the machine for a new pod", target: "scheduler", narrower: "Which part’s whole job is giving a machine to a pod that has none?" },
+    { id: "start", label: "Starts the containers of a pod on its machine", target: "kubelet", narrower: "Which part runs on the machine itself, and works only on pods assigned to it?" },
+    { id: "route", label: "Keeps the rules that send Service traffic to the right pods", target: "proxy", narrower: "Which part on each machine is about network rules, not about starting anything?" },
+  ]}
+/>
+
+<p className="sb-next">Every part is now named. What happens, in order, when you type one command?</p>
+
+</Act>
+
+<Act id="follow-one-request" n={4} title="Follow one request" skill="trace" recap="kubectl apply sends the file to the API server, which checks it and saves it in etcd. A controller sees fewer pods than wanted and creates pod records. The scheduler gives each pod a machine. Each machine’s kubelet sees a pod for it and asks the runtime to start it, then reports back. Every hop is a part watching the API server.">
+
+You run one command: apply a file that says “three copies of this web server”. Before the map plays it, put the steps in order.
+
+<Sort
+  id="a4-order"
+  skill="trace"
+  kind="predict"
+  prompt="Put what happens, from the command to running containers, in order."
+  items={[
+    { id: "send", label: "kubectl sends the file to the API server" },
+    { id: "save", label: "The API server checks it and saves the Deployment in etcd" },
+    { id: "make", label: "A controller sees no pods and creates three pod records" },
+    { id: "place", label: "The scheduler writes a machine’s name on each pod" },
+    { id: "start", label: "Each kubelet asks its runtime to start its pod’s container" },
+  ]}
+  start={["start", "make", "send", "place", "save"]}
+  narrower="Work backwards from a running container. What has to be written down before a kubelet has a pod to start, and before that, before the scheduler has a pod to place?"
+/>
+
+Here is the real sequence, one hop at a time. Each part lights up as its step reaches the screen.
+
+<Steps
+  figure={<Trace />}
+  caption="One kubectl apply, followed through every part. The box under the control plane shows what etcd holds at each step."
+  illustrative="Simulated: the three pods and their machines are an example. A real cluster may choose different machines."
+>
+<Step>
+
+**You apply the file.** `kubectl` does no work of its own. It turns your command into a request and sends it to the API server.
+
+</Step>
+<Step>
+
+**The API server records it.** It checks that the request is valid and that you are allowed to make it, then saves the Deployment in etcd. The cluster now knows what you want. Nothing has moved yet.
+
+</Step>
+<Step>
+
+**A controller sees a gap.** It reads the Deployment: wanted 3. It counts the pods: found 0. It asks the API server to create three pod records. They exist only as records. (Strictly, a Deployment makes a ReplicaSet, and the ReplicaSet’s controller makes the pods. Act 6 opens that up.)
+
+</Step>
+<Step>
+
+**The scheduler gives each pod a machine.** It watches for pods with no machine. For each it weighs the machines and writes one name on the pod.
+
+</Step>
+<Step>
+
+**The kubelets start them.** Each kubelet watches for pods with its own machine’s name. It sees one, and asks the container runtime to pull the image and start the container.
+
+</Step>
+<Step>
+
+**Status flows back.** The kubelets tell the API server the pods are running. The API server saves that too.
+
+</Step>
+<Step>
+
+**The loop closes.** The controller looks again: wanted 3, found 3. There is nothing to do, so it waits and keeps watching.
+
+</Step>
+</Steps>
+
+Now predict each hop yourself. Pods exist, and none has a machine.
+
+<Pick
+  id="a4-next"
+  skill="trace"
+  kind="predict"
+  prompt="In etcd there are three pod records and none has a machine. Which part acts next?"
+  figure={<TracePick stage="unscheduled" />}
+  answer="scheduler"
+  answerText="the **scheduler**. It acts on any pod that has no machine."
+  narrowers={{
+    kubelet: "A kubelet only acts on pods that already name its own machine. Does any of these pods name one?",
+    controller: "The controller’s work is done: the pods exist. What is still missing from each pod?",
+    apiserver: "The API server only stores what it is sent. Which part will send it the missing piece?",
+    etcd: "etcd stores records and never acts. Which part writes the missing piece?",
+  }}
+  narrower="Look at what is missing from the pod records in the box: each has no machine. Which part fills that in?"
+  hint="Click a part."
+>
+
+The pod records are complete except for one field, and the scheduler’s job is to fill it in.
+
+</Pick>
+
+<Pick
+  id="a4-then"
+  skill="trace"
+  kind="predict"
+  prompt="Now each pod has a machine’s name on it. Which part acts next?"
+  figure={<TracePick stage="assigned" />}
+  answer="kubelet"
+  answerText="the **kubelet** on each pod’s machine."
+  narrowers={{
+    scheduler: "The scheduler’s job ended when it wrote the names. What is left to do with a pod that has a machine?",
+    controller: "There are three pods for three wanted. Has the controller anything to fix yet?",
+    runtime: "The runtime starts containers, but only when asked. Which part asks it?",
+    apiserver: "The API server only stores and checks. Which part would act on a pod’s machine name?",
+  }}
+  narrower="Only one part runs on the machine a pod has been given. Which one?"
+  hint="Click a part."
+>
+
+A kubelet reads the pod, sees its machine’s name, and gets to work.
+
+</Pick>
+
+Look back at what each part did. The controller compared a number wanted with a number found. Does the scheduler, or the kubelet, do anything of the same kind?
+
+<Choice
+  id="a4-loop"
+  role="callback"
+  kind="connect"
+  skill="desired-state"
+  prompt="Each part acted once in that sequence. What was each one comparing?"
+  choices={[
+    { label: "Each compared what the records say should be with what exists, for its own kind of gap", correct: true },
+    { label: "Each waited for a message from the part before it, and acted when that message arrived", narrower: "Look at the map: does any part send a message straight to another? What do they all watch?" },
+    { label: "Each compared the time since the last message with a time limit, and acted when it ran out", narrower: "Nothing in the sequence mentions timers. What did the controller compare when it acted?" },
+  ]}
+>
+
+It is the same loop as in Act 1, run by four different parts. Each one watches the records for one kind of gap, and closes it.
+
+</Choice>
+
+<Choice
+  id="a4-why"
+  kind="explain"
+  skill="trace"
+  prompt="No part calls another directly. They all watch the API server. Why is that easier to keep working?"
+  choices={[
+    { label: "It is faster, because one shared server is quicker than many direct calls between parts", narrower: "Speed is not what it buys. If the scheduler is being restarted when a pod is created, what would a direct call to it do?" },
+    { label: "A part that was down can catch up later from the records, so each can restart on its own", correct: true },
+    { label: "Only the API server has a network address, so the other parts cannot call each other", narrower: "Every part can reach the API server, so each one has an address. What does a record in etcd give a part that was down that a message does not?" },
+  ]}
+>
+
+The pod record is still in etcd when the scheduler comes back, so it places the pod then. A message sent to a scheduler that was down would be gone. Because the records hold what is wanted, not what was announced, each part can fail and restart on its own.
+
+</Choice>
+
+<p className="sb-next">That sequence started from a file you did not write. What does the smallest useful file look like?</p>
+
+</Act>
+
+<Act id="your-first-pod" n={5} title="Your first pod" skill="manifest" recap="A pod is the smallest deployable unit: one or more containers. A manifest has apiVersion, kind, metadata (name and labels) and spec. The API server rejects an invalid manifest before saving anything. kubectl get, describe, logs, exec and delete cover most of what you need. A bare pod has no controller, so if it is deleted it stays deleted.">
+
+A **pod** is the smallest thing Kubernetes can run: one container, or a few that must live and die together. You describe one in a file called a **manifest**, written in YAML. Every manifest has four parts.
+
+- `apiVersion` and `kind` say what sort of object this is.
+- `metadata` gives it a name, and **labels**: small tags such as `app: nginx` that other objects will use to find it.
+- `spec` says what you want: here, one container, its image, and a port.
+- `resources` (inside the container) sets limits so it cannot use more than it is given.
+
+Three lines are blank below. Before you fill them in, a question about what happens if one is missing.
+
+<Choice
+  id="a5-missing"
+  kind="predict"
+  skill="manifest"
+  prompt="You apply a manifest that has no image line. Where does it fail?"
+  choices={[
+    { label: "At the kubelet, when it tries to start a container with no image", narrower: "The kubelet only sees pods that were saved. Was this pod ever saved?" },
+    { label: "At the scheduler, which refuses to place a pod without an image", narrower: "The scheduler places pods that already exist as records. Has this one been saved as a record?" },
+    { label: "At the API server, which checks the manifest before saving anything", correct: true },
+  ]}
+>
+
+The API server is the front door. An invalid request is refused there, and nothing is saved, so no other part ever hears about it.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="The manifest is on the left, with three blanks. Choose a value for each and apply it. Try leaving the image blank first, then try the typo."
+  invite="Fill the blanks and apply"
+  illustrative="Simulated: the cluster and the terminal are written for this post, and their output follows the shape of real kubectl output. Names and addresses are made up."
+>
+  <PodEditor />
+</Figure>
+
+Two outcomes are worth reading slowly. A blank image never gets saved: the API server answers straight away with `spec.containers[0].image: Required value`. A typo in the tag is different. The manifest is valid, so it is saved and placed, and the failure comes later and from a different part: the kubelet’s runtime cannot find that tag, and the pod sits in `ImagePullBackOff`. Port and label are optional for a pod to run. The label matters in Act 7.
+
+When something is wrong you do not guess. You ask the cluster, with a few commands.
+
+<Choice
+  id="a5-describe"
+  kind="apply"
+  skill="manifest"
+  prompt="A pod’s status is ImagePullBackOff. Which command tells you why?"
+  choices={[
+    { label: "`kubectl logs nginx`", narrower: "logs shows what the program inside wrote. Has a program started in this pod yet?" },
+    { label: "`kubectl get pods -o wide`", narrower: "That lists pods and their status, but the status is the thing you already have. Which command explains it, with the events from the scheduler and kubelet?" },
+    { label: "`kubectl describe pod nginx`", correct: true },
+  ]}
+>
+
+`describe` ends with the pod’s **events**: what the scheduler and the kubelet did or tried, with the reason when it failed. Here they say the image tag was not found.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="Pick what you want to do, then the command. The terminal prints what kubectl prints for that pod. Switch the pod to the broken one and try the same commands."
+  invite="Pick a goal, then a command"
+  illustrative="Simulated: nothing runs here. The output follows the shape of real kubectl output for the same situation, with made-up names and addresses."
+>
+  <KubectlTerminal />
+</Figure>
+
+The commands from this act, and the file, all in one place.
+
+<Deep label="The kubectl commands, the pod manifest and the whole first-pod walk-through">
+
+Two references worth keeping: the [official cheatsheet](https://kubernetes.io/docs/reference/kubectl/quick-reference/) and the [Docker CLI to kubectl guide](https://kubernetes.io/docs/reference/kubectl/docker-cli-to-kubectl/).
 
 ```bash
 # Get cluster information
@@ -122,13 +513,7 @@ kubectl logs <pod-name>
 kubectl exec -it <pod-name> -- /bin/bash
 ```
 
-# Creating Your First Pod
-
-A Pod is the smallest deployable unit in Kubernetes. Let's create a simple NGINX pod to understand the basics.
-
-## Step 1: Create a Pod Manifest
-
-Create a file named `nginx-pod.yaml` with the following content:
+Step 1. Save this as `nginx-pod.yaml`.
 
 ```yaml
 apiVersion: v1
@@ -149,25 +534,16 @@ spec:
           cpu: "500m"
 ```
 
-This manifest defines:
-- A Pod resource with the name "nginx"
-- Labels for organization and selection
-- A single container using the nginx:1.14.2 image
-- Port 80 exposed from the container
-- Resource limits to ensure the container doesn't consume too many resources
+That file defines a Pod called nginx, with a label for organisation and selection, one container using the `nginx:1.14.2` image, port 80 exposed from the container, and resource limits so the container cannot use more than it is given.
 
-## Step 2: Create the Pod
-
-Apply the manifest to your cluster:
+Step 2. Create the pod.
 
 ```bash
 kubectl apply -f nginx-pod.yaml
 pod/nginx created
 ```
 
-## Step 3: Verify Pod Status
-
-Check that your pod is running:
+Step 3. Check that it is running.
 
 ```bash
 kubectl get pods -o wide
@@ -176,17 +552,13 @@ NAME    READY   STATUS    RESTARTS   AGE     IP           NODE                  
 nginx   1/1     Running   0          8m10s   10.42.0.14   lima-rancher-desktop   <none>           <none>
 ```
 
-## Step 4: Access the Pod
-
-Forward a local port to the pod to access it:
+Step 4. Forward a local port to the pod and fetch the welcome page.
 
 ```bash
 kubectl port-forward nginx 8080:80
 Forwarding from 127.0.0.1:8080 -> 80
 Forwarding from [::1]:8080 -> 80
 ```
-
-Now you can access the NGINX welcome page from your local machine:
 
 ```bash
 curl http://localhost:8080
@@ -198,22 +570,71 @@ curl http://localhost:8080
 </html>
 ```
 
-## Step 5: Clean Up
-
-When you're finished, delete the pod:
+Step 5. Clean up.
 
 ```bash
 kubectl delete pod nginx
 pod "nginx" deleted
 ```
 
-# Beyond Pods: Working with Higher-Level Controllers
+</Deep>
 
-While Pods are the basic building blocks, in real-world scenarios you'll typically use higher-level controllers:
+That last command deleted a pod. Here is the question this whole act was heading for.
 
-## Deployments
+<Choice
+  id="a5-bare"
+  kind="predict"
+  skill="manifest"
+  prompt="You created this pod with kubectl apply and nothing else. You delete it. Does it come back?"
+  choices={[
+    { label: "Yes. The API server keeps the manifest and starts it again", narrower: "In Act 1 something put a deleted pod back. What did that something have on record that said how many pods to keep?" },
+    { label: "Yes, after a few minutes, once the controller manager notices", narrower: "What would the controller compare? What record says “there should be an nginx pod”, once the pod object itself is gone?" },
+    { label: "No. Nothing in the cluster says there should be one, so nothing makes one", correct: true },
+  ]}
+>
 
-Deployments manage ReplicaSets, which in turn manage Pods. They provide declarative updates, rollback capability, and scaling.
+Try it below. A bare pod is just an object. The pods in Act 1 came back because a Deployment wanted three of them. Without that, there is no wanted state to compare against.
+
+</Choice>
+
+<Figure
+  caption="One pod with nothing above it. Delete it."
+  invite="Click the pod"
+  illustrative="Simulated: a small cluster written for this post. Names and addresses are made up."
+>
+  <BarePodLab />
+</Figure>
+
+Now check the act’s idea against Act 4. Think back to the first row of the terminal: the bad manifest was refused with no pod saved.
+
+<Choice
+  id="a5-reject"
+  role="callback"
+  kind="apply"
+  skill="trace"
+  prompt="A manifest with a misspelled field name is refused with an error. Which part refused it, and why did no other part react?"
+  choices={[
+    { label: "The scheduler refused it, and the kubelet never heard about it", narrower: "Does the scheduler see requests, or only pod records that were saved? Which part receives your request first?" },
+    { label: "The API server refused it before saving anything, so there was no record for any part to watch", correct: true },
+    { label: "The kubelet refused it when it tried to start the pod, and the others did not notice", narrower: "The kubelet acts on pods assigned to its machine. Would a pod that was never saved ever be assigned to one?" },
+  ]}
+>
+
+Every other part only reacts to what is in the records. A request the API server refuses never becomes a record.
+
+</Choice>
+
+<p className="sb-next">A bare pod is not enough: nothing keeps it alive. What tells the cluster to always keep three?</p>
+
+</Act>
+
+<Act id="deployments" n={6} title="Deployments" skill="deployments" recap="A Deployment manages ReplicaSets, which manage pods. You write how many copies and which image. Controllers keep the count right: a deleted pod is replaced at once; a machine that goes silent is given about 50 seconds to be marked NotReady and then, by default, five more minutes before its pods are replaced elsewhere; a new image is rolled out a few pods at a time so some are always available.">
+
+The fix is to write down what you want: three copies of this pod, always. That object is a **Deployment**. It manages a **ReplicaSet**, which is the thing that counts pods and keeps the number right. The Deployment adds declarative updates, scaling and rollback on top.
+
+Here is the manifest.
+
+<Deep label="The Deployment manifest" open>
 
 ```yaml
 apiVersion: apps/v1
@@ -239,9 +660,166 @@ spec:
         - containerPort: 80
 ```
 
-## Services
+`replicas` is the number you want. `selector` says which pods are this Deployment’s: those whose label is `app: nginx`. `template` is the pod to make, the same manifest as before with no name, because the names are generated.
 
-Services provide a stable endpoint to access pods, handling IP changes and load balancing.
+</Deep>
+
+You will break this cluster four ways. Predict each one first. The first is the slowest.
+
+<Choice
+  id="a6-machine"
+  kind="predict"
+  skill="deployments"
+  prompt="worker-2 loses power, with its pod on it. Roughly how long until three pods are running again, with default settings?"
+  choices={[
+    { label: "Under ten seconds", narrower: "Does the cluster know a machine died at the instant it did? What does it have to see first?" },
+    { label: "About a minute", narrower: "The node controller marks the machine unhealthy after about 50 seconds. Does it replace the pods then, or does it wait for something more?" },
+    { label: "About six minutes", correct: true },
+  ]}
+>
+
+A machine that is off sends nothing, so it takes about 50 seconds of silence before the node controller marks it **NotReady**. Its pods then carry a default wait of five minutes before they are marked for deletion and replaced elsewhere. Both are defaults that can be changed. The wait is a kindness: a machine that reboots in two minutes keeps its pods.
+
+</Choice>
+
+<Figure
+  width="page"
+  caption="The Deployment, the ReplicaSets it manages, and its pods. Delete a pod, switch off a machine, change the image, or change replicas. The log shows which controller does what."
+  invite="Try the four changes"
+  illustrative="Simulated: a small cluster written for this post that follows the rules a real one follows: 25% extra pods and 25% unavailable during an update, rounded as Kubernetes rounds them. The clock is simulated. Names and addresses are made up."
+>
+  <DeployLab />
+</Figure>
+
+Now the image change. Changing the image edits the pod template, and a different template means a different set of pods.
+
+<Choice
+  id="a6-image"
+  kind="predict"
+  skill="deployments"
+  prompt="You change the image from 1.14.2 to 1.16.1. What happens to the three running pods?"
+  choices={[
+    { label: "All three are stopped, then three new ones are started", narrower: "That would leave the app down for a moment. By default a Deployment lets at most 25% of its pods be unavailable: how many of three is that, rounding down?" },
+    { label: "Each is updated in place, with the new image swapped into the running container", narrower: "A pod’s containers are created from its spec. Where would a change to a running pod’s image come from?" },
+    { label: "A new pod is added first, and old ones are removed one at a time as the new ones become ready", correct: true },
+  ]}
+>
+
+The Deployment makes a **new ReplicaSet** for the new template and scales it up while scaling the old one down. By default it may have 25% extra pods (rounded up: 1) and 25% unavailable (rounded down: 0), so with three copies it adds one new pod, waits for it, removes one old pod, and repeats. The old ReplicaSet is kept at zero pods so you can roll back. The pod names change too, because each carries a hash of its template.
+
+</Choice>
+
+Try the third image, 1.16.99. That tag does not exist. The new pod cannot pull its image, so it never becomes ready, and the three old pods are never removed. A bad rollout stalls with the old version still serving. That is the same comparison as before: the wanted count is not met, so the loop keeps trying.
+
+<NumberAnswer
+  id="a6-scale"
+  kind="apply"
+  skill="deployments"
+  prompt="Three pods are running. You set replicas to 5. How many new pods are created?"
+  answer={2}
+  label="New pods"
+  hints={{
+    "5": "That is the total wanted. Three already exist and are running.",
+    "3": "Those are the ones that already exist. The gap between wanted and actual is the number to create.",
+  }}
+  narrower="The controller creates the difference between wanted and found. What is 5 minus 3?"
+>
+
+5 wanted, 3 found: create 2. The three that exist are not touched.
+
+</NumberAnswer>
+
+<Choice
+  id="a6-who"
+  role="callback"
+  kind="connect"
+  skill="control-plane"
+  prompt="Which part from Act 2 is doing all of this: replacing pods, scaling, rolling out?"
+  choices={[
+    { label: "The scheduler, which makes sure the right number of pods has been placed on machines", narrower: "The scheduler gives a machine to pods that exist. Who decides how many pods should exist?" },
+    { label: "The kubelet, which restarts the pods that stopped on its own machine", narrower: "A kubelet works on the pods for one machine. When a whole machine goes dark, which part still sees the gap?" },
+    { label: "A controller, run by the controller manager, comparing pods wanted with pods found", correct: true },
+  ]}
+>
+
+The Deployment and ReplicaSet controllers are loops in the controller manager. They count pods and ask the API server for more or fewer.
+
+</Choice>
+
+<Choice
+  id="a6-scale-trace"
+  role="callback"
+  kind="apply"
+  skill="trace"
+  prompt="You edit replicas from 3 to 5 and apply the file. Which parts of the journey from Act 4 run?"
+  choices={[
+    { label: "The API server saves 5, a controller creates two pods, and the scheduler and two kubelets place and start them", correct: true },
+    { label: "All of it, for five brand new pods, as if the Deployment had never been applied before", narrower: "Three pods are already running and match what you want. Does anything need to touch them?" },
+    { label: "Only the kubelets, since the machines for the new pods are already known", narrower: "The two new pods have no machine yet. Which part gives them one?" },
+  ]}
+>
+
+The same sequence, for the gap: two pods. Everything that already matches is left alone.
+
+</Choice>
+
+<p className="sb-next">Every replacement pod has a new IP address. How does another program keep finding the app?</p>
+
+</Act>
+
+<Act id="services" n={7} title="Services" skill="services" recap="Pods come and go, and each new pod has a new IP address. A Service gives a set of pods one steady address. It sends traffic to the ready pods whose labels match its selector, tracked in EndpointSlices, and kube-proxy makes the routing rules on each machine. Change a pod’s label and it drops out.">
+
+A second program calls the web app. It noted the IP address of one pod and uses that. Then the pod is deleted.
+
+<Choice
+  id="a7-ip"
+  kind="predict"
+  skill="services"
+  prompt="The caller uses one pod’s IP. You delete that pod. The Deployment starts a replacement. What does the caller see?"
+  choices={[
+    { label: "Nothing unusual: the replacement takes over the same IP address", narrower: "The replacement is a new pod, started on whichever machine the scheduler picks. Is an IP address something that moves from one pod to another?" },
+    { label: "Its calls fail: the replacement has a different IP, and nothing told the caller", correct: true },
+    { label: "The cluster redirects the calls to the replacement automatically", narrower: "Who would do the redirecting? What tells the cluster that this caller is using that particular IP?" },
+  ]}
+>
+
+A pod is disposable. Its IP address lasts only as long as the pod. A replacement is a new pod, so it gets a new address.
+
+</Choice>
+
+Try it. The caller can call either a pod’s IP or the Service’s address. Delete the pod it is using.
+
+<Figure
+  width="wide"
+  caption="A Service in front of the pods. Select a pod, then delete it or change its label, and see which address keeps answering."
+  invite="Select a pod"
+  illustrative="Simulated: a small cluster written for this post. Names and addresses are made up."
+>
+  <ServiceLab />
+</Figure>
+
+A **Service** is one steady name and IP address in front of a group of pods. The address never changes while the Service exists. Behind it, Kubernetes keeps a list of the pods that should get traffic: the **ready** pods whose labels match the Service’s **selector**. The list is kept as EndpointSlices, and the older Endpoints object is deprecated in their favour. On each machine, kube-proxy turns the list into routing rules.
+
+That is why the label on the pod mattered from the start. The selector is the only link between a Service and its pods.
+
+<Choice
+  id="a7-label"
+  role="callback"
+  kind="apply"
+  skill="manifest"
+  prompt="A pod’s label is changed from app: nginx to app: debug. The Service selects app: nginx. What happens?"
+  choices={[
+    { label: "The Service stops sending to it, and the Deployment makes a replacement, since only two pods match", correct: true },
+    { label: "Nothing happens, because labels are only notes and change no behaviour at all", narrower: "Try it in the figure. What happens to the list of addresses the Service sends to?" },
+    { label: "The pod is deleted at once, because its label no longer matches the Deployment’s selector", narrower: "Does the Deployment delete pods whose label stops matching? Look at what it does with a pod it no longer counts." },
+  ]}
+>
+
+A common debugging trick: relabel a misbehaving pod and it is taken out of service and out of the Deployment’s count, but stays alive for you to inspect.
+
+</Choice>
+
+<Deep label="The Service manifest" open>
 
 ```yaml
 apiVersion: v1
@@ -257,18 +835,183 @@ spec:
   type: ClusterIP
 ```
 
-# Next Steps
+`selector` picks the pods. `port` is where the Service listens, and `targetPort` is the port on the pods that the traffic goes to. The type `ClusterIP` is the default: the address is reachable from inside the cluster only.
 
-Now that you've gotten a taste of Kubernetes basics, consider exploring:
+</Deep>
 
-- **ConfigMaps and Secrets**: For managing configuration
-- **Volumes and Persistent Storage**: For data that needs to survive container restarts
-- **Ingress Controllers**: For sophisticated HTTP routing
-- **Helm**: The Kubernetes package manager
-- **Operators**: For managing complex applications
+Now go back to 3 a.m. with every part named. This is the opening, played in slow motion.
 
-Happy Kubernetes journey!
+<Steps
+  figure={<NightReplay />}
+  caption="The opening, replayed with each part named. The lit parts are the ones acting at that step."
+  illustrative="Simulated: the times and the pod numbering follow the defaults described in Act 6. Names are made up."
+>
+<Step>
 
+**The machine goes dark.** worker-2 loses power and says nothing. Its three pods, as far as the records go, are still Running.
 
+</Step>
+<Step>
 
+**Someone notices.** The node controller, part of the controller manager, sees that worker-2 has stopped reporting. After about 50 seconds it marks the machine NotReady. Its pods stop counting as ready, and the Service stops sending them traffic.
 
+</Step>
+<Step>
+
+**Someone decides to replace it.** The pod’s default wait runs out. The pod is marked for deletion, and the Deployment’s controller sees one pod short and asks for a new one.
+
+</Step>
+<Step>
+
+**Someone picks a machine.** The scheduler gives the new pod a machine, and skips the silent worker-2.
+
+</Step>
+<Step>
+
+**Someone starts it.** The kubelet on the chosen machine sees a pod for it and has its runtime start the container.
+
+</Step>
+<Step>
+
+**Someone tells everyone else.** Once the new pod is ready, the EndpointSlice controller adds it to the Service’s list, and kube-proxy on every machine updates its rules. Callers of the Service never changed their address.
+
+</Step>
+</Steps>
+
+Four questions, four parts, and nobody woke up. Each was a loop comparing what should be true with what is.
+
+Where to go from here, each a step this post did not take:
+
+- **ConfigMaps and Secrets** keep configuration and sensitive values outside the image.
+- **Volumes and persistent storage** keep data that must outlive a container.
+- **Ingress controllers** route HTTP traffic from outside the cluster to Services.
+- **Helm** is a package manager for Kubernetes: a bundle of manifests you can install and upgrade together.
+- **Operators** are controllers written for one complex application, so the same loop manages a database or a message queue.
+
+<p className="sb-next">One last thing: the brain itself is just software. What if it goes down?</p>
+
+</Act>
+
+## One more, for the curious
+
+<Choice
+  id="edge-cp-down"
+  role="edge"
+  kind="edge"
+  skill="control-plane"
+  prompt="The whole control plane goes down for ten minutes, while the worker machines keep running. What happens to the pods that are already running, and what cannot happen?"
+  choices={[
+    { label: "Every pod stops, because the kubelets lose their instructions", narrower: "A kubelet already has the pods assigned to its machine, and the runtime keeps their containers going. What does it need the API server for?" },
+    { label: "The pods keep running, and failed pods and machines are still replaced, because the kubelets do it", narrower: "Replacing a pod that is gone, or moving pods off a dead machine, is the work of a controller. Is the controller manager running?" },
+    { label: "The pods keep running. Nothing new can be scheduled, scaled, updated or replaced until the control plane returns", correct: true },
+  ]}
+>
+
+Running containers do not depend on the brain for every moment. A kubelet keeps its containers going and can restart a crashed container in place. What stops is everything that needs a decision: no new pods, no scaling, no rollouts, no replacement for a lost pod or machine, and `kubectl` cannot reach the cluster. It is why the control plane is usually run on several computers.
+
+</Choice>
+
+## Check yourself
+
+One question for each skill, in mixed order, then one that needs several at once, and last, how you would explain the central idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-service"
+    skill="services"
+    prompt="Why give callers a Service’s address rather than a pod’s?"
+    choices={[
+      { label: "Pods are replaced and get new addresses. A Service’s address stays, and it finds the ready pods", correct: true },
+      { label: "Pod addresses are hidden from other pods, so only a Service can be called", narrower: "Other pods can see a pod’s address. What happens to that address when the pod is replaced?" },
+      { label: "A Service starts more pods when traffic is high, and removes them when it drops", narrower: "A Service routes traffic. Which object decides how many pods exist?" },
+  ]}
+  />
+  <Choice
+    id="f-desired"
+    skill="desired-state"
+    prompt="Which is the better description of how Kubernetes keeps three copies running?"
+    choices={[
+      { label: "Each pod watches its own health and clones itself when it is about to fail", narrower: "A pod is a set of containers. Which part compares the number of pods with the number wanted?" },
+      { label: "It is told when a pod fails and runs a repair script for that failure", narrower: "A machine that lost power cannot tell anyone. How is its loss found?" },
+      { label: "It keeps comparing what should exist with what does, and acts on any difference", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-node"
+    skill="node-parts"
+    prompt="A pod has been assigned to worker-3, but no container ever starts there. Which part would you look at first?"
+    choices={[
+      { label: "The scheduler on the control plane", narrower: "The scheduler has done its job: the pod has a machine. Which part acts next, on that machine?" },
+      { label: "etcd, because the record may be missing", narrower: "The pod record exists, because it names worker-3. Which part reads it on that machine?" },
+      { label: "The kubelet on worker-3, and its container runtime", correct: true },
+  ]}
+  />
+  <Choice
+    id="f-cp"
+    skill="control-plane"
+    prompt="Which part holds the cluster’s records, and which part is the only one that talks to it?"
+    choices={[
+      { label: "etcd holds them, and the API server is the only part that talks to it", correct: true },
+      { label: "The API server holds them, and the scheduler is the only part that talks to it", narrower: "The scheduler reads pods through the API server like everything else. Which part is a database?" },
+      { label: "etcd holds them, and every part reads and writes it directly", narrower: "If every part wrote to the database directly, who would check that each change is valid?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-surge"
+    skill="deployments"
+    prompt="A Deployment asks for 4 replicas. During a rollout it may have at most 25% extra pods, rounded up. What is the most extra pods it can have at once?"
+    answer={1}
+    label="Extra pods"
+    hints={{
+      "0": "25% of 4 is exactly 1. There is nothing to round.",
+      "4": "That is the number of replicas, not the extra. Take 25% of 4.",
+    }}
+    narrower="Work out 25% of 4. Rounding up does not change a whole number."
+  />
+  <Choice
+    id="f-trace"
+    skill="trace"
+    prompt="You apply a new Deployment. Which part is the first to notice that it has no pods?"
+    choices={[
+      { label: "The scheduler, which looks for pods that have no machine yet", narrower: "The scheduler looks for pods that exist but have no machine. Are there any pods yet?" },
+      { label: "A controller, run by the controller manager", correct: true },
+      { label: "The kubelets, which look for pods assigned to their machines", narrower: "A kubelet acts on pods assigned to its machine. Are there any pods yet?" },
+    ]}
+  />
+  <Choice
+    id="f-manifest"
+    skill="manifest"
+    prompt="A manifest is valid but the image tag does not exist. What does kubectl apply print, and what happens next?"
+    choices={[
+      { label: "An error from the API server, and nothing is saved", narrower: "The API server checks that the manifest is well formed. Does it check that a tag exists in a registry?" },
+      { label: "pod/nginx created, and the pod later shows ImagePullBackOff", correct: true },
+      { label: "Nothing at first: apply waits until the image is found", narrower: "apply returns as soon as the object is saved. Who tries to pull the image, and when?" },
+    ]}
+  />
+  <Choice
+    id="f-pending"
+    skills={["trace", "control-plane", "manifest"]}
+    prompt="“I applied my Deployment and kubectl get pods shows three pods stuck in Pending.” Which step of the journey did not happen, which part is responsible, and which command tells you why?"
+    choices={[
+      { label: "The scheduler has not given them a machine. kubectl describe pod shows why, in Events", correct: true },
+      { label: "The Deployment controller has not created them yet. kubectl get nodes will say why", narrower: "The pods are listed, so the controller did its part. Which step comes after the pod records exist?" },
+      { label: "The kubelet could not start the containers. kubectl logs will say why they failed", narrower: "Pending, with no machine, means no kubelet has been asked yet. Which part gives a pod a machine?" },
+  ]}
+  >
+
+The pod records exist, so the request and the controller did their parts. What did not happen is the scheduler’s step: a pod in Pending with no machine. The Events at the end of `kubectl describe pod` show the scheduler’s reason, such as no machine having enough room.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="desired-state"
+    prompt="A colleague asks what makes Kubernetes “self-healing”. Which explanation would you give?"
+    choices={[
+      { label: "Every container watches its own health and restarts itself, so no central part is needed for the repair.", narrower: "Who restarts a pod when its whole machine loses power? A container on that machine cannot." },
+      { label: "You store what should be true. Controllers keep comparing it with what exists and fix any difference, even for failures nobody reported.", correct: true },
+      { label: "A monitoring part sends an alert to an engineer, who then runs a command to repair the failed pod.", narrower: "In the opening nobody was awake. What did the repair?" },
+    ]}
+  />
+</CheckYourself>

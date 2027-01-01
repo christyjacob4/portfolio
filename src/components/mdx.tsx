@@ -339,10 +339,22 @@ let components = {
   BiasAccumulation,
 }
 
-export function CustomMDX(props) {
+// Story posts (frontmatter `layout: story`) also get the story components and
+// their own figures (src/components/story/mdx-components.ts). They are imported
+// only when needed so other posts load exactly what they did before.
+export async function CustomMDX(props) {
+  const { story, ...rest } = props
+  // `story` is the post's slug.
+  const storyMdx = story
+    ? await (await import('./story/mdx-components')).storyMdxComponentsFor(story)
+    : {}
   return MDXRemote({
-    ...props,
-    components: { ...components, ...(props.components || {}) },
+    ...rest,
+    components: {
+      ...components,
+      ...storyMdx,
+      ...(props.components || {}),
+    },
     options: {
       mdxOptions: {
         remarkPlugins: [

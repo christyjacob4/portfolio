@@ -1,141 +1,587 @@
 ---
 title: "Optimizers & Training - Making Neural Networks Learn Faster"
 publishedAt: "2026-03-21"
-summary: "From vanilla SGD to Adam and beyond - how modern optimizers navigate loss landscapes, and why the choice of optimizer can make or break your model."
+summary: "Two runs of the same digit network, five epochs each, one line of code apart: 91.4% against 97.3%. Roll balls down a long narrow valley, give gradient descent a memory, give every weight its own step size, and see what each fix buys on real training runs."
 image: "/blog/optimizers/cover.jpg"
 published: true
+layout: story
 ---
 
-Swapping one line of code pushed our digit classifier from 93.6% to 97.4% accuracy. Same model, same data, same training loop. The only change was the optimizer.
+<p className="sb-lede">Two training runs. Same network, same data, same five epochs.</p>
 
-That gap is worth understanding. Optimization is the part of deep learning most practitioners treat as a black box - pick Adam, tune the learning rate, ship it. But the optimizer is doing something profound: it's navigating a loss landscape with billions of dimensions, where the wrong strategy gets you stuck in a ravine while the right one finds paths the gradient alone would never reveal.
+The last post ended with a network that reads handwritten digits: 101,770 numbers, trained by plain gradient descent to 91.4% correct on 10,000 test images it had never seen.
 
-## Why Vanilla SGD Fails
+Here is that run again, next to a second one. Both start from the same 101,770 starting numbers, see the same 60,000 training images, in batches of 64, for five epochs. Exactly one line of the training program differs.
 
-**Stochastic Gradient Descent** computes the gradient on a small batch and steps in the direction of steepest descent:
+<Figure
+  caption="Two real runs of the digit network. Each line shows how many of the 10,000 test images that run gets wrong, out of 100, as training goes on. Both axes are logarithmic, so equal distances mean equal ratios."
+  width="wide"
+>
+  <TwoRuns />
+</Figure>
+
+Run B gets about three times fewer images wrong.<Note>Three runs that differ only in their starting weights gave 97.3%, 97.3% and 97.4%, so a tenth of a point is noise.</Note> The difference is only in how the weights are moved once the slopes are known.
+
+<Choice
+  id="open-line"
+  role="practice"
+  kind="predict"
+  skill="valley"
+  prompt="Which line of the training program is not the same in the two runs?"
+  choices={[
+    { label: "The line that builds the network, so run B has more layers", narrower: "Both runs start from the same 101,770 numbers. Which part of the program decides how those numbers are changed after each batch?" },
+    { label: "The line that creates the optimizer", correct: true },
+    { label: "The line that loads the data, so run B sees more images", narrower: "Each run sees the same 60,000 training images five times. Which line takes the slopes and decides how far each weight moves?" },
+  ]}
+>
+
+An **optimizer** is the part of the training loop that turns slopes into moves. Run A used `torch.optim.SGD(model.parameters(), lr=0.01)`, the plain rule from the last post. Run B used `torch.optim.Adam(model.parameters(), lr=0.001)`.
+
+</Choice>
+
+So here is the question this post answers: **what does that one line do that is worth six points?** We will build the answer in pieces, and each piece exists because the one before it broke something. This is part two of a seven-part course, and it assumes only the last post: a loss, its slope for each weight, and the rule *new weight = weight − step size × slope*.
+
+<Diagnostic>
+  <Choice
+    id="d1-update"
+    skill="valley"
+    prompt="The slope of the loss for one weight is +2 and the step size is 0.1. Plain gradient descent changes the weight by:"
+    choices={[
+      { label: "+0.2" },
+      { label: "−0.2", correct: true },
+      { label: "−2" },
+    ]}
+  />
+  <Choice
+    id="d2-valley"
+    skill="valley"
+    folds={["the-zigzag"]}
+    prompt="A valley is 100 times steeper across than along. With one step size, plain gradient descent will:"
+    choices={[
+      { label: "Roll straight down the middle to the bottom" },
+      { label: "Stop at the first place where the slope is zero" },
+      { label: "Bounce across while crawling along", correct: true },
+    ]}
+  />
+  <Choice
+    id="d3-adam"
+    skills={["momentum", "adam"]}
+    folds={["memory", "a-step-size-per-weight"]}
+    prompt="Adam keeps two running averages for every weight. One is the average of its slopes. What is the other?"
+    choices={[
+      { label: "The average of the loss" },
+      { label: "The average of the weight itself" },
+      { label: "The average of its squared slopes", correct: true },
+    ]}
+  />
+  <Choice
+    id="d4-adamw"
+    skill="adamw"
+    folds={["the-bug-in-adam"]}
+    prompt="In AdamW, where is weight decay applied?"
+    choices={[
+      { label: "It is added to the slope, before Adam scales it" },
+      { label: "To the step size, making it smaller over time" },
+      { label: "Directly to the weight, outside Adam’s scaling", correct: true },
+    ]}
+  />
+</Diagnostic>
+
+<Act id="the-zigzag" n={1} title="The zigzag" skill="valley" recap="Some directions in the loss are steep and some are gentle. One step size must be small enough for the steepest, so it is far too small for the gentlest. Plain gradient descent bounces across the valley and creeps along it, and the narrower the valley, the more steps it needs.">
+
+The last post ended on a bowl that was steep one way and gentle the other. Its two steepness numbers were 1 and 9, a ratio of 9, and the best step size needed about 21 steps to cover 99% of the way to the bottom.
+
+The loss of a real network has 101,770 directions, and they are not equally steep. Some weights change the loss a lot when nudged, and some hardly at all. So let us make the bowl narrower and see what happens.
+
+<Choice
+  id="a1-ratio"
+  kind="predict"
+  skill="valley"
+  prompt="Make the bowl 100 times steeper across than along, instead of 9 times. With the best possible step size, about how many steps does plain gradient descent need to cover 99% of the way?"
+  choices={[
+    { label: "About 21, the same as before: the best step size adapts", narrower: "The step size has to keep the steep direction from overshooting. What does that do to the step along the gentle direction?" },
+    { label: "About 40, a little more", narrower: "The step size is limited by the steep direction: the bigger the ratio, the smaller it must be. How far does a tiny step get you along a gentle slope?" },
+    { label: "About 230, ten times more", correct: true },
+    { label: "About 2,000, a hundred times more", narrower: "The ratio went from 9 to 100, a factor of about 11, not 100. How does the number of steps scale with the ratio?" },
+  ]}
+>
+
+About 230. The step size must stay under 2 divided by the steepest slope, or the steep direction overshoots further each step. That step size is then tiny for the gentle direction, which shrinks by only a factor of 1 − 2/101 per step, about 2%.
+
+</Choice>
+
+<Figure
+  caption="The bowl of the last post, made narrower. The slider sets how many times steeper it is across than along. The numbers are for plain gradient descent with the best possible step size, worked out exactly from the bowl."
+  invite="Make the bowl narrower"
+  width="wide"
+>
+  <RatioLab />
+</Figure>
+
+Steps needed grow in step with the ratio: 21 for 9, 231 for 100, 2,304 for 1,000. Nothing in the method gets smarter as the bowl gets narrower.
+
+From here on we use the bowl with ratio 100, drawn as a **valley**: a long narrow trough with the bottom at the green ring. Along it the slope is gentle. Across it the walls are steep. It is an illustration of the idea, not the real loss surface of the digit network, which has 101,770 directions and cannot be drawn.
+
+Before you see it run, commit to a picture. A ball starts at the left wall and rolls down by plain gradient descent, at the biggest step size that is safe.
+
+<Pick
+  id="a1-path"
+  kind="predict"
+  skill="valley"
+  prompt="Which path does the ball take?"
+  figure={<PathGuess />}
+  answer="c"
+  answerText="path C. The steep walls throw it from side to side while the gentle floor barely moves it forward."
+  narrowers={{
+    "a": "A smooth curve would need the steps to shrink as the ball gets near the floor. Each step is the slope times the same step size. What happens to a step on a steep wall?",
+    "b": "A straight line would need the slope to point at the bottom. In this valley the slope points mostly across, at the opposite wall. Where does one step from the start land?",
+  }}
+  narrower="Each step is the slope times one fixed step size. On the steep wall that is a big step. Where does it land?"
+  hint="Click a path."
+>
+
+The slope on a wall points mostly across the valley, not along it, and it is large. One step overshoots the middle and lands high on the other wall. The slope there points back, so the next step overshoots again. Along the floor the slope is tiny, so each step forward is tiny.
+
+</Pick>
+
+Now try it yourself. One slider, the step size. Your job: find a value that is fast along the valley and calm across it.
+
+<Figure
+  caption="Plain gradient descent on the valley, from the same start every time. Release the ball, or change the step size and see the whole path. The chart underneath shows the loss after 100 steps for every step size. The valley is an illustration, drawn 3 times taller than it is, not the real loss of the digit network."
+  invite="Find the best step size"
+  width="wide"
+>
+  <ValleyLab />
+</Figure>
+
+There is no such value. Below about 0.01 the ball stops bouncing, because one step across lands near the middle, and it then crawls along the floor. Above 0.02 every step across overshoots by more than it fixed, and the path flies apart. The best you can do is the largest safe step, which still leaves a loss of about 0.5 after 100 steps, up from 0 at the bottom.
+
+The limit is 2 divided by the steepest slope: 2 ÷ 100 = 0.02. It is set by the steep direction and it is paid for by the gentle one.
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="valley"
+  claim="Just use a smaller step size. Then it will stop bouncing and reach the bottom."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "A smaller step stops the bouncing but makes the crawl along the valley slower still", correct: true },
+    { label: "Nothing: once it stops bouncing, it simply rolls to the bottom", narrower: "Look at the chart under the valley at a step size of 0.005. The bouncing is gone. What is the loss after 100 steps, compared with the best step size?" },
+    { label: "A smaller step size makes the bouncing worse", narrower: "Bouncing comes from steps across the valley that overshoot the middle. Does a smaller step overshoot more or less?" },
+  ]}
+>
+
+A smaller step size cures the bouncing and worsens the real problem. Along the valley the ball moves by step size × a gentle slope, so halving the step size doubles the number of steps it needs.
+
+</Choice>
+
+Look at the zigzag again. Across the valley the slope flips sign every step: the ball is told to go one way, then the other, and the two cancel. Along the valley the slope says the same thing every step, and that is the step that matters. But the ball has no memory. Each step it forgets which way it was going.
+
+<p className="sb-next">What if the ball kept a little of the direction it was already going?</p>
+
+</Act>
+
+<Act id="memory" n={2} title="Memory" skill="momentum" recap="Momentum keeps a velocity: each step it keeps a share beta of the old velocity and adds the new slope, then moves by step size × velocity. Slopes that keep flipping sign (across the valley) cancel inside the velocity, and slopes that keep their sign (along it) add up, up to 1 ÷ (1 − beta) times as fast.">
+
+The idea is old and simple: give the ball **momentum**. Instead of moving by the slope alone, keep a **velocity** that remembers where the ball has been heading.
 
 <div className="math-display">
 
-$$w_{t+1} = w_t - \eta \cdot \nabla L(w_t)$$
+$$v_t = \beta\, v_{t-1} + g_t$$
+
+$$w_{t+1} = w_t - \eta\, v_t$$
 
 </div>
 
-The learning rate $\eta$ controls step size. This is where the trouble starts.
+Here $g_t$ is the slope at step $t$, and $\beta$ (beta) is how much of the old velocity survives each step. With $\beta = 0.9$, 90% does. A ball rolling downhill behaves the same way.
 
-Set $\eta$ too large and you overshoot the minimum, bouncing chaotically. Set it too small and training crawls. The right $\eta$ at step 1 (large loss, rough landscape) is different from the right $\eta$ at step 10,000 (near a minimum, sensitive terrain). A single global value can't be right for both.
+Work out a small case by hand before you look at the picture. Along the valley the slope is +0.1 at every step. Use $\beta = 0.9$ and start with velocity 0.
 
-The second problem is geometry. Real loss surfaces have narrow ravines: steep walls in one direction, a shallow slope in the direction you want to move. SGD takes big steps across the ravine and tiny steps along it, oscillating wildly instead of making progress.
+<NumberAnswer
+  id="a2-hand"
+  kind="predict"
+  skill="momentum"
+  prompt="After three steps, what is the velocity along the valley?"
+  answer={0.271}
+  tolerance={0.001}
+  label="Velocity after step 3"
+  hints={{
+    "0.3": "That adds the three slopes with no memory factor. Each step keeps only 0.9 of the velocity before it: v = 0.9 × (old velocity) + 0.1.",
+    "0.1": "That is the velocity after step 1, and also what plain gradient descent would use. Keep going: step 2 is 0.9 × 0.1 + 0.1.",
+    "0.19": "That is the velocity after step 2. One more step: 0.9 × 0.19 + 0.1.",
+  }}
+  narrower="Go one step at a time. Step 1: v = 0.1. Step 2: v = 0.9 × 0.1 + 0.1. Step 3: the same with the new velocity."
+>
 
-The third problem is more subtle. Not all parameters are equally well-trained. An embedding for a rare word updates rarely - when it does, it needs a big step. Common-word embeddings update constantly and need smaller ones. SGD applies the same $\eta$ to every parameter regardless of how often or how much they've moved.
+$v_1 = 0.1$, $v_2 = 0.9 \times 0.1 + 0.1 = 0.19$, $v_3 = 0.9 \times 0.19 + 0.1 = 0.271$. The velocity is already nearly three times the slope and still growing. With a steady slope $g$, the velocity climbs towards $g \div (1 - \beta)$: here $0.1 \div 0.1 = 1.0$, ten times the plain step.
 
-These three failures - the learning rate dilemma, geometric inefficiency, and uniform treatment of parameters - all have different solutions. Momentum addresses the geometry. Adam addresses all three at once.
+</NumberAnswer>
 
-## Momentum: Giving the Optimizer a Memory
+Across the valley the slopes are +1, −1, +1, and so on. Move the slider to see both directions side by side.
 
-The idea: instead of reacting only to the current gradient, accumulate a velocity that builds over time.
+<Figure
+  caption="Momentum worked out by hand. Grey outlined bars are the slopes, amber bars are the velocity. Across the valley the slope flips sign, and the velocity swings less than the slope does. Along the valley the slope stays the same and the velocity builds up. Switch to 12 steps to see where each one settles."
+  invite="Change the momentum"
+  width="wide"
+>
+  <MomentumByHand />
+</Figure>
 
-<div className="math-display">
+Across, the velocity swings between about +0.53 and −0.53 instead of ±1: the flips cancel each other. Along, it climbs to about ten times the slope. Momentum turned one problem into two halves of a solution. It makes the steps in the direction that keeps its sign long, and the steps in the direction that keeps flipping short. Nobody told it which direction is which.
 
-$$v_t = \beta \cdot v_{t-1} + \nabla L(w_t)$$
+<Note>Momentum was first proposed by Polyak in 1964, and Sutskever et al. (2013) showed how much it helps when training deep networks.</Note>
 
-</div>
+Now put it on the valley. Same start, same valley. The pale blue path is plain gradient descent from Act 1.
 
-<div className="math-display">
+<Figure
+  caption="Momentum on the valley. The white arrow shows the step the ball is about to take, drawn three times longer. Try beta from 0 to 0.99. At 0 it is plain gradient descent at the step size you chose. The valley is an illustration, drawn 3 times taller than it is."
+  invite="Change beta, then release"
+  width="wide"
+>
+  <MomentumLab />
+</Figure>
 
-$$w_{t+1} = w_t - \eta \cdot v_t$$
+At $\beta = 0.9$ the ball races along the floor, and swings from wall to wall in loops that slowly shrink. It gets the loss under 0.1 in about 36 steps. Plain gradient descent, at its best step size, has a loss of 0.5 after 100.
 
-</div>
+The swinging is worth noticing. Momentum did not stop the bouncing across the valley: a ball with memory overshoots. What it did was make the progress along the valley ten times faster, and that is worth the loops.
 
-With $\beta = 0.9$, 90% of the previous velocity carries forward. In a ravine, the cross-ravine gradients alternate in sign at each step and cancel out in the accumulated velocity. The along-ravine gradients consistently point the same direction and build up. The optimizer rolls smoothly down the valley instead of bouncing off the walls.
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="momentum"
+  claim="More momentum is always better. So beta = 0.99 is best."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: more memory of the good direction means faster progress", narrower: "Set beta to 0.99 in the figure and release. Does the ball stop at the bottom? Think about what a ball with a lot of speed does when the slope changes." },
+    { label: "Its memory is so long that it overshoots the bottom and circles it", correct: true },
+    { label: "Old velocities fight the new slope along the floor, so it crawls", narrower: "Along the floor the slope has the same sign at every step. Do old velocities fight it there, or add to it?" },
+  ]}
+>
 
-This also helps with saddle points. A saddle point has zero gradient, which brings vanilla SGD to a halt. But an optimizer with accumulated velocity can coast through small flat regions, like a ball rolling over a gentle bump instead of stopping at it.
+A velocity remembers about $1 \div (1 - \beta)$ steps: 10 at 0.9, 100 at 0.99. A ball that remembers its last 100 steps cannot turn in time. It shoots past the bottom, is pulled back, shoots past again, and takes a long time to settle. The best amount of memory is a compromise.
 
-Momentum was first proposed by Polyak in 1964 and later shown by Sutskever et al. (2013) to be critical for training deep networks. It solved the geometry problem, but it still applied the same adaptive scaling to every parameter. That required a different fix.
+</Choice>
 
-## Adam: One Optimizer to Rule Them All
+Does it work on the real network? It is one extra number in the optimizer.
 
-**Adam** (Kingma & Ba, 2015) adds a second running average: the squared gradient. This gives it per-parameter scaling.
+<Figure
+  caption="Real runs of the digit network from the same starting weights. Only the optimizer changes: plain gradient descent at 0.01, and the same with momentum 0.9. Switch to training loss to see the loss itself."
+  invite="Compare the two runs"
+  width="wide"
+>
+  <RunCurves runs={["sgd", "momentum"]} />
+</Figure>
 
-It maintains two moments:
+Momentum lifts the test accuracy from 91.4% to 96.6% in five epochs, with nothing else changed. Here is the line.
 
-<div className="math-display">
-
-$$m_t = \beta_1 \cdot m_{t-1} + (1 - \beta_1) \cdot g_t$$
-
-</div>
-
-<div className="math-display">
-
-$$v_t = \beta_2 \cdot v_{t-1} + (1 - \beta_2) \cdot g_t^2$$
-
-</div>
-
-$m_t$ is the exponential moving average of gradients - the momentum term. $v_t$ is the exponential moving average of squared gradients. It tracks how large the gradients have been for each parameter over time.
-
-Because both start at zero, the early estimates are biased toward zero. Bias correction fixes this:
-
-<div className="math-display">
-
-$$\hat{m}_t = \frac{m_t}{1 - \beta_1^t}, \quad \hat{v}_t = \frac{v_t}{1 - \beta_2^t}$$
-
-</div>
-
-Then the update:
-
-<div className="math-display">
-
-$$w_{t+1} = w_t - \eta \cdot \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}$$
-
-</div>
-
-The division by $\sqrt{\hat{v}_t}$ is the payoff. A parameter that has consistently received large gradients has a large $\hat{v}_t$, so it gets a smaller effective step. A parameter that has rarely updated has a small $\hat{v}_t$, so it gets a larger step. The optimizer automatically calibrates step sizes to each parameter's history.
-
-Default hyperparameters ($\beta_1 = 0.9$, $\beta_2 = 0.999$, $\epsilon = 10^{-8}$) work well across an enormous range of tasks. This is rare in deep learning, and it's why Adam became the default optimizer almost everywhere.
-
-### One line changes everything
-
-Remember our digit classifier? Let's swap the optimizer:
+<Deep label="Momentum in PyTorch (one extra argument)">
 
 ```python
-# Before (from Blog 1): vanilla SGD
+# Plain gradient descent, as in the last post
 optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-# Result: 93.6% after 5 epochs
+
+# The same with momentum: 90% of the old velocity is kept each step
+optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+```
+
+PyTorch writes the update as the equations above: `v = momentum * v + grad`, then `w = w - lr * v`. Real recordings of this run: 96.6%, 96.6% and 96.7% over three starting points, against 91.4%, 91.6% and 91.5% for plain gradient descent.
+
+</Deep>
+
+Momentum also helps at saddle points, places where the slope is zero but the ground is not a minimum. Plain gradient descent stops dead there. A ball with velocity coasts across a small flat patch, like a ball rolling over a gentle bump.
+
+Momentum fixed the geometry. But look at the valley once more. Along it the slope is tiny, and across it the slope is huge. Yet every weight, in every direction, gets the same step size.
+
+<p className="sb-next">Should a weight whose slopes are always tiny really move by the same step size as one whose slopes are always huge?</p>
+
+</Act>
+
+<Act id="a-step-size-per-weight" n={3} title="A step size per weight" skill="adam" recap="Adam keeps two running averages for every weight: one of its slopes (which way) and one of its squared slopes (how big). It moves by step size × the first ÷ the square root of the second, so every weight takes steps of about the same size whatever its slopes. Both averages start at zero, so early on they are corrected by dividing by 1 − beta^t. The step size still needs its own tuning.">
+
+Think about two weights. One always sees slopes around 10. The other always sees slopes around 0.01, a thousand times smaller. Plain gradient descent multiplies both by the same step size.
+
+<Choice
+  id="a3-same"
+  kind="predict"
+  skill="adam"
+  prompt="Now give each weight a step size that follows the size of its own slopes: divide each step by the typical size of that weight’s slopes. How big is each weight’s step then?"
+  choices={[
+    { label: "The first weight’s step is still a thousand times bigger", narrower: "Dividing by the typical slope size divides the first weight’s step by about 10, and the second’s by about 0.01. Is the ratio between them still a thousand?" },
+    { label: "About the same for both", correct: true },
+    { label: "The second weight’s step is now a thousand times bigger", narrower: "Each step is divided by that weight’s own typical slope. If the first is slope ÷ 10 and the second is slope ÷ 0.01, what are both of them, roughly?" },
+  ]}
+>
+
+Slope ÷ typical slope is about ±1 for every weight, whatever the weight’s scale. Every weight then moves by about the step size, in the direction its slope points. That is the central idea of **Adam** (Kingma and Ba, 2015).
+
+</Choice>
+
+Adam keeps two running averages for every weight. Both are exponential averages: each step keeps a share of the old value and mixes in the new one.
+
+- **The direction memory**, $m$: an average of the slopes. It says which way this weight has been pushed, and it is the momentum of Act 2.
+- **The size memory**, $v$: an average of the squared slopes. Its square root says how big this weight's slopes typically are.
+
+The step is the step size times $m$ divided by $\sqrt{v}$. Direction divided by size.
+
+<Deep label="Adam’s equations" kind="maths">
+
+$$m_t = \beta_1\, m_{t-1} + (1 - \beta_1)\, g_t \qquad\qquad v_t = \beta_2\, v_{t-1} + (1 - \beta_2)\, g_t^2$$
+
+$$\hat m_t = \frac{m_t}{1 - \beta_1^{\,t}} \qquad\qquad \hat v_t = \frac{v_t}{1 - \beta_2^{\,t}}$$
+
+$$w_{t+1} = w_t - \eta\, \frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon}$$
+
+The usual settings are $\beta_1 = 0.9$, $\beta_2 = 0.999$ and $\epsilon = 10^{-8}$. The $\epsilon$ only stops a division by zero. The hats mark the correction explained below.
+
+</Deep>
+
+That is a claim about real weights. Here it is measured. We ran the first 200 steps of the digit network twice from the same starting weights, once with plain gradient descent and once with Adam, and recorded how far the weights of each of the 784 pixels moved.
+
+<Figure
+  caption="Real data. For each pixel of the image, the average over 128 hidden units and the first 200 steps of the training run. Left: the size of the slope. Middle: how far plain gradient descent moves those weights. Right: how far Adam does. The two outlined pixels are the ones in the table."
+  invite="Compare the middle and the right"
+  width="wide"
+>
+  <PixelSteps />
+</Figure>
+
+Weights from the centre of the image see slopes that are hundreds of times larger than weights from the edge, because the centre is where the ink is. Plain gradient descent moves the centre weights about 250 times further than the edge weights, so the edge weights hardly move at all. Adam’s steps are nearly the same everywhere: the centre to edge ratio is 1.3.
+
+Some weights see no slope at all. In these 200 steps, 100 pixels were 0 in every image, so their weights did not move under either optimizer. (67 pixels are 0 in all 60,000 training images.) The same idea applies to the embedding of a rare word, which gets a slope only when the word appears.
+
+Now watch it on the valley. The two weights are the two directions, along and across. Scroll and watch what Adam keeps.
+
+<Steps
+  figure={<AdamInside />}
+  caption="Adam running down the valley, with its numbers. Each row has a bar for the weight along the valley and one for the weight across it, each row drawn to its own scale. The last row is the step actually taken. The pale blue path is plain gradient descent. The valley is an illustration, drawn 3 times taller than it is."
+  illustrative="The valley is a made-up two-weight example, with Adam at step size 0.4."
+>
+<Step>
+
+**Step 1.** The slope across is 13 times bigger than the slope along. The step size is 0.4. Both averages hold only this one slope, so $\hat m \div \sqrt{\hat v}$ is exactly ±1, and both weights move by exactly 0.4.
+
+</Step>
+<Step>
+
+**Step 2.** The ball has dropped most of the way down the wall: the slope across has fallen from 90 to 50. The size memory still remembers the 90. The step across is a little smaller than the step along.
+
+</Step>
+<Step>
+
+**Step 5.** The slope across has flipped sign. The direction memory across is being pulled towards zero by the flip, so the step across is now small. The size memory still says 50. Along, the slopes all agree, so the step stays at about 0.4.
+
+</Step>
+<Step>
+
+**Step 15.** The ball has left the zigzag behind. It is most of the way along the valley and still moving fast: the size memory along is about 4.6, and the direction memory along about 3.6.
+
+</Step>
+<Step>
+
+**Step 40.** Near the bottom the slopes shrink. The direction memory shrinks with them, and so do the steps. The size memory shrinks only slowly, because it remembers the big slopes from long ago.
+
+</Step>
+</Steps>
+
+Every step is the same kind of number: a direction memory divided by a size memory. Across the valley the size memory is large, so the steps are cut down. Along the valley it is small, so they are left nearly alone.
+
+There is one more detail, and it has a trap in it. Both averages start at zero.
+
+<Choice
+  id="a3-bias"
+  kind="explain"
+  skill="adam"
+  prompt="At step 1 the slope is 1. Without any correction, the direction memory is 0.1 × 1 and the size memory is 0.001 × 1². What does that do to the first step?"
+  choices={[
+    { label: "About 3 times too big: the size memory is further off", correct: true },
+    { label: "It makes it tiny, because the direction memory starts at zero and pulls the step down", narrower: "True, the direction memory is 10 times too small. But the step divides by the square root of the size memory. How much too small is that?" },
+    { label: "Nothing: the two errors cancel out exactly, so the first step is the right size", narrower: "The direction memory is off by a factor of 10. The size memory is off by a factor of 1,000, and then square-rooted. Do 10 and about 32 cancel?" },
+  ]}
+>
+
+The direction memory is 10 times too small. The size memory is 1,000 times too small, and its square root is about 32 times too small. Dividing by something 32 times too small more than undoes a 10 times too small top: $0.1 \div \sqrt{0.001} \approx 3.16$. The fix is to divide each average by $1 - \beta^t$, which is exactly the share of the true value that the average has had time to collect. At step 1 that is $1 - 0.9 = 0.1$ for the direction memory and $1 - 0.999 = 0.001$ for the size memory, and the corrected step is exactly 1.
+
+</Choice>
+
+<Figure
+  caption="A steady slope of 1 for 3,000 steps. The correct step is exactly 1 times the step size, at every step. Drag to look at any step, and compare the two calculations."
+  invite="Look at any step"
+  width="wide"
+>
+  <BiasLab />
+</Figure>
+
+Without the correction, the error is worst not at step 1 but around step 12, where the step is 6.6 times too big, and it takes about 1,000 steps to come back to within 30%. The size memory collects slowly, because $\beta_2 = 0.999$ lets only 0.1% of each new slope in. So the size memory needs the correction even more than the direction memory does.
+
+You now have every piece, so let us do the race. Three balls, the same start, the same valley. Each one gets its own step size, because the three step sizes do not mean the same thing.
+
+<Figure
+  caption="Plain gradient descent, momentum (beta 0.9) and Adam, released together from the same point. Change any of the three step sizes, or click the valley to move the start. The valley is an illustration of the idea, not the real loss surface of the digit network, and it is drawn taller than it is, by the factor printed on the picture. Adam’s step size is in the same units as the valley, so it is bigger than the others."
+  invite="Release all three"
+  width="page"
+>
+  <RaceLab />
+</Figure>
+
+Plain gradient descent zigzags and creeps. Momentum overshoots, swings and settles. Adam sweeps towards the bottom in one smooth curve, with none of the wall-to-wall zigzag at the start. On this valley that is the picture of the idea. The valley lines up with the two weights, which suits Adam: it scales each weight on its own, so it is at its best when the steep and gentle directions are the weights themselves. A real network is not lined up that neatly, so do not expect the whole effect on the real thing.
+
+What the real thing shows is the same ordering. Here are the three real runs of the digit network.
+
+<Figure
+  caption="Real runs of the digit network from the same starting weights: gradient descent at 0.01, momentum 0.9 at 0.01, and Adam at 0.001. Switch to training loss to see the loss itself."
+  invite="Compare the three runs"
+  width="wide"
+>
+  <RunCurves runs={["sgd", "momentum", "adam"]} />
+</Figure>
+
+<Figure
+  caption="Test accuracy after five epochs for each optimizer: the mean of three runs that differ only in their starting weights and shuffling. The dots are the three runs."
+>
+  <Scoreboard upTo={3} />
+</Figure>
+
+The one-line swap is this. The loss and accuracy in the printout are from the real run: epoch 5 of each.
+
+<Deep label="Swapping the optimizer, with the real results">
+
+```python
+# Before (last post): plain gradient descent
+optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+# Result: 91.4% test accuracy after 5 epochs
 
 # After: Adam
 optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-# Result: 97.4% after 5 epochs
+# Result: 97.3% after 5 epochs
 ```
 
-Same model, same data, same training loop. Just a different optimizer. The results:
-
 ```
-SGD:  Epoch 5 -> loss=0.3198, accuracy=93.6%
-Adam: Epoch 5 -> loss=0.0812, accuracy=97.4%
+SGD:  Epoch 5/5: loss=0.3293, train_acc=90.7%, test_acc=91.4%
+Adam: Epoch 5/5: loss=0.0655, train_acc=98.0%, test_acc=97.3%
 ```
 
-Adam converges faster (lower loss) and generalizes better (higher test accuracy). The adaptive learning rates let it make larger updates for undertrained parameters and smaller updates for well-trained ones.
+Same model, same data, same training loop, same starting weights. Only the optimizer is different.
 
-### Seeing the difference
+</Deep>
 
-Watch all three optimizers race to the minimum on the same loss landscape. SGD crawls and oscillates, Momentum builds speed but overshoots, Adam finds the shortest path:
+<Deep label="Adam from scratch, for one weight or a whole array (checked against PyTorch)">
 
-<div className="not-prose my-8">
-  <OptimizerComparison />
-</div>
+```python
+import torch
 
-## AdamW: Fixing a Subtle Bug
+def adam_step(w, g, state, lr=0.001, b1=0.9, b2=0.999, eps=1e-8):
+    state["t"] += 1
+    t = state["t"]
+    state["m"] = b1 * state["m"] + (1 - b1) * g        # direction memory
+    state["v"] = b2 * state["v"] + (1 - b2) * g * g    # size memory
+    m_hat = state["m"] / (1 - b1 ** t)                 # corrections
+    v_hat = state["v"] / (1 - b2 ** t)
+    return w - lr * m_hat / (v_hat.sqrt() + eps)
 
-Adam's success created a hidden problem. Standard L2 regularization adds $\lambda \|w\|^2$ to the loss, which adds $\lambda w$ to the gradient. Adam then scales this gradient term by $1/\sqrt{\hat{v}_t}$ along with everything else - which means the effective regularization strength varies per parameter depending on gradient history. Parameters with historically large gradients get weaker regularization than parameters with small gradients. This breaks the intended behavior of weight decay entirely.
+# state = {"t": 0, "m": torch.zeros_like(w), "v": torch.zeros_like(w)}
+```
 
-Loshchilov & Hutter (2019) fixed this by decoupling weight decay from the gradient update:
+Fifty steps on random slopes agree with `torch.optim.Adam` to 1.5 × 10⁻⁸.
+
+</Deep>
+
+<Choice
+  id="a3-sure"
+  kind="sure"
+  skill="adam"
+  claim="Adam is simply a better optimizer than gradient descent. Adam gets you 97%, and gradient descent only ever gets you 91%."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the three runs above show Adam ahead by six points, and that is the optimizer’s doing", narrower: "Every run above used one step size for gradient descent, 0.01. Would another step size give the same result?" },
+    { label: "Adam only wins on digit images, and loses on everything else it is tried on", narrower: "The run above says nothing about other tasks. What does it say about the step size we gave gradient descent?" },
+    { label: "0.01 was a poor step size for gradient descent here. Tuned, it nearly matches Adam", correct: true },
+  ]}
+>
+
+We picked 0.01 for gradient descent because it is the value used in the last post, not because it is good. Here is the same experiment at many step sizes.
+
+</Choice>
+
+<Figure
+  caption="Test accuracy after five epochs against step size, for each optimizer. Each point is the mean of three runs with different starting weights. The ring marks the setting used so far."
+  invite="Find each optimizer’s best step size"
+  width="wide"
+>
+  <LrSweep />
+</Figure>
+
+Tuned, all three land within two tenths of a point of each other, at about 97.4%. What differs is the step size that works. Plain gradient descent does best near 0.3, momentum near 0.03 and Adam near 0.001. Each optimizer has a scale of its own, and Adam’s default of 0.001 was close to the best on the first try. That is a real benefit: one fewer search. It is also why the scale of the step size is not comparable between optimizers, and why the race above gave each ball its own slider.
+
+And it is why the valley is the honest story. On a friendly problem like this, a patient search closes the gap. On a network where some weights see slopes a million times larger than others, no single step size can serve them all, and a per-weight step size cannot be replaced by tuning.
+
+<Choice
+  id="a3-connect"
+  role="callback"
+  kind="connect"
+  skill="momentum"
+  prompt="Adam’s step has a top part, the direction memory. Which idea from earlier in this post is the direction memory?"
+  choices={[
+    { label: "The velocity of momentum, an average of past slopes", correct: true },
+    { label: "The step size, since both decide how far to move", narrower: "The step size is a fixed number. The direction memory changes at every step, and it is built from the slopes. Which idea in Act 2 also averages past slopes?" },
+    { label: "The bowl’s steepness ratio, since both measure how steep the loss is", narrower: "The steepness ratio is a property of the loss surface, fixed in advance. The direction memory is something the optimizer builds as it goes. What in Act 2 was built as the ball went?" },
+  ]}
+>
+
+Adam’s direction memory is momentum's velocity, with one change: it mixes in the new slope with weight $1 - \beta_1$, instead of adding it in full. Adam is momentum plus a second memory that sets the scale.
+
+</Choice>
+
+<p className="sb-next">Adam was adopted almost everywhere. Yet it hid a bug that the field took years to notice, and it sits in something everyone wanted to add: weight decay.</p>
+
+</Act>
+
+<Act id="the-bug-in-adam" n={4} title="The bug in Adam" skill="adamw" recap="Weight decay shrinks every weight a little each step. Written as an extra slope term (L2 regularization) it passes through Adam’s division, so weights with big slopes get decayed the least. AdamW applies the shrinking to the weight directly, outside the division, so every weight decays at the same rate.">
+
+**Weight decay** shrinks every weight a little on every step, so the weights do not grow without limit. The next post is about why that helps. For now it is enough that it is a common addition.
+
+In plain gradient descent there is a neat way to get it: add $\lambda w$ to each weight’s slope, where $\lambda$ (lambda) is how strong the decay is. Then the step pulls the weight a little towards zero along with everything else. This is called **L2 regularization**.
+
+Put that into Adam. The step now reads: (direction memory of the slope plus $\lambda w$) divided by (size memory of the slope plus $\lambda w$).
+
+<Choice
+  id="a4-flaw"
+  kind="flaw"
+  skill="adamw"
+  claim="Adding λw to the slope shrinks every weight by the same share, whatever Adam does with the slope."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: Adam rescales the whole step by one number, and all weights are decayed together", narrower: "Adam has a separate size memory for each weight. Is the number it divides by the same for every weight?" },
+    { label: "Adam ignores the added term, so nothing is decayed", narrower: "The added term is part of the slope that Adam reads. Does Adam skip any part of the slope?" },
+    { label: "Adam divides the decay by each weight’s own slope size, so weights with big slopes are decayed least", correct: true },
+  ]}
+>
+
+The decay term $\lambda w$ goes through the same division as the rest of the slope. A weight whose loss slopes are huge has a huge size memory, and its decay is divided by that. A weight whose loss slopes are tiny has a tiny size memory, and its decay is divided by almost nothing. The weights the network leans on hardest, those with the biggest slopes, are decayed the least. That is backwards.
+
+</Choice>
+
+<Figure
+  caption="Two weights that both start at 1. Their loss slopes are random noise: 10 for one weight (drag to change it) and 0.01 for the other. Adam, step size 0.01, decay strength 0.5. Top or left: decay added to the slope. Bottom or right: decay applied to the weight itself."
+  illustrative="A simulation with made-up slopes (random noise of the sizes shown), to isolate the effect of the decay."
+  invite="Make the big slopes bigger"
+  width="wide"
+>
+  <DecayLab />
+</Figure>
+
+With decay added to the slope, the weight with small slopes is pulled to zero in about 100 steps, and the weight with big slopes hardly decays at all, however strong the decay is. Under AdamW the two shrink together. The fix: apply the decay to the weight directly, outside the division.
+
+Loshchilov and Hutter (ICLR 2019) named this **AdamW**, and the paper’s title says what it does: *Decoupled Weight Decay Regularization*.
 
 <div className="math-display">
 
-$$w_{t+1} = (1 - \lambda) \cdot w_t - \eta \cdot \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}$$
+$$w_{t+1} = (1 - \eta\lambda)\, w_t - \eta\, \frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon}$$
 
 </div>
 
-The $(1 - \lambda)$ factor shrinks weights directly, before the adaptive step. Weight decay now applies uniformly, independent of gradient history. This is **AdamW**, and the seemingly small change improved generalization noticeably - enough that it became the standard optimizer for Transformer training. GPT, BERT, and LLaMA all use it.
+The factor $1 - \eta\lambda$ shrinks every weight by the same share, and the adaptive step is left as it was. Their paper reports that this improves Adam’s generalization, and that it makes the best weight decay independent of the step size. It is now the standard optimizer for training Transformers: LLaMA was trained with it, at weight decay 0.1.
+
+<Deep label="AdamW in PyTorch">
 
 ```python
 # AdamW with weight decay
@@ -144,47 +590,220 @@ optimizer = torch.optim.AdamW(
     lr=0.001,
     weight_decay=0.01  # the decoupled weight decay
 )
-# Result: 97.6% after 5 epochs (slight improvement over Adam)
+# Result on the digit network: 97.3% after 5 epochs (the same as Adam)
 ```
 
-## Loss Functions: What Is the Optimizer Minimizing?
+</Deep>
 
-The optimizer navigates a loss landscape. The loss function defines that landscape. Choose the wrong one and you're optimizing for the wrong thing, no matter how good your optimizer is.
+On our small network, AdamW scores the same as Adam.
 
-<div className="not-prose my-8">
-  <LossFunctionComparison />
-</div>
+<Figure
+  caption="Test accuracy after five epochs, mean of three runs. AdamW and Adam score the same."
+>
+  <Scoreboard upTo={4} />
+</Figure>
 
-**Cross-Entropy** ($-\log p$) is the standard for classification. It barely penalizes confident correct predictions but explodes when the model is confidently wrong. At $p = 0.01$ (very wrong), the loss is 4.6 - compared to just 0.98 for MSE. This harsh penalty for overconfident mistakes is exactly what you want when training a language model: a model that assigns $p = 0.01$ to the correct next token should suffer severely.
+That is what you should expect here. With a step size of 0.001 and decay of 0.01, AdamW shrinks a weight by one part in 100,000 each step, so five epochs barely touch it. The bug matters where weight decay matters: long runs, big models, and decay strengths like 0.1.
 
-**Mean Squared Error** ($(1-p)^2$) is gentler. It penalizes large errors more than small ones, but not as aggressively as cross-entropy. It's standard for regression tasks where you're predicting a continuous value.
+<Choice
+  id="a4-connect"
+  role="callback"
+  kind="connect"
+  skill="adam"
+  prompt="Which of Adam’s two running averages is responsible for the bug?"
+  choices={[
+    { label: "The size memory, the average of the squared slopes", correct: true },
+    { label: "The direction memory, the average of the slopes", narrower: "The direction memory sits on top of the step. The bug made weights with big slopes decay less. Which memory says how big a weight’s slopes are?" },
+    { label: "The correction that divides by 1 − β^t", narrower: "The correction only matters in the first few steps. The bug lasts the whole run. Which part of the step decides how big each weight’s steps are?" },
+  ]}
+>
 
-**Mean Absolute Error** ($|1-p|$) has a constant gradient regardless of error magnitude. It's robust to outliers - a single terrible prediction doesn't dominate the gradient - but converges more slowly because it doesn't accelerate near the optimum.
+The size memory. It sits underneath the step, and it is what cuts the steps of weights with big slopes. Anything added to the slope is cut in the same way.
 
-The interaction between loss function and optimizer matters. Cross-entropy's steep gradient for wrong predictions pairs well with Adam's adaptive scaling: parameters driving confident mistakes get large, targeted updates. MSE's gentler gradient is a better fit for SGD on smooth regression landscapes.
+</Choice>
 
-## Learning Rate Schedules
+<p className="sb-next">The optimizer is now sound. But what is it being asked to minimise? The same weights, the same optimizer, a different loss, and the landscape itself changes.</p>
 
-Even with Adam and a well-chosen loss function, a constant learning rate is leaving performance on the table. Early in training, the loss landscape is rough and gradients are noisy - you want large steps to explore. Late in training, you're near a minimum and need precise, small steps to settle in. One learning rate cannot be optimal for both phases.
+</Act>
 
-<div className="not-prose my-8">
-  <LRScheduleChart />
-</div>
+<Act id="what-is-being-minimised" n={5} title="What is being minimised" skill="loss" recap="The loss defines the landscape the optimizer walks. Cross-entropy (−ln p) pushes hard when the network is confidently wrong. Squared error and absolute error never exceed 1 on a probability, and through a softmax their push on a confident mistake almost vanishes. Use cross-entropy for classification and next-token prediction, squared or absolute error for predicting a number.">
 
-**Warmup + cosine decay** became the standard for Transformer training with Vaswani et al. (2017):
+An optimizer walks a landscape. The **loss function** draws that landscape. Pick the wrong loss and the best optimizer in the world walks the wrong way.
 
-1. **Linear warmup** (first ~1000 steps): the learning rate ramps from 0 to the peak. The model starts with randomly initialized weights - if you take large steps immediately, the first few batches cause destructive updates that the rest of training has to undo. Warmup lets the optimizer stabilize before taking full-sized steps.
-2. **Cosine decay**: the learning rate follows a cosine curve from peak to near-zero. Smooth and gradual - no sudden drops that could kick the parameters out of the minimum they've settled into.
+Take one image. The true digit is 7, and the network gives the 7 a probability of just 1%: confidently wrong. The network’s score for the 7 (its logit) must go up. The loss decides how hard the weights are pushed to make that happen.
 
-<div className="math-display">
+<Choice
+  id="a5-push"
+  kind="predict"
+  skill="loss"
+  prompt="The network gives the true class 1%. How does the push on the true class’s score compare between cross-entropy and squared error?"
+  choices={[
+    { label: "About the same: both are zero only when the network is right", narrower: "Both vanish when the network is right. The question is the size of the push when it is badly wrong. Try 1% in the figure below the question." },
+    { label: "Cross-entropy pushes about 50 times harder", correct: true },
+    { label: "Squared error pushes harder, because its loss at 1% is nearly at its maximum", narrower: "Squared error’s loss is near its maximum there. But the push is the slope of the loss, not its height. When a curve is near its maximum, what is its slope?" },
+  ]}
+>
 
-$$\eta_t = \eta_{\max} \cdot \frac{1}{2}\left(1 + \cos\left(\frac{\pi \cdot t}{T}\right)\right)$$
+The push is the slope of the loss with respect to the score. For cross-entropy it is $1 - p$, which is 0.99. For squared error it is $2(1-p) \times p(1-p)$, which is 0.0196: the extra factor $p(1-p)$ from the softmax is almost 0 when $p$ is near 0. The network is confidently wrong, and squared error hardly notices.
 
-</div>
+</Choice>
 
-Other schedules exist - step decay, exponential decay, cyclical learning rates (Smith, 2017) - but warmup + cosine is the de facto standard for large language models.
+<Figure
+  caption="The loss, and the push it gives the true class’s score, as the probability the network assigns to the true class changes. The push is the slope of the loss with respect to that score, through a softmax. Drag the probability down to 1%."
+  invite="Drag the probability to 1%"
+  width="wide"
+>
+  <LossLab />
+</Figure>
 
-Adding a scheduler to our MNIST training:
+**Cross-entropy**, $-\ln p$, is the standard for classification, and next-token prediction is classification over a whole vocabulary. It barely punishes a confident correct answer and punishes a confident mistake without limit: at $p = 0.01$ the loss is 4.6, against 0.98 for squared error.
+
+**Mean squared error**, $(1-p)^2$, is the usual loss when the answer is a number, such as a house price. It punishes a big miss more than a small one, and it is flat where the model is most wrong.
+
+**Mean absolute error**, $|1-p|$, has the same slope whatever the size of the error. One terrible prediction does not dominate the total, which makes it robust to outliers, but it does not ease off as the answer gets close.
+
+<Match
+  id="a5-match"
+  kind="apply"
+  skill="loss"
+  prompt="Put each task with the loss that fits it."
+  targets={[
+    { id: "num", label: "Squared error", note: "predicting a number" },
+    { id: "ce", label: "Cross-entropy", note: "picking among classes" },
+  ]}
+  items={[
+    { id: "house", label: "Predict a house’s price", target: "num", narrower: "The answer is a number on a scale, not a class. Which loss measures how far off a number is?" },
+    { id: "spam", label: "Decide whether an email is spam", target: "ce", narrower: "The answer is one of two classes, with a probability. Which loss punishes a confident wrong class hardest?" },
+    { id: "next", label: "Predict the next word", target: "ce", narrower: "The answer is one word out of a whole vocabulary. Is that a number on a scale, or a choice among classes?" },
+    { id: "temp", label: "Predict tomorrow’s temperature", target: "num", narrower: "A temperature is a number on a scale. Which loss goes with a number?" },
+  ]}
+/>
+
+Back to the valley for a moment, and a question that has nothing to do with loss functions.
+
+<Choice
+  id="a5-ratio"
+  role="callback"
+  kind="apply"
+  skill="valley"
+  prompt="The valley gets 4 times narrower: its steepness ratio goes from 100 to 400. With the best step size, about how many more steps does plain gradient descent need?"
+  choices={[
+    { label: "About the same number", narrower: "The best step size is set by the steepest direction. What happens to the gentle direction’s step when the steepest one gets steeper?" },
+    { label: "About 16 times as many", narrower: "Act 1 said steps needed grow in step with the ratio: 21 for 9, 231 for 100. Does it grow as the square of the ratio, or in proportion?" },
+    { label: "About 4 times as many", correct: true },
+  ]}
+>
+
+Steps needed grow in proportion to the ratio: 231 for 100, about 923 for 400. A loss surface with a very narrow valley is a problem for plain gradient descent however hard you tune it.
+
+</Choice>
+
+The optimizer and the loss are settled. One thing is left to question: the step size itself, which we have held fixed throughout.
+
+<p className="sb-next">Should the step size stay the same from the first step to the last?</p>
+
+</Act>
+
+<Act id="the-step-size-over-time" n={6} title="The step size over time" skill="schedule" recap="A learning-rate schedule changes the step size during training. It starts small (warm-up) because Adam’s averages are built from only a few batches at first, rises to a peak, then falls smoothly (cosine decay) so the weights can settle near the bottom instead of bouncing around it.">
+
+So far the step size has been one number. Draw the step size you would choose over five epochs of training, left to right: where should it be largest, and where smallest? There is no wrong drawing. Drag across the chart, or focus it and use the arrow keys.
+
+<Figure
+  caption="Your schedule, in amber. Then the usual answer in green: a short warm-up, then a cosine down to zero."
+  invite="Draw the step size over training"
+  width="wide"
+>
+  <DrawSchedule />
+</Figure>
+
+The usual answer has two halves, and each half has a reason.
+
+<Choice
+  id="a6-end"
+  kind="explain"
+  skill="schedule"
+  prompt="Why should the step size end small, close to zero?"
+  choices={[
+    { label: "With big steps the weights keep bouncing around the bottom. Small steps let them settle in", correct: true },
+    { label: "Small steps are safer, so the run is less likely to crash at the very end", narrower: "Nothing crashes at the end of a run that was fine before it. Think about the ball near the bottom of the valley: what limits how close to the bottom it can get?" },
+    { label: "The optimizer has learned everything by then, so big steps would be wasted", narrower: "The loss is still falling at the end of the runs in the chart. Are big steps wasted, or do they stop the weights from getting closer?" },
+  ]}
+>
+
+A ball moves by about one step size each step, so it cannot settle closer to the bottom than that, and slopes from different batches keep pushing it around. Shrinking the step size shrinks the bouncing.
+
+</Choice>
+
+Here is the real thing. Each run below is AdamW on the digit network, from the same starting weights. Only the schedule changes. The peak step size is the setting at the top.
+
+<Figure
+  caption="Real runs of the digit network: AdamW with a constant step size, with a cosine down to zero, and with a 200-step warm-up followed by the cosine. Top: the schedules. Bottom: the test mistakes. Switch the peak step size."
+  invite="Switch the peak step size"
+  width="wide"
+>
+  <ScheduleRuns />
+</Figure>
+
+At a peak of 0.01, a constant step size ends at 96.4% and the cosine at 98.1%: a gain of nearly two points from nothing but the schedule. The constant run has a step size too big to settle. At 0.001, where the constant step size was already fine, the cosine does slightly worse, at 96.9% against 97.3%: it spends most of the run below the best step size. The schedule is about matching the step size to where you are in the run, not a free gain.
+
+The cosine formula is short.
+
+<Deep label="The cosine schedule" kind="maths">
+
+$$\eta_t = \eta_{\max} \cdot \tfrac{1}{2}\left(1 + \cos\frac{\pi t}{T}\right)$$
+
+$T$ is the total number of steps. At $t = 0$ the cosine is 1 and the step size is $\eta_{\max}$. At $t = T$ it is −1 and the step size is 0. Cosine decay for step sizes comes from Loshchilov and Hutter’s SGDR paper (ICLR 2017), which used it to restart the schedule. The Transformer paper (Vaswani et al., 2017) is where warm-up became standard: its step size rose linearly for 4,000 steps, then fell in proportion to one over the square root of the step number.
+
+</Deep>
+
+Now the other half, the start. In the runs above, the warm-up made no difference to the end result on this small network, so here is the case where it matters.
+
+<Choice
+  id="a6-warm"
+  kind="predict"
+  skill="schedule"
+  prompt="Adam’s step size is set to 0.1, a hundred times its default of 0.001, from the very first step. What does the loss do in the first 20 steps?"
+  choices={[
+    { label: "It falls steadily, just a bit more noisily", narrower: "The loss starts at 2.3 on this network. A step size this big moves every weight by about 0.1 in the first step. Would you expect the network to get better or worse after a step that large?" },
+    { label: "It stays at 2.3, because Adam’s correction cancels the big step size", narrower: "The correction fixes the first step’s size to exactly the step size. With a step size of 0.1, how far does each weight move in step 1?" },
+    { label: "It rises above where it started, before training recovers", correct: true },
+  ]}
+>
+
+Yes: on average the loss over the first 20 steps is 5.3, more than twice its starting value of 2.3. At step 1 every weight moves by exactly the step size, 0.1, whatever its slope, and that is a giant jump from a random starting point.
+
+</Choice>
+
+<Figure
+  caption="The first 400 steps of the digit network with Adam, from the same starting weights. Red: the step size is 0.1 from step 1. Green: the step size climbs in a straight line from almost 0 to 0.1 over 300 steps. Real runs."
+  invite="Switch the step size"
+  width="wide"
+>
+  <WarmupRuns />
+</Figure>
+
+Warm-up climbs to the peak in a straight line, over a few steps or a few hundred. There are two reasons for it, and one of them is in Act 3.
+
+<Choice
+  id="a6-cb"
+  role="callback"
+  kind="explain"
+  skill="adam"
+  prompt="Why is Adam in particular unreliable in its first steps, whatever the step size?"
+  choices={[
+    { label: "At step 1 the size memory comes from one slope, a noisy estimate", correct: true },
+    { label: "Adam’s correction is switched off for the first 1,000 steps, so its steps are wild", narrower: "Adam’s correction is on from step 1, and the first step is exactly the step size. What does each average contain at step 1?" },
+    { label: "The direction memory stays at zero until the first 10 steps have passed", narrower: "With the correction, the direction memory is right from step 1. Which of Adam’s two numbers divides the step, and what is it built from at step 1?" },
+  ]}
+>
+
+One slope is a poor estimate of how big a weight’s slopes usually are, and the step divides by it. Liu et al. (ICLR 2020) argue that the spread of Adam’s adaptive step is largest early in training, and that warm-up works as a way to reduce it.
+
+</Choice>
+
+Put the two halves together and you have the schedule in the code below. It is the one line of the training loop that was missing: `scheduler.step()`.
+
+<Deep label="AdamW with a cosine schedule in PyTorch">
 
 ```python
 optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.01)
@@ -204,20 +823,275 @@ for epoch in range(5):
         optimizer.step()
         scheduler.step()  # update LR after each batch
 
-# Result: 97.8% - the schedule helps squeeze out the last fraction
+# Result: 96.9% (lower than the constant 0.001, which gave 97.3%, because
+# at this small step size the decay to zero gives up too much of the run.
+# With lr=0.01 the same schedule gives 98.1%.)
 ```
 
-## What LLM Training Actually Uses
+A warm-up followed by a cosine, the schedule of the figures above, is one more function:
 
-The stack described above - AdamW plus warmup plus cosine decay - is exactly what large language models use, with a few additions:
+```python
+import math
 
-- **AdamW** with $\beta_1 = 0.9$, $\beta_2 = 0.95$ (slightly lower than Adam's default 0.999; the smaller value makes the second moment estimate respond faster, which helps at large scale where gradient statistics shift)
-- **Warmup + cosine decay** with peak learning rate around $3 \times 10^{-4}$ for smaller models, $1.5 \times 10^{-4}$ for larger ones
-- **Gradient clipping** at norm 1.0 - this caps the gradient magnitude before the optimizer step, preventing the occasional enormous gradient spike from destroying the weight values trained over thousands of steps
-- **Mixed precision** (fp16/bf16 for forward/backward, fp32 for optimizer states) halves memory and roughly doubles throughput, since the optimizer states are where numerical precision actually matters
+warm, total = 200, 5 * len(train_loader)
 
-Recent alternatives challenge Adam's dominance on specific fronts. **Lion** (Chen et al., 2023) uses only the sign of the gradient rather than its magnitude, reducing memory by skipping second moment storage. It's competitive with Adam at lower cost. **Sophia** (Liu et al., 2023) uses a diagonal Hessian estimate to get more precise curvature information and claims 2x faster convergence on LLM pre-training. **LAMB** (You et al., 2020) scales learning rates by layer norm, enabling much larger batch sizes (up to 64K) without accuracy degradation.
+def warmup_cosine(step):
+    if step < warm:
+        return (step + 1) / warm                              # climb to the peak
+    progress = (step - warm) / (total - warm)
+    return 0.5 * (1 + math.cos(math.pi * progress))           # glide down to 0
 
-None have consistently unseated AdamW. It's well-understood, well-tuned across a decade of use, and any alternative has to clear a high bar to beat something that already just works.
+scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, warmup_cosine)
+```
 
-The techniques above are responsible for getting parameters to good values. Keeping them there - and preventing the network from collapsing, exploding, or simply memorizing the training set - is a different problem. That's what regularization and normalization are for. Continue to [Regularization & Stability](/blog/regularization).
+</Deep>
+
+<Figure
+  caption="The full ladder on the digit network: each row is the mean of three runs. The last row uses a peak step size of 0.01 with a cosine to zero."
+>
+  <Scoreboard upTo={6} />
+</Figure>
+
+You now know every piece of a modern training recipe. Do you know how they fit together?
+
+<p className="sb-next">What does a real large-scale recipe look like, and can you name every piece of it?</p>
+
+</Act>
+
+<Act id="the-recipe" n={7} title="The recipe" skill="recipe" recap="A real LLM recipe (LLaMA) is AdamW with beta1 0.9, beta2 0.95, weight decay 0.1, a 2,000-step warm-up, a cosine down to 10% of the peak, a peak step size of 3 × 10⁻⁴ (1.5 × 10⁻⁴ for the biggest models) and gradient clipping at 1.0.">
+
+Here is a real recipe, from the paper that describes training the LLaMA models (Touvron et al., 2023, section 2.3). Every piece of it is something you have now met, apart from the last. Pick a piece to see what it does and where it came from.
+
+<Figure
+  caption="The optimizer recipe of the LLaMA models (Touvron et al., 2023): AdamW with β₁ = 0.9 and β₂ = 0.95, weight decay 0.1, gradient clipping at 1.0, a cosine schedule down to 10% of the peak, 2,000 warm-up steps, and a peak step size of 3.0 × 10⁻⁴ for the 6.7 and 13 billion parameter models (1.5 × 10⁻⁴ for the 32.5 and 65.2 billion ones). The chart shows the 6.7 billion model’s schedule, with about 250,000 steps (1.0 trillion tokens at 4 million tokens per step)."
+  invite="Pick each piece"
+  width="wide"
+>
+  <RecipeLine />
+</Figure>
+
+<Match
+  id="a7-match"
+  kind="apply"
+  skill="recipe"
+  prompt="Put each piece of the recipe with its job."
+  targets={[
+    { id: "size", label: "How far back the size memory looks" },
+    { id: "decay", label: "Shrinking weights without disturbing Adam" },
+    { id: "start", label: "A gentle start" },
+    { id: "cap", label: "Capping one freak batch" },
+  ]}
+  items={[
+    { id: "b2", label: "β₂ = 0.95", target: "size", narrower: "Which of Adam’s two averages has the second β? One of them is the size memory." },
+    { id: "wd", label: "weight decay 0.1 (AdamW)", target: "decay", narrower: "Which change in Act 4 moved the shrinking outside Adam’s division?" },
+    { id: "warm", label: "2,000 warm-up steps", target: "start", narrower: "Which of the two halves of a schedule starts small, and why?" },
+    { id: "clip", label: "clip gradient norm at 1.0", target: "cap", narrower: "If the slopes of one batch are unusually large, which piece of the recipe shrinks all of them by the same factor?" },
+  ]}
+/>
+
+<Choice
+  id="a7-apply"
+  kind="apply"
+  skill="recipe"
+  prompt="A teammate’s code says AdamW(params, lr=3e-4, betas=(0.9, 0.95), weight_decay=0.1). How far back does its size memory look, roughly?"
+  choices={[
+    { label: "About 10 steps", narrower: "That is the direction memory, with β₁ = 0.9: 1 ÷ (1 − 0.9). The size memory is the second number in betas." },
+    { label: "About 20 steps", correct: true },
+    { label: "About 1,000 steps", narrower: "That is Adam’s usual β₂ of 0.999. What is this recipe’s β₂, and what is 1 ÷ (1 − β₂)?" },
+  ]}
+>
+
+A memory with $\beta$ remembers about $1 \div (1 - \beta)$ steps: $1 \div 0.05 = 20$. Adam’s usual 0.999 remembers about 1,000. The recipe’s smaller value makes the size memory follow recent slopes much more closely.
+
+</Choice>
+
+Clipping is the one piece that is new here, so let us look at it. Before the optimizer sees the slopes, take the length of all of them together. If it is above 1.0, scale every slope down by the same factor until it equals 1.0. The direction of the step is unchanged. One batch that happens to give enormous slopes can no longer throw the weights far.
+
+Alternatives to AdamW keep appearing, and their papers claim gains on specific problems. Lion (Chen et al., 2023) keeps only the momentum, so it needs less memory than Adam. Sophia (Liu et al., 2023) uses a running estimate of the curvature, and its authors report a 2× speed-up over Adam on GPT models from 125 million to 1.5 billion parameters. LAMB (You et al., 2020) scales the step for each layer, and trained BERT with a batch size of more than 32,000. None of them has replaced AdamW as the default.<Note>Mixed precision training (Micikevicius et al., 2018) does most of the arithmetic in 16-bit numbers and keeps a 32-bit master copy of the weights. Large runs use it, and it is not part of the optimizer recipe above.</Note>
+
+Back to where we started. The two runs of the opening now have names.
+
+<Figure
+  caption="The same two runs as in the opening. Run A is plain gradient descent at 0.01, run B is Adam at 0.001."
+  width="wide"
+>
+  <TwoRuns named />
+</Figure>
+
+<Choice
+  id="a7-close"
+  role="callback"
+  kind="connect"
+  skills={["adam", "valley"]}
+  prompt="Which explanation best fits the real data you have seen for why run B ended ahead?"
+  choices={[
+    { label: "Adam finds a deeper bottom that gradient descent cannot reach however it is tuned", narrower: "Plain gradient descent at step size 0.3 reaches about the same 97.4%. Is there a bottom it cannot reach, or a step size it was not using?" },
+    { label: "Adam uses a different loss function, one that is easier to minimise than cross-entropy", narrower: "Both runs use cross-entropy. What in the training loop differs between them?" },
+    { label: "At 0.01 gradient descent barely moved many weights. Adam gave each a useful step, with no search", correct: true },
+  ]}
+>
+
+In the real data of Act 3, plain gradient descent moved the weights from the edge of the image about 250 times less than the centre weights. Adam moved them about the same. At 0.01, gradient descent left many weights hardly moved in five epochs. Tuned by hand, it can catch up, but Adam’s default was close to best at once.
+
+</Choice>
+
+One more thing. Every score in this post is on images the network has never seen. An optimizer’s job is narrower than that: to fit the images it is given. Fit them well enough and a network starts to memorise them, and its score on new images stops following.
+
+<p className="sb-next">What happens when a network fits its training images almost perfectly? Keeping that from hurting it on new ones, and keeping the network stable while it trains, is the next post: regularization.</p>
+
+</Act>
+
+## One more, for the curious
+
+An optimizer’s memory can hide a surprise. Suppose a weight sees a slope of exactly zero for a very long time, then the slope becomes 1. Think about its two memories.
+
+<Choice
+  id="edge-wake"
+  role="edge"
+  kind="edge"
+  skill="adam"
+  prompt="A weight’s slope is exactly 0 for 1,000 steps, and then becomes 1. How large is Adam’s next step compared with a weight whose slope was always 1?"
+  choices={[
+    { label: "About 2.5 times larger at first, and larger still for the next few steps", correct: true },
+    { label: "Much smaller: its direction memory has to build up from nothing", narrower: "Both memories are corrected for how long they have had. But look at the size memory: after a thousand zeros it holds almost nothing. What does Adam divide by?" },
+    { label: "The same: after the correction, both weights look alike", narrower: "The correction is for how long the averages have been running, not for what they hold. What is the size memory of a weight that has seen a thousand zeros?" },
+  ]}
+>
+
+The size memory has collected nothing, so it is tiny. When the slope becomes 1, the direction memory rises quickly, but the size memory rises slowly, because its $\beta_2$ lets only 0.1% of each new slope in. The step is $\hat m \div \sqrt{\hat v}$ with a top that is bigger than the bottom by a wide margin, so the first step is about 2.5 times the step size, and it climbs to about 5.2 times in the next dozen steps. A weight whose slope was always 1 takes a step of exactly 1.
+
+</Choice>
+
+<Figure
+  caption="Adam’s step, as a multiple of the step size, for a weight whose slope is 0 for a while and then 1. The green line is a weight that always saw 1. Drag to change how long the silence was."
+  invite="Change the length of the silence"
+  width="wide"
+>
+  <WakeUp />
+</Figure>
+
+This is the pixel story of Act 3 again: rarely used weights, such as the weights of an edge pixel or a rare word, see long silences. When a slope finally arrives, Adam gives it a large step, several times the step size. That is a reason for warm-up and for gradient clipping, and it is one of the reasons people still tune $\beta_2$.
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs several acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-schedule"
+    skill="schedule"
+    prompt="A run uses a constant step size, and the loss keeps jittering up and down near the end without getting lower. Which change to the step size is the best first fix?"
+    choices={[
+      { label: "Make it constant but bigger, so each step gets further", narrower: "The jitter is the steps overshooting a little each time. Would bigger steps make the weights jitter more or less?" },
+      { label: "Add a warm-up at the end of the run", narrower: "Warm-up is a start-of-run tool: it rises from a small step size. The problem is at the end. Which half of the schedule should that be?" },
+      { label: "Make it decay towards zero over the rest of the run", correct: true },
+    ]}
+  />
+  <NumberAnswer
+    id="f-momentum"
+    skill="momentum"
+    prompt="A slope stays at +1 for every step. With momentum beta = 0.5 and a starting velocity of 0, what is the velocity after the third step?"
+    answer={1.75}
+    tolerance={0.001}
+    label="Velocity after step 3"
+    hints={{
+      "3": "That adds the three slopes without the memory factor. Each step keeps only 0.5 of the old velocity: v = 0.5 × old + 1.",
+      "1.5": "That is the velocity after step 2. One more step: 0.5 × 1.5 + 1.",
+      "1": "That is plain gradient descent, and step 1. Go on to steps 2 and 3.",
+    }}
+    narrower="Step 1: v = 1. Step 2: v = 0.5 × 1 + 1. Step 3: v = 0.5 × the step-2 value + 1."
+  />
+  <Choice
+    id="f-adam"
+    skill="adam"
+    prompt="Two weights have slopes of typical size 10 and 0.01. Which is closest to the ratio of their steps, under Adam, and under plain gradient descent?"
+    choices={[
+      { label: "Adam about 1 to 1, gradient descent about 1,000 to 1", correct: true },
+      { label: "Adam about 1,000 to 1, gradient descent about 1 to 1", narrower: "Adam divides each weight’s step by the size of its own slopes. Does that make the big-slope weight’s step bigger or smaller?" },
+      { label: "Both about 1,000 to 1, because Adam’s step still follows the slope", narrower: "Adam’s step is the direction memory divided by the size memory. For a weight with steady slopes, what is the ratio of those two?" },
+    ]}
+  />
+  <Choice
+    id="f-loss"
+    skill="loss"
+    prompt="You are training a model to predict the next word. Which loss fits, and what does it do when the model gives the right word 1%?"
+    choices={[
+      { label: "Squared error: it gives a small, smooth penalty that is safe to minimise", narrower: "A probability of 1% is a confident mistake. How large is the push from squared error there, compared with cross-entropy?" },
+      { label: "Cross-entropy: it punishes a confident mistake hard, with a loss of 4.6", correct: true },
+      { label: "Absolute error: a constant push whatever the mistake", narrower: "Through a softmax the push from absolute error at 1% is almost zero, not constant. Which loss gives a strong push when the network is confidently wrong?" },
+    ]}
+  />
+  <Choice
+    id="f-adamw"
+    skill="adamw"
+    prompt="Why does AdamW apply the decay to the weight and not to the slope?"
+    choices={[
+      { label: "So every weight decays at the same rate, whatever the size of its slopes", correct: true },
+      { label: "Because the decay is cheaper to compute when it is applied to the weight", narrower: "The cost is negligible either way. What changed for the weights with big slopes when the decay went through Adam’s division?" },
+      { label: "Because the slope has no room for extra terms", narrower: "Adding a term to the slope is exactly what plain L2 regularization does. What goes wrong with that in Adam?" },
+    ]}
+  />
+  <Choice
+    id="f-valley"
+    skill="valley"
+    prompt="On the valley, plain gradient descent uses the biggest step size that is stable, and it still creeps. What sets that biggest step size?"
+    choices={[
+      { label: "The steepest direction: past 2 ÷ its steepness, steps across overshoot more and more", correct: true },
+      { label: "The gentle direction: it sets how far one step may go before it runs out of valley", narrower: "The gentle direction is the slow one. Which direction overshoots first when the step size grows?" },
+      { label: "The start: a start closer to the bottom allows a bigger step, since there is less to travel", narrower: "The limit 2 ÷ steepness does not depend on where you start. What does it depend on?" },
+    ]}
+  />
+  <Choice
+    id="f-bias"
+    skill="adam"
+    prompt="Adam’s first step, with the correction, has a size of:"
+    choices={[
+      { label: "About 3 times the step size, because the size memory is too small", narrower: "That is the size without the correction. What do the divisions by 1 − β^t do at step 1?" },
+      { label: "Almost zero, because the direction memory is too small", narrower: "The direction memory is corrected too. What is the corrected m̂ ÷ the corrected √v̂ at step 1, when both come from one slope?" },
+      { label: "Exactly the step size, in the direction of the slope’s sign", correct: true },
+    ]}
+  />
+  <Match
+    id="f-recipe"
+    skill="recipe"
+    prompt="Put each piece of a recipe with its job."
+    targets={[
+      { id: "rare", label: "Reaches weights that see few slopes" },
+      { id: "settle", label: "Lets the weights settle at the end" },
+      { id: "freak", label: "Guards against one huge batch" },
+    ]}
+    items={[
+      { id: "adam", label: "Adam’s size memory", target: "rare", narrower: "Which piece gives a weight with tiny slopes a step of useful size?" },
+      { id: "cos", label: "cosine decay", target: "settle", narrower: "Which piece makes the step size small at the end of the run?" },
+      { id: "clip", label: "gradient clipping", target: "freak", narrower: "Which piece caps the size of the slopes before the optimizer uses them?" },
+    ]}
+  />
+  <Choice
+    id="f-broken"
+    skills={["schedule", "recipe", "adam"]}
+    multi
+    prompt="A run’s loss drops fast, then at step 50 jumps to a huge value and never recovers. There is no warm-up, and the step size is 10 times the usual. Which changes from this post would each help?"
+    choices={[
+      { label: "Warm up the step size over the first few hundred steps", correct: true },
+      { label: "Lower the peak step size", correct: true },
+      { label: "Clip the gradient norm at 1.0", correct: true },
+      { label: "Switch the loss to squared error", narrower: "Squared error gives a weaker push when the network is confidently wrong. Would a weaker push cure a loss that jumps to a huge value, or add nothing?" },
+    ]}
+  >
+
+Warm-up and a lower peak both cut the size of the early steps, which is what the run on the first 20 steps showed. Clipping stops one batch with huge slopes from throwing the weights, which is a typical way a loss jumps at a single step. Squared error changes what is minimised, not how far each step goes.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="adam"
+    prompt="A colleague asks what Adam does that plain gradient descent does not. Which explanation would you give?"
+    choices={[
+      { label: "Adam finds the true bottom of the loss, while gradient descent can only find a point somewhere near it.", narrower: "Both can reach the same accuracy with the right step size. What does Adam do differently on the way?" },
+      { label: "Adam shrinks the step size as training goes on, so it settles where gradient descent keeps bouncing.", narrower: "That is a schedule, and Adam has none built in. What is Adam’s step divided by?" },
+      { label: "Two running averages per weight, of its slopes and of their size: it steps by the first divided by the second.", correct: true },
+    ]}
+  />
+</CheckYourself>

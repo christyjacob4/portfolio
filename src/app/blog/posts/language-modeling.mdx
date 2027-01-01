@@ -1,86 +1,475 @@
 ---
 title: "Language Modeling & Recurrent Networks"
 publishedAt: "2026-03-24"
-summary: "From text to tokens to embeddings to RNNs - how classical sequence models tried to understand language, why they failed, and what came next."
+summary: "Dog bites man, man bites dog: the same three words and a different story. Follow a sentence from text to tokens to vectors, build a network that reads one word at a time, watch its memory fade, see what gates fix, and meet the wall that leads to attention."
 image: "/blog/language-modeling/cover.jpg"
 published: true
+layout: story
 ---
 
-The core loop of language modeling is deceptively simple: given what you've read so far, predict the next word. Do that well enough, at scale, and you get a model that can write, translate, summarize, and reason. The hard part is that "so far" can mean a single word or an entire novel, and "next word" depends on context you might have seen thousands of tokens ago. Every architecture covered in this post is a different attempt to crack that problem.
+<p className="sb-lede">Read these two sentences.</p>
 
-This post picks up where [Deep Learning from First Principles](/blog/deep-learning-from-first-principles) left off. You now understand vectors, dot products, neural networks, and how they learn. The question is: how do we apply all of that to language?
+<div className="sb-pair">
 
-## Tokenization - Slicing Text into Pieces
+Dog bites man.
 
-Before we can turn words into number vectors, we need to define what a "word" actually is. Splitting by spaces seems obvious, but what about punctuation? Compound words? Languages that don't use spaces at all? And if we assign a unique vector to every exact word in English, our vocabulary explodes to millions - and a typo like "catt" crashes the model entirely.
+Man bites dog.
 
-**Subword tokenization** solves this. Modern models don't process whole words - they process **tokens**, which are statistically optimized chunks of text. **Byte Pair Encoding (BPE)** (Sennrich et al., 2016) starts with individual characters and iteratively merges the most frequent pairs until it builds an efficient vocabulary of 30,000-100,000 tokens.
-
-Common words stay whole. Rare words get split into reusable pieces:
-
-`"The unbelievable refrigerator"` -> `["The", "un", "believ", "able", "refrig", "erator"]`
-
-By breaking language into these statistical building blocks, models can handle any text - even words they've never seen before - by composing subword vectors.
-
-<div className="not-prose my-8">
-  <TokenizerDemo />
 </div>
 
-## From Text to Numbers - Embeddings
+Same three words. Swap two of them and the news is completely different. You read the order without thinking about it.
 
-Now that text is split into tokens, each token needs a numerical representation. The naive approach - **one-hot encoding** - assigns each token a unique index in a sparse vector. "Cat" becomes a 50,000-dimensional vector with a single 1. Two fatal problems: the dot product of any two one-hot vectors is zero (no similarity), and each vector carries only 1 bit of information across 50,000 dimensions.
+Now think about the network from [Deep Learning from First Principles](/blog/deep-learning-from-first-principles). It took exactly 784 numbers, one for each pixel of a digit, and it never cared which pixel came first. A sentence is different in two ways: it can have any length, and its order is the whole point.
 
-The real approach: **dense embeddings**. Short vectors (256 to 768 dimensions) where similar words end up near each other. The key insight: **meaning is geometry**. "Cat" and "dog" should be close together. "Cat" and "refrigerator" should be far apart.
+<Figure
+  caption="Switch the order and see who bites whom. The pile of words a network that ignores order receives does not change."
+  invite="Switch the order"
+>
+  <DogBitesMan />
+</Figure>
 
-This idea was popularized by Mikolov et al., 2013 with **Word2Vec**, which showed that embeddings trained on large text corpora capture remarkable semantic relationships. The famous example: $\vec{king} - \vec{man} + \vec{woman} \approx \vec{queen}$.
+This post is part four of a course. Here is the question it answers: **what do you feed a network, and how does it keep track of what it has read?** The answer built here is the recurrent network, and we will also see exactly where it breaks. The running sentence is *The keys that the man left on the table were missing*.
 
-<div className="not-prose my-8">
-  <EmbeddingSpace />
-</div>
+<Diagnostic>
+  <Choice
+    id="d1-vocab"
+    skill="cut"
+    folds={["cutting-text"]}
+    prompt="A language model has a vocabulary of about 50,000 entries. What are they?"
+    choices={[
+      { label: "One entry for every word in the English language" },
+      { label: "Single letters, digits and punctuation marks only" },
+      { label: "Mostly pieces of words, with common words whole", correct: true },
+    ]}
+  />
+  <Choice
+    id="d2-average"
+    skill="order"
+    folds={["order-matters"]}
+    prompt="You add up the word vectors of “dog bites man” and of “man bites dog”. How do the two totals compare?"
+    choices={[
+      { label: "They are exactly the same", correct: true },
+      { label: "They are close, but not the same" },
+      { label: "They have nothing to do with each other" },
+    ]}
+  />
+  <Choice
+    id="d3-repeat"
+    skill="grad"
+    folds={["one-hundred-multiplications"]}
+    prompt="A network uses the same weights at each of 100 steps, so the learning signal is multiplied by about the same number 100 times on its way back. What happens to it?"
+    choices={[
+      { label: "It stays about the same size" },
+      { label: "It becomes exactly zero" },
+      { label: "It shrinks or grows exponentially", correct: true },
+    ]}
+  />
+  <Choice
+    id="d4-forget"
+    skill="gates"
+    folds={["gates"]}
+    prompt="What is the job of the forget gate in an LSTM?"
+    choices={[
+      { label: "Clear the whole network after every sentence" },
+      { label: "Decide how much of the old memory to keep", correct: true },
+      { label: "Throw away the input words it does not need" },
+    ]}
+  />
+</Diagnostic>
 
-Two dimensions capture basic groupings, but real language needs more. The word "bank" means both a financial institution and a river's edge - you need more dimensions to separate those meanings. Modern models use 768+ dimensions, giving each word a rich fingerprint that encodes synonymy, analogy, sentiment, and part-of-speech.
+<Act id="cutting-text" n={1} title="Cutting text" skill="cut" recap="Models cut text into tokens from a fixed vocabulary. Letters give very long sequences, and whole words give an endless vocabulary that fails on new words. Word pieces sit between, and byte pair encoding builds them by joining the most frequent neighbouring pair again and again.">
 
-But here's what embeddings can't do: a single vector for "bank" will always be the same regardless of whether it appears next to "deposit" or "riverbank." The embedding is static. Solving that requires something that reads context - which leads directly to the problem of processing sequences.
+A network cannot read letters. It reads numbers, and before that, it reads **tokens**: items from a fixed list called the **vocabulary**, chosen before training and never extended. The question is what belongs on the list.
 
-## The Problem of Variable Length & Order
+You type a word the model has never seen: *unfriendliest*. Its vocabulary is fixed.
 
-We now have a way to turn each token into a vector. Can we just feed these vectors into the dense neural networks from the previous post?
+<Choice
+  id="a1-cut"
+  kind="predict"
+  skill="cut"
+  prompt="Which way of cutting the word gives the model something it can read, and keeps the sequence short?"
+  choices={[
+    { label: "Keep it whole: one word is one token", narrower: "A whole-word vocabulary holds only words somebody put on the list. Would *unfriendliest* be on it?" },
+    { label: "Cut it into pieces: un, friend, li, est", correct: true },
+    { label: "Cut it into letters: u, n, f, r, i, e, n, d, l, i, e, s, t", narrower: "Letters can always be read. But how many tokens does that make for one word, and for a whole page?" },
+  ]}
+>
 
-No. Two fundamental problems:
+A vocabulary of whole words never ends: *friend*, *friends*, *friendly*, *unfriendly*, and every new name or typo. A word that is not on the list cannot be read at all. Letters can always be read, but every word becomes a long run of tokens. Pieces sit between the two: common words stay whole, rare ones are built from reusable parts.
 
-**Fixed input size.** A dense layer with 3 inputs can only process exactly 3 numbers. But sentences have variable length - "Hi" has 1 token, this paragraph has dozens. Dense networks can't handle that.
+</Choice>
 
-**No sense of order.** Even if we padded every sentence to the same length, a dense network treats each input position independently. It has no way to know that "dog bites man" and "man bites dog" are different - the same words in the same input slots, just rearranged.
+Type your own word and see all three cuts side by side.
 
-<div className="not-prose my-8">
-  <SequenceOrderDemo />
-</div>
+<Figure
+  caption="The same text cut three ways. A token outlined in red is not in the vocabulary, so the model cannot read it."
+  illustrative="Made-up vocabularies, small enough to read. The pieces are found by taking the longest entries that fit."
+  invite="Type a word"
+>
+  <CutTheWord />
+</Figure>
 
-We need an architecture that can process sequences of **any length** and understand that **order matters**. The solution that dominated NLP for two decades does something beautifully simple: process one token at a time, carrying memory forward.
+Where do good pieces come from? Nobody writes them by hand. **Byte pair encoding** (Sennrich et al., 2016) finds them from text. Start with every word split into letters. Count how often each pair of neighbouring symbols appears. Join the most frequent pair into one new symbol. Repeat. Modern vocabularies run to 30,000 or 100,000 entries built this way.
 
-## Recurrent Neural Networks - Reading Left to Right
+Here it is on a corpus so small you can count by eye. Four words, with how often each appears.
 
-The **Recurrent Neural Network (RNN)** (Elman, 1990) solves both problems with an elegant idea: process tokens one at a time, maintaining a **hidden state** that carries information forward.
+<Choice
+  id="a1-merge"
+  kind="predict"
+  skill="cut"
+  prompt="In this corpus, *low* appears 5 times, *lower* 2, *newest* 6 and *widest* 3. Which pair of neighbouring letters is joined first?"
+  choices={[
+    { label: "w and e", narrower: "Count w followed by e in each word, and weight it by how often the word appears. Now count the pair e followed by s the same way." },
+    { label: "l and o", narrower: "That pair is in *low* and *lower*, 7 times in all. Count e followed by s in *newest* and *widest*, weighted the same way." },
+    { label: "e and s", correct: true },
+  ]}
+>
 
-### The core mechanism
+*e* followed by *s* appears in *newest* (6 times) and *widest* (3 times): 9 in all. *w* followed by *e* appears 8 times and *l* followed by *o* 7 times.
 
-At each time step $t$, the RNN does three things:
+</Choice>
 
-1. Takes the current input token's embedding $x_t$
-2. Takes the previous hidden state $h_{t-1}$ (the "memory" so far)
-3. Computes a new hidden state by combining them:
+<Figure
+  width="wide"
+  caption="Byte pair encoding run live on four words. Drag the slider to do the merges one by one, then try a word the corpus never contained. The method is from Sennrich et al. (2016)."
+  illustrative="A made-up corpus with made-up counts. The counting and joining are the real algorithm."
+  invite="Drag the merges"
+>
+  <BpeLab />
+</Figure>
+
+Try *lowest*. It was never in the corpus, yet it is cut into *low* and *est*, two pieces the model has met many times. That is how a fixed vocabulary copes with a word it has never seen.
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="cut"
+  claim="Word pieces are only a trick to save memory. A vocabulary with every word in it would read text just as well."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: whole words keep more meaning in each token", narrower: "What does the model do with a word that is not on its list, such as a typo or a brand-new name?" },
+    { label: "A list of every word never ends, and any word missing from it cannot be read", correct: true },
+    { label: "Pieces help speed, but make no difference to words the model has not seen", narrower: "Cut *lowest* with the merges in the figure. Had the corpus ever contained that word?" },
+  ]}
+>
+
+Pieces are not about saving space. They are what lets a fixed list read anything, including words that did not exist when the list was made.
+
+</Choice>
+
+<p className="sb-next">Each token is now a number, its row in a table. Does that number say anything about the word?</p>
+
+</Act>
+
+<Act id="numbers-with-meaning" n={2} title="Numbers with meaning" skill="embed" recap="An embedding is a short list of numbers for each token, learned so that tokens with similar meaning end up near each other. One-hot vectors make every pair of words unrelated. The token number is only a row in a table and says nothing about meaning.">
+
+A token is a row number in a table. The simplest thing to store in row 7 is a **one-hot** vector: as many slots as there are tokens, a 1 in slot 7 and 0 everywhere else. Remember the dot product from [part one](/blog/deep-learning-from-first-principles): multiply two vectors slot by slot and add.
+
+<NumberAnswer
+  id="a2-onehot"
+  skill="embed"
+  kind="predict"
+  prompt="*cat* has its 1 in slot 1 and *dog* has its 1 in slot 2. What is the dot product of the two one-hot vectors?"
+  answer={0}
+  label="Dot product"
+  hints={{
+    "1": "That would need a slot where both vectors hold a 1. Where is each one’s 1?",
+    "2": "Multiply slot by slot. How many slots have a non-zero number in both vectors?",
+  }}
+  narrower="Multiply the vectors slot by slot, then add. Is there any slot where both vectors are non-zero?"
+>
+
+Zero, for any two different words. One-hot vectors say that *cat* is as unlike *dog* as it is unlike *refrigerator*. Each vector is also enormous (50,000 slots) and carries one bit of information.
+
+</NumberAnswer>
+
+<Figure
+  caption="Pick two words. Their one-hot rows never overlap. Their short dense vectors do, and how much depends on the words. “How alike” is the dot product after each vector is scaled to length 1."
+  illustrative="Made-up two-number vectors. Real dense vectors have hundreds of numbers and are learned."
+  invite="Pick two words"
+  width="wide"
+>
+  <OneHotDense />
+</Figure>
+
+The fix is a **dense embedding**: a short vector, 256 to 768 numbers in real models, where words with similar meaning end up near each other. The numbers are not written by hand. They start random and are learned along with the rest of the network.
+
+Here is a map with two numbers per word, so we can draw it. A new word arrives.
+
+<Pick
+  id="a2-puppy"
+  skill="embed"
+  kind="predict"
+  prompt="The word *puppy* is new. Click the area of the map where you think its two numbers put it."
+  figure={<EmbeddingMap mode="pick" />}
+  answer="animals"
+  answerText="the animals. A puppy is used in the same kinds of sentences as *dog* and *cat*, so training gives it similar numbers."
+  narrowers={{
+    "things": "Could a puppy be left on a table like a set of keys? Which words does *puppy* appear next to in text?",
+    "people": "A puppy is not a person. Which of the groups does it share its sentences with, such as *the puppy ran* and *the dog ran*?",
+    "little words": "Little words like *the* and *on* appear with almost everything. Which group names kinds of living thing?",
+    "verbs": "*Puppy* names a thing, not an action. Which group is made of things that can run and sit?",
+  }}
+  narrower="Think about what *puppy* is, and which words turn up in the same sentences."
+  hint="Click an area."
+>
+
+Meaning is nearness. The model is never told that a puppy is a young dog. It learns that the two appear in similar sentences, and giving them similar numbers makes its predictions better.
+
+</Pick>
+
+Now explore the map. Tap any word to see its three nearest neighbours.
+
+<Figure
+  caption="A map of words. Tap a word to see who is nearest, or switch to the king, man and woman view."
+  illustrative="Made-up positions on a two-number map. Real models use hundreds of numbers, and the king and queen pattern is only roughly true there (Mikolov et al., 2013)."
+  invite="Tap a word"
+  width="wide"
+>
+  <EmbeddingMap />
+</Figure>
+
+The famous example from Word2Vec (Mikolov et al., 2013) is that the step from *man* to *woman* is almost the same step as from *king* to *queen*. Directions in the space carry meaning too, not just distances.
+
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="embed"
+  claim="Token 500 and token 501 are similar words, because their numbers are close."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "The number is only a row in a table. Meaning lives in the vectors stored in the rows", correct: true },
+    { label: "It is true for the first few thousand tokens and false after that", narrower: "Does the order of the table depend on meaning anywhere in it? How would you sort a list of tokens?" },
+    { label: "Nothing: tokens are numbered so that similar words get similar numbers", narrower: "Who decided that *cat* is row 500? Could the table have been sorted alphabetically instead?" },
+  ]}
+>
+
+A token number is just an address. Nearness in meaning is a property of the vectors, and nothing about the row numbers.
+
+</Choice>
+
+<Choice
+  id="a2-dot"
+  role="callback"
+  skill="embed"
+  kind="connect"
+  prompt="In a real embedding with hundreds of numbers, which operation from part one would you use to see whether two words point the same way?"
+  choices={[
+    { label: "Softmax of the two vectors", narrower: "Softmax turns a list into shares that add up to 1. Which operation multiplies two vectors slot by slot and adds?" },
+    { label: "The dot product", correct: true },
+    { label: "Adding the two vectors", narrower: "Adding gives a new vector. Which operation gives one number that says how much two vectors agree?" },
+  ]}
+>
+
+The dot product is large when two vectors point the same way, near zero when they are unrelated and negative when they point opposite ways. Scale both vectors to length 1 first and it is exactly the “how alike” number in the figure above.
+
+</Choice>
+
+One limit to keep in mind: an embedding is fixed. The vector for *bank* is the same whether the sentence is about deposits or about a river. Fixing that needs something that reads the context, which is where the rest of this post is going.
+
+<p className="sb-next">Every word now has numbers. How do you feed a whole sentence of them to a network?</p>
+
+</Act>
+
+<Act id="order-matters" n={3} title="Order matters" skill="order" recap="A network has a fixed number of inputs, so it cannot take sentences of any length. Averaging the word vectors gets around that but throws the order away: dog bites man and man bites dog have the same average. So read the words one at a time and keep notes.">
+
+Take the network from part one. It has a fixed number of input slots, because its first weight matrix has a fixed number of columns. Say it has five.
+
+<Choice
+  id="a3-fit"
+  kind="predict"
+  skill="order"
+  prompt="You feed it the 11-word sentence. What happens to the last six words?"
+  choices={[
+    { label: "They are all squeezed together into the last slot", narrower: "Each slot holds the numbers for one word. How would six words’ numbers fit in one slot?" },
+    { label: "The network adds new slots until they all fit", narrower: "The weights were fixed when the network was built. Can a finished network add inputs of its own accord?" },
+    { label: "They never arrive: there is no slot for them", correct: true },
+  ]}
+>
+
+Too long and the end is cut off. Too short and the spare slots are empty. A fixed input takes one length only.
+
+</Choice>
+
+<Figure
+  caption="A network with five input slots, fed the first words of the running sentence. Drag the length."
+  invite="Drag the length"
+>
+  <SlotsFit />
+</Figure>
+
+There is a tempting way around it: **average** the word vectors. Any number of vectors gives one average, and the length of the sentence no longer matters. The cost shows up when you move the words.
+
+<Figure
+  caption="Each word has three numbers. The average of the three words is computed live as you drag them into a new order."
+  illustrative="Made-up three-number vectors for the three words."
+  invite="Drag the words"
+>
+  <AverageOrder />
+</Figure>
+
+<Choice
+  id="a3-why"
+  kind="explain"
+  skill="order"
+  prompt="The average does not move, whatever order you drag the words into. Why?"
+  choices={[
+    { label: "The network learned that order does not matter", narrower: "Nothing was trained here. The figure only adds three fixed vectors. What does a total depend on?" },
+    { label: "Averaging drops the words at the end of the sentence", narrower: "Every word is still in the sum. Does any of them count for more than another?" },
+    { label: "A sum comes out the same in any order", correct: true },
+  ]}
+>
+
+Adding numbers gives the same total whichever you add first. So *dog bites man* and *man bites dog* give exactly the same average, and anything computed from it cannot tell them apart. A network with a separate weight for every slot could tell them apart, but it would have to learn *dog in slot 1* and *dog in slot 2* separately, and it still takes one length only.
+
+</Choice>
+
+<Choice
+  id="a3-cb"
+  role="callback"
+  skill="embed"
+  kind="apply"
+  prompt="Two of these pairs of words are in a trained embedding. Which pair would you expect to be nearer?"
+  choices={[
+    { label: "*king* and *spoon*", narrower: "A king and a spoon turn up in quite different sentences. Which pair shares more of its sentences?" },
+    { label: "*king* and *queen*", correct: true },
+    { label: "They are equally near, since both are pairs of nouns", narrower: "Nearness in an embedding is about meaning and use, not about the kind of word. Do *king* and *spoon* get used alike?" },
+  ]}
+>
+
+Words used in similar ways get similar numbers.
+
+</Choice>
+
+What we want is a model that takes one word at a time, whatever the length, and remembers what came before.
+
+<p className="sb-next">Read one word at a time and keep notes. But how does a network keep notes?</p>
+
+</Act>
+
+<Act id="a-network-with-notes" n={4} title="A network with notes" skill="rnn" recap="A recurrent network reads one word at a time and keeps one box of numbers, the hidden state. At every step the new box is computed from the old box and the new word, with the same weights each time. Unrolled, it is a chain of identical steps, and what an early word contributed shrinks as more words arrive.">
+
+The **recurrent neural network** (Elman, 1990) does exactly that. It keeps one box of numbers, called the **hidden state**. At each word it does one thing: combine the old box with the new word to make the new box.
 
 <div className="math-display">
 
-$$h_t = \tanh(W_h \cdot h_{t-1} + W_x \cdot x_t + b)$$
+$$h_t = \tanh(W_h h_{t-1} + W_x x_t + b)$$
 
 </div>
 
-That's it. Two matrix multiplications, an addition, and a $\tanh$ activation. The same weights $W_h$ and $W_x$ are reused at every time step - this is what makes RNNs work on sequences of any length. The network literally loops over itself, applying the same transformation at each step.
+$x_t$ is the word just read and $h_{t-1}$ is the box from the step before. The weights $W_h$ and $W_x$ are the same at every step, which is why the network takes a sentence of any length.
 
-The hidden state $h_t$ is the network's running summary of everything it has seen from $x_1$ through $x_t$. Think of it as a fixed-size notepad that gets rewritten at every step.
+Let us run one step by hand. To keep the arithmetic small, the box holds two numbers, and each word is the two numbers from the map in Act 2. The weights are made up too: $W_x$ is 1 (the word is added as it is), $b$ is 0, and $W_h$ is this grid:
 
-A minimal implementation makes the structure concrete:
+<div className="math-display">
+
+$$W_h = \begin{pmatrix} 0.8 & 0.2 \\ -0.2 & 0.8 \end{pmatrix}$$
+
+</div>
+
+Here the network has just read *The* and is about to read *keys*.
+
+<Figure
+  caption="One step of the network: the new word and the old notes go in, the new notes come out."
+  illustrative="A small network with made-up weights, not a trained model. Word positions are the map from Act 2."
+>
+  <RnnByHand />
+</Figure>
+
+<NumberAnswer
+  id="a4-hand"
+  skill="rnn"
+  kind="try"
+  prompt="The first number going into tanh is 0.8 × 0.10 + 0.2 × (−0.69) + 0.55. What is it?"
+  answer={0.49}
+  tolerance={0.01}
+  label="Number going into tanh"
+  hints={{
+    "0.55": "That is only the new word’s number. The old notes contribute too: 0.8 × 0.10 and 0.2 × (−0.69).",
+    "0.08": "That is only the first product. Do the second product (0.2 × −0.69) and add the word’s 0.55 as well.",
+  }}
+  narrower="Work out the two products first (0.8 × 0.10 and 0.2 × −0.69). Then add them and the 0.55."
+>
+
+0.08 − 0.14 + 0.55 = 0.49, and tanh squashes it to 0.46. The second number works the same way. Those two numbers are the new notes.
+
+</NumberAnswer>
+
+Now read the whole sentence this way, one word at a time. There is a fact the network will need at the end: *were* is plural because *keys* is plural, eight words earlier. Two singular nouns, *man* and *table*, stand in the way. Before you scroll on, guess.
+
+<Estimate
+  id="a4-fade"
+  skill="rnn"
+  prompt="When the network reaches *were*, how much does *keys* still move its box, compared with the word it has just read?"
+  min={0}
+  max={1}
+  step={0.01}
+  initial={0.5}
+  answer={0.0064}
+  tolerance={0.1}
+  format="percent"
+  bar
+  valueLabel="How much keys still moves the box"
+  minLabel="not at all"
+  maxLabel="as much as the latest word"
+  tooHigh="Every new word is mixed into the box and the old contents are squeezed and squashed by tanh. Between *keys* and *were* there are eight more words. If each step keeps only about half, how much is left after eight?"
+>
+
+Under 1%. We measure it by nudging: change a word a little and see how far the box moves, compared with the same nudge to the latest word. For *keys* at *were*, the box moves only about 0.6% as much. The scroll figure below shows how it got there.
+
+</Estimate>
+
+<Steps
+  figure={<UnrolledNotes />}
+  caption="The network reading the running sentence. Each row is one copy of the same step, with the same weights. The bar shows how much a nudge to that word still moves the box."
+  illustrative="A small network with made-up weights, computed live, not trained. Its fade is typical of recurrent networks, but the exact numbers belong to this one."
+>
+<Step>
+
+**The loop.** The network is one box. Each word goes in, the box is updated, and the new contents are fed back in before the next word.
+
+</Step>
+<Step>
+
+**Unrolled.** Draw one copy of the step for every word, stacked downwards. It is the same step with the same weights, used again and again. After *keys*, the word before it is still strong: a nudge to *The* moves the box 62% as much as a nudge to *keys*.
+
+</Step>
+<Step>
+
+**Four more words.** By *man*, the first words are fading. *The* is down to 12% and *keys* to 19%. Each new word is mixed into the box and squeezes what was there.
+
+</Step>
+<Step>
+
+**At *were*.** Ten words in, *keys* moves the box by 0.6%. The one word the verb has to agree with is the word the box has kept least. This is the fading memory that leaves the model with a gap at exactly the wrong moment.
+
+</Step>
+<Step>
+
+**Each arrow multiplies.** Going back from *were*, each step shrinks the bar by a factor of 0.76, 0.58, 0.54, 0.26 and so on, about 0.53 on average. That product of eight small numbers is the whole story, and Act 5 is about it.
+
+</Step>
+</Steps>
+
+<Choice
+  id="a4-share"
+  skill="rnn"
+  kind="explain"
+  prompt="The network reads 11 words. How many separate sets of weights does it use?"
+  choices={[
+    { label: "One for each word in the sentence, so eleven", narrower: "Count the weights in the box-update rule: Wₕ, Wₓ and b. Are they different at each step?" },
+    { label: "One set, reused at every step", correct: true },
+    { label: "One for each word in the vocabulary", narrower: "The step uses Wₕ and Wₓ whatever the word is. Where would a weight for each vocabulary word come from?" },
+  ]}
+>
+
+One set. Reusing it is what lets the network read any length, and it is also the root of the trouble in the next act.
+
+</Choice>
+
+Here is the same network in code. The loop is the architecture.
+
+<Deep label="An RNN cell in PyTorch (24 lines)">
 
 ```python
 import torch
@@ -108,119 +497,173 @@ def run_rnn(cell: RNNCell, sequence: torch.Tensor) -> list[torch.Tensor]:
     return hidden_states           # final h is used for classification/generation
 ```
 
-The loop is the architecture. Every token updates the same memory vector, so the network naturally handles sequences of any length.
+</Deep>
 
-### Unrolling through time
+The hidden state $h_t$ is the network’s running summary of the words from $x_1$ to $x_t$. The final one, $h_T$, can feed a classifier (is this review positive?), a next-word predictor, or, as in Act 7, a decoder that writes a translation.
 
-To understand an RNN, it helps to "unroll" it - visualize each time step as a separate copy of the same network, connected by the hidden state:
+<p className="sb-next">The box fades fast. Why does it fade, and what does that do when the network has to learn?</p>
 
-<div className="not-prose my-8">
-  <UnrolledRNN />
-</div>
+</Act>
 
-Watch the hidden state pass from step to step. Each word updates the memory. The green pulse shows how information flows strictly left to right - token 3 can only be influenced by tokens 1 and 2, never by token 4.
+<Act id="one-hundred-multiplications" n={5} title="One hundred multiplications" skill="grad" recap="Training a recurrent network sends a learning signal backwards through every step, multiplying by about the same factor each time. A factor below 1 makes the signal vanish and a factor above 1 makes it explode, exponentially in the number of steps. Clipping caps explosions and cannot bring back a signal that has already vanished.">
 
-### What the hidden state captures
+To learn, the network must know how the loss at *were* depends on the words far behind it. The backward pass travels through every step in reverse, and at each step it multiplies the signal by one factor, made of the weights and the slope of $\tanh$. This is **backpropagation through time**. It is the same product you just watched shrink: a nudge that fades on the way forward is a learning signal that fades on the way back.
 
-At each step, $h_t$ encodes a compressed representation of the sequence so far. Early in the sequence, $h_1$ captures just the first word. By the end, $h_T$ (the final hidden state) theoretically contains the meaning of the entire sequence.
+You met the general idea in [the post on regularization](/blog/regularization): a signal multiplied by a small number at many layers vanishes. Here the layers are time steps.
 
-In practice, $h_T$ is used for:
-- **Classification** - is this review positive or negative?
-- **Next-token prediction** - what word comes next?
-- **Encoding** - pass $h_T$ to a decoder for translation
+<Choice
+  id="a5-100"
+  kind="predict"
+  skill="grad"
+  prompt="Suppose each step multiplies the signal by 0.9, a gentle shrink. Roughly what is left after 100 steps?"
+  choices={[
+    { label: "About 0.9, since each step only loses a tenth", narrower: "Work out 0.9 × 0.9 × 0.9. Then think about doing that 100 times, not once." },
+    { label: "About half of it", narrower: "0.9 multiplied by itself 10 times is already about 0.35, well under a half. What happens over the other 90 steps?" },
+    { label: "About 0.00003", correct: true },
+  ]}
+>
 
-But "theoretically" is doing a lot of heavy lifting. The fixed-size hidden state is a brutal bottleneck.
+$0.9^{100} \approx 0.00003$. Small losses compound. The same arithmetic runs the other way: with a factor of 1.1, a gentle growth, the signal after 100 steps is about 13,781 times its starting size.
 
-### The weight sharing problem
+</Choice>
 
-Because the same $W_h$ matrix is multiplied at every step, the dynamics of the hidden state are highly constrained. If the eigenvalues of $W_h$ are less than 1, the hidden state shrinks exponentially with each step. If greater than 1, it explodes. The network walks a razor's edge between forgetting everything and blowing up.
+<Figure
+  width="wide"
+  caption="Multiply 1 by the same factor, step after step. Drag the factor and the number of steps, and switch clipping on."
+  invite="Drag the factor and the steps"
+>
+  <RepeatedMultiply />
+</Figure>
 
-This isn't an implementation bug - it's a fundamental mathematical property of iterated matrix multiplication. And it leads directly to the biggest problem with RNNs.
+Below 1, the signal **vanishes**: the words that matter most get almost no say in how the network learns. Above 1, it **explodes**: updates become enormous and the loss can turn to infinity. Only a factor of exactly 1 is stable, and nothing keeps the weights there. The weights are the same at every step, so the network walks a narrow edge between forgetting everything and blowing up. In terms of the weight matrix $W_h$, the factor is governed by its largest eigenvalue: below 1 the signal tends to shrink, above 1 it can grow.
 
-## Backpropagation Through Time
+Here is the signal running back through the running sentence.
 
-### How RNNs learn
+<Figure
+  caption="The learning signal from the loss at *were*, on its way back through the sentence. Each step back multiplies it by the factor you set. The starting value is the average factor of the small network in Act 4."
+  illustrative="A single factor for every step, a simplification: in the small network the factor differs from step to step."
+  invite="Drag the factor"
+>
+  <SignalBack />
+</Figure>
 
-Training an RNN follows the same recipe as any neural network: forward pass, compute loss, backward pass to compute gradients, update weights. But because the computation is spread across time steps, the backward pass must travel through every step in reverse. This is called **Backpropagation Through Time (BPTT)**.
+At 0.53 per step, *keys* receives under 1% of the signal at *were*. The network cannot easily learn that *were* depends on *keys*, because almost nothing tells it so. It will mostly learn from the last few words.
 
-The gradient of the loss with respect to the hidden state at step $t$ involves a product of Jacobian matrices:
+<Deep label="The maths of backpropagation through time" kind="maths">
 
-<div className="math-display">
+The gradient of the box at step $T$ with respect to the box at step $t$ is a product of Jacobian matrices, one for each step between them:
 
 $$\frac{\partial h_T}{\partial h_t} = \prod_{k=t}^{T-1} \frac{\partial h_{k+1}}{\partial h_k}$$
 
-</div>
+Each factor contains the weight matrix $W_h$ and the derivative of $\tanh$, which is never larger than 1. When the product spans hundreds of steps, it shrinks or grows exponentially.
 
-Each factor in this product involves the weight matrix $W_h$ and the derivative of $\tanh$. When this product spans hundreds of steps, two things happen:
+</Deep>
 
-### Vanishing gradients
+<Choice
+  id="a5-clip"
+  kind="flaw"
+  skill="grad"
+  claim="Clip the gradients and both problems are solved."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Clipping also makes the weights smaller, which removes the explosion but adds vanishing", narrower: "Clipping rescales the gradient when it gets too big. Does it ever touch the weights themselves?" },
+    { label: "Clipping caps explosions, and cannot bring back a signal that has already vanished", correct: true },
+    { label: "Nothing: a cap on the size keeps the signal healthy in both directions", narrower: "Switch clipping on in the figure above and set the factor to 0.9. Does the curve change?" },
+  ]}
+>
 
-If $\|W_h\|$ is small (eigenvalues < 1), each multiplication shrinks the gradient. After 100 steps: $0.9^{100} \approx 0.00003$. After 500 steps: effectively zero.
+**Gradient clipping** (Pascanu et al., 2013) scales the gradient down whenever its size goes over a threshold. It tames the exploding case and leaves the vanishing case exactly as it was: there is nothing large to cap, and you cannot scale a number back up when it has already reached zero.
 
-The gradient signal from the end of the sentence never reaches the beginning. The network **can't learn** that the subject at the start of a paragraph determines the verb at the end. Long-range dependencies become invisible to training.
+</Choice>
 
-### Exploding gradients
+<p className="sb-next">In part three the answer to depth was a path the gradient could take untouched. Can time have one?</p>
 
-If $\|W_h\|$ is large (eigenvalues > 1), gradients grow exponentially. After 100 steps: $1.1^{100} \approx 13{,}781$. The weight updates become enormous, and training becomes numerically unstable - loss shoots to infinity.
+</Act>
 
-The standard fix is **gradient clipping** (Pascanu et al., 2013): if the gradient norm exceeds a threshold, scale it down. This prevents explosions but does nothing for vanishing gradients.
+<Act id="gates" n={6} title="Gates" skill="gates" recap="An LSTM adds a cell state that is updated by adding to it, not by pushing it through a squashing layer: c = f × c_old + i × new. The forget gate f decides how much of the old memory to keep, the input gate i how much new content to write, and the output gate how much to show. The signal travels along the cell state multiplied only by forget gates, which sit near 1, so it fades slowly, but it still fades.">
 
-### Practical consequences
+The answer the field found in 1997 was the **Long Short-Term Memory** (LSTM; Hochreiter & Schmidhuber, 1997). It keeps a second channel, the **cell state**, that runs through the whole sentence like a conveyor belt. The trick is how the belt is updated.
 
-These aren't theoretical concerns - they define what RNNs can and cannot learn. Short-range patterns (3-10 tokens) come naturally: subject-verb agreement within a clause, simple bigram and trigram statistics. Medium-range dependencies (10-50 tokens) are possible with careful initialization and gradient clipping. Long-range dependencies (50+ tokens) are essentially out of reach for vanilla RNNs. Coreference across paragraphs, document-level coherence, any situation where the meaning of a word now depends on a word from many sentences ago - the gradient signal is gone before it gets there.
+<Choice
+  id="a6-connect"
+  kind="connect"
+  skill="gates"
+  prompt="The cell state is carried forward by adding to it, not by pushing it through a squashing layer at every step. Which idea from the post on regularization is this?"
+  choices={[
+    { label: "Dropout: random units are switched off", narrower: "Dropout switches off random units during training. Which idea gives the gradient a direct path around a layer?" },
+    { label: "Weight decay: the weights shrink a little each step", narrower: "Weight decay shrinks the weights a little each step. Which idea adds the input back to the output, so the gradient can skip the layer?" },
+    { label: "The residual connection: add the input back", correct: true },
+  ]}
+>
 
-By the mid-1990s, researchers knew they needed something better. The question was how to get gradients to flow over long distances without the product of many Jacobians destroying the signal.
+A residual connection adds a layer’s input to its output, so the signal has a direct path past the layer. The cell state is a residual path through time.
 
-## Gated Memory - LSTMs
+</Choice>
 
-In 1997, Hochreiter & Schmidhuber proposed the **Long Short-Term Memory (LSTM)** - a fundamentally redesigned RNN cell built around a single insight: what if we gave the network an explicit, protected memory channel that gradients can flow through without compounding?
+The cell holds several numbers. At each step, three small networks called **gates** decide what happens to them. A gate outputs a number between 0 and 1 for each number in the cell, like a dial from fully closed to fully open.
 
-### The key idea: a cell state highway
+- The **forget gate** decides how much of each old number to keep.
+- The **input gate** decides how much new content to write.
+- The **output gate** decides how much of the cell to show the rest of the network.
 
-The LSTM introduces a **cell state** $c_t$ - a separate memory channel that runs through the entire sequence like a conveyor belt. Unlike the hidden state, which gets transformed at every step, the cell state can pass through unchanged. Information can be added or removed, but the default path is preservation.
+The forget gate was not in the 1997 design. It was added by Gers, Schmidhuber & Cummins (1999) and is part of every LSTM used today.
 
-This is the crucial insight: **the gradient flows through the cell state with minimal degradation**, because the default operation is an element-wise multiplication by a value close to 1 (the forget gate output).
+Here is a tiny cell reading the running sentence. It has two slots, named for this figure: slot A holds whether the subject is plural, and slot B whether we are inside a side clause. A real cell has hundreds of slots that no one names. The cell arithmetic is computed live.
 
-### Three gates control information flow
+<Steps
+  figure={<GatedMemory />}
+  caption="A two-slot cell reading the sentence. In each slot the old value is multiplied by the forget gate, then the input gate times the new idea is added."
+  illustrative="The gate values are made up to show what a trained cell could do, and the slot names are ours. The arithmetic is computed live."
+>
+<Step>
 
-The LSTM has three learned gates, each a small neural network that outputs values between 0 and 1:
+**An empty cell.** Two slots, both at zero. The equation under each slot is the whole update: **old × forget + input × new idea = new**.
 
-<div className="not-prose my-8">
-  <LSTMCell />
-</div>
+</Step>
+<Step>
 
-**The forget gate** decides what to throw away from the cell state:
+**Writing.** *Keys* arrives, a plural noun and the subject. The input gate opens to 0.95 and writes “plural” (+1) into slot A. The forget gate is 0.98, but there is nothing to forget yet: 0 × 0.98 + 0.95 × 1 = 0.95.
 
-<div className="math-display">
+</Step>
+<Step>
 
-$$f_t = \sigma(W_f \cdot [h_{t-1}, x_t] + b_f)$$
+**Leaving it alone.** *That* opens a side clause. Slot B notes it. For slot A the input gate is closed (0), and the old value passes through nearly unchanged: 0.95 × 0.98 = 0.93.
 
-</div>
+</Step>
+<Step>
 
-When $f_t \approx 1$, the memory is preserved. When $f_t \approx 0$, the memory is erased. The network *learns* when to forget - for example, forgetting the previous subject when a new clause begins.
+**The dangerous word.** *Man* is a singular noun, and a plain box would mix it straight over *keys*. Before the figure shows the gate, decide what it should do.
 
-**The input gate** decides what new information to store:
+<Choice
+  id="a6-forget"
+  kind="predict"
+  skill="gates"
+  prompt="At *man*, what should slot A’s forget gate be?"
+  choices={[
+    { label: "Near 0: wipe the slot to make room for the new noun", narrower: "If the forget gate were 0 here, what would slot A hold when *were* arrives, eight words after *keys*?" },
+    { label: "It does not matter: the input gate does all the work", narrower: "The new value is the old value times the forget gate, plus the new content. If the forget gate were 0, what would be left of the old value before anything is added?" },
+    { label: "Near 1: keep what is there", correct: true },
+  ]}
+>
 
-<div className="math-display">
+Near 1. The forget gate multiplies what the slot already holds, so a value near 1 keeps the plural subject. The input gate matters too: it is almost shut (0.05), so “singular” barely gets written. The result is 0.84, still firmly plural.
 
-$$i_t = \sigma(W_i \cdot [h_{t-1}, x_t] + b_i)$$
+</Choice>
 
-</div>
-<div className="math-display">
+</Step>
+<Step>
 
-$$\tilde{c}_t = \tanh(W_c \cdot [h_{t-1}, x_t] + b_c)$$
+**Another trap.** *Table* is singular too, and it sits right before the verb. The input gate stays almost shut. Because a verb is next, the output gate opens on slot A and shows the plural to the next layer.
 
-</div>
+</Step>
+<Step>
 
-The input gate $i_t$ controls how much of the candidate memory $\tilde{c}_t$ to write. A new entity mentioned in the text might be written strongly; filler words might be ignored.
+**At *were*.** Eight steps after *keys*, slot A holds 0.71 and still says plural, so the network writes *were*. The comparison at the bottom counts what is left of what *keys* wrote: 85% in the gated cell, against 0.6% in the plain box. The side clause is over, so slot B’s forget gate drops to 0.1 and slot B is cleared.
 
-Watch each step in action - the animation cycles through all four LSTM operations, highlighting the active gate and data flow:
+</Step>
+</Steps>
 
-<div className="not-prose my-8">
-  <LSTMWalkthrough />
-</div>
-
-**The cell state update** combines forgetting and input:
+The whole update is one line, the **cell state update**:
 
 <div className="math-display">
 
@@ -228,24 +671,46 @@ $$c_t = f_t \odot c_{t-1} + i_t \odot \tilde{c}_t$$
 
 </div>
 
-This is where the magic happens. The cell state is a linear interpolation - old memory times the forget gate, plus new memory times the input gate. The gradient can flow through $f_t \odot c_{t-1}$ without passing through a $\tanh$ squashing function, which is why LSTMs can maintain information across much longer sequences.
+The old memory times the forget gate, plus the new content times the input gate. Nothing squashes $c_{t-1}$ on its way through, so going back along the cell state the signal is multiplied only by the forget gates.
 
-**The output gate** decides what to expose:
+<Choice
+  id="a6-cb"
+  role="callback"
+  skill="grad"
+  kind="apply"
+  prompt="Going back along the cell state from one step to the one before, what is the learning signal multiplied by?"
+  choices={[
+    { label: "The whole weight matrix Wₕ, as in a plain recurrent network", narrower: "In a plain network each step multiplies by Wₕ and the slope of tanh. What does the equation above multiply cₜ₋₁ by?" },
+    { label: "The slope of tanh at that step", narrower: "Nothing squashes the cell state on its way through. Which number in the update equation multiplies the old cell state?" },
+    { label: "The forget gate, a number between 0 and 1", correct: true },
+  ]}
+>
 
-<div className="math-display">
+Just the forget gate. If the gate sits near 1, the signal comes back almost untouched. The product of many numbers near 1 fades slowly, where the plain network’s product fades almost at once.
 
-$$o_t = \sigma(W_o \cdot [h_{t-1}, x_t] + b_o)$$
+</Choice>
 
-</div>
-<div className="math-display">
+The other gates and the rest of the cell, in full:
 
-$$h_t = o_t \odot \tanh(c_t)$$
+<Deep label="The LSTM equations" kind="maths">
 
-</div>
+The input gate and the candidate content:
 
-Not everything in the cell state is relevant for the current prediction. The output gate selects which parts of the memory to surface as the hidden state.
+$$i_t = \sigma(W_i [h_{t-1}, x_t] + b_i) \qquad \tilde{c}_t = \tanh(W_c [h_{t-1}, x_t] + b_c)$$
 
-In code, one LSTM step is exactly those four equations:
+The forget gate:
+
+$$f_t = \sigma(W_f [h_{t-1}, x_t] + b_f)$$
+
+The output gate, and the box that the rest of the network sees:
+
+$$o_t = \sigma(W_o [h_{t-1}, x_t] + b_o) \qquad h_t = o_t \odot \tanh(c_t)$$
+
+Every gate looks at the old box $h_{t-1}$ and the new word $x_t$ and squashes its answer to between 0 and 1 with a sigmoid.
+
+</Deep>
+
+<Deep label="An LSTM cell in PyTorch (28 lines)">
 
 ```python
 import torch
@@ -279,87 +744,277 @@ class LSTMCell(nn.Module):
         return h, c
 ```
 
-The cell state `c` is the gradient highway. Because `c = f * c_prev + ...`, backpropagating through the cell state multiplication is just multiplying by `f` - a scalar between 0 and 1, not a full matrix product. The compounding that destroyed vanilla RNN gradients doesn't happen here.
+</Deep>
 
-### Why it works (and when it doesn't)
+LSTMs pushed recurrent networks a long way. They powered machine translation (Sutskever et al., 2014), speech recognition (Graves et al., 2013) and language modeling (Merity et al., 2018, AWD-LSTM), and they were the basis of early autocomplete and chatbots. The **Gated Recurrent Unit** (GRU; Cho et al., 2014) is a lighter version with two gates: one update gate does the work of the forget and input gates, and the cell and box are merged.
 
-In practice, LSTMs extended the effective memory range from roughly 10 tokens (vanilla RNN) to 100-200 tokens. This was enough to power:
+<Deep label="The GRU equations" kind="maths">
 
-- **Machine translation** - Sutskever et al., 2014 (Google's sequence-to-sequence model)
-- **Speech recognition** - Graves et al., 2013 (CTC loss + bidirectional LSTMs)
-- **Language modeling** - Merity et al., 2018 (AWD-LSTM, competitive for years)
-- **Text generation** - the basis for early chatbots and autocomplete
+$$z_t = \sigma(W_z [h_{t-1}, x_t]) \qquad r_t = \sigma(W_r [h_{t-1}, x_t])$$
 
-### GRUs: the simplified variant
+$$h_t = (1 - z_t) \odot h_{t-1} + z_t \odot \tanh(W [r_t \odot h_{t-1}, x_t])$$
 
-The **Gated Recurrent Unit (GRU)** (Cho et al., 2014) combines the forget and input gates into a single "update gate" and merges the cell state and hidden state. Fewer parameters, faster training, comparable performance:
+When the update gate $z_t$ is 0 the box is kept, and when it is 1 the box is replaced by new content. The reset gate $r_t$ decides how much of the old box to use when working out that new content.
 
-<div className="math-display">
+</Deep>
 
-$$z_t = \sigma(W_z \cdot [h_{t-1}, x_t])$$
+So does a gated network remember for as long as it needs to?
 
-</div>
-<div className="math-display">
+<Choice
+  id="a6-sure"
+  kind="sure"
+  skill="gates"
+  claim="An LSTM remembers for as long as it needs to."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the gates learn to hold on to whatever matters, indefinitely", narrower: "Try a forget gate of 0.98 with 200 steps in the figure below. How much is left?" },
+    { label: "The forget gate is rarely exactly 1, so memory still decays, only more slowly", correct: true },
+    { label: "LSTMs cannot remember anything older than about ten words", narrower: "Try a forget gate of 0.98 and 20 steps in the figure below. How much is left?" },
+  ]}
+>
 
-$$r_t = \sigma(W_r \cdot [h_{t-1}, x_t])$$
+A forget gate of 0.98 sounds like a perfect memory. Put it through the figure below and after 100 steps about 13% is left, after 200 steps 2%. Measurements on trained LSTM language models found that they use about 200 tokens of context on average (Khandelwal et al., 2018).
 
-</div>
-<div className="math-display">
+</Choice>
 
-$$h_t = (1 - z_t) \odot h_{t-1} + z_t \odot \tanh(W \cdot [r_t \odot h_{t-1}, x_t])$$
+<Figure
+  width="wide"
+  caption="The share of a memory left after some steps, for a forget gate you choose. The dashed line is the plain network from Act 4."
+  invite="Drag the gate and the steps"
+>
+  <RepeatedMultiply variant="gate" />
+</Figure>
 
-</div>
+The limits of gating are plain to see. Memory is **finite**: the cell is a fixed-size vector, and a long document has to fit in it. Memory is **fragile**: the product of forget gates still trends to zero. And there is **no random access**: to use word 5 while processing word 500, the information must travel through every step in between.
 
-The update gate $z_t$ acts as both forget and input - when it's 0, the hidden state is preserved; when it's 1, it's replaced with new information. The reset gate $r_t$ controls how much of the previous state to use when computing the candidate.
+<p className="sb-next">Gates slow the fade. They do not touch a deeper problem: everything still goes through one box, one word at a time. What does that cost?</p>
 
-### The limits of gating
+</Act>
 
-Despite their improvements, LSTMs and GRUs still have fundamental limitations:
+<Act id="the-wall" n={7} title="The wall" skill="wall" recap="Gating cannot fix two limits. One is the bottleneck: a translator squeezes the whole source sentence into one fixed-size vector before it writes anything. The other is waiting: step t needs step t minus 1, so the steps of one sentence cannot be run side by side. Any design that fixes them needs a way to look at every word directly and all at once.">
 
-**Memory is finite.** The cell state is a fixed-size vector (typically 256-1024 dimensions). For a 10,000-token document, all information must fit in that vector. Something has to be forgotten.
+Translation shows both limits at once. The standard design of the time was an **encoder** and a **decoder** (Sutskever et al., 2014; Cho et al., 2014). The encoder is a recurrent network that reads the source sentence. Its final box is handed to the decoder, a second recurrent network that writes the translation. That one box is the only thing that crosses from one to the other.
 
-**Memory is fragile.** Even with gating, the forget gate is rarely exactly 1.0. Over hundreds of steps, the multiplicative decay $\prod f_t$ still trends toward zero. A fact from paragraph 1 is usually gone by paragraph 10.
+<Choice
+  id="a7-length"
+  kind="predict"
+  skill="wall"
+  prompt="That box has a fixed size, whatever the length of the sentence. What did researchers find about translation quality as source sentences got longer?"
+  choices={[
+    { label: "It stayed level: the box is big enough for any sentence", narrower: "A box of 512 numbers has to hold a 5-word sentence, and also a 40-word one. How many numbers is that per word in each case?" },
+    { label: "It rose, because longer sentences give more context", narrower: "More words also mean more to squeeze into the same box. Where does all the extra information go?" },
+    { label: "It fell, quickly", correct: true },
+  ]}
+>
 
-**No random access.** To retrieve information from the beginning of a sequence, the signal must propagate through every intermediate step. There's no way to "look back" directly at token 5 when processing token 500.
+Cho et al. (2014) measured it: the performance of their encoder-decoder models “degrades rapidly as the length of the sentence” increases. Bahdanau et al. (2015) suspected the cause and conjectured that a fixed-length vector is a bottleneck for this design. Their fix was to let the decoder search over all of the encoder’s positions, instead of relying on one vector. Meanwhile a deep LSTM trained on reversed source sentences did not have difficulty on long sentences (Sutskever et al., 2014), so a better box helps. It is still a box of fixed size.
 
-This last limitation is the most fundamental - and it's exactly what attention solves. But there is a second, equally serious problem that gating can't touch at all.
+</Choice>
 
-## The Sequential Bottleneck
+<Figure
+  caption="The box that goes from the encoder to the decoder stays the same size however long the sentence is. Drag the length."
+  illustrative="A counting picture, not a measured curve: the size of 512 is made up, and a real encoder does not give each word an equal share."
+  invite="Drag the length"
+>
+  <Squeeze />
+</Figure>
 
-Even if LSTMs had perfect memory, they'd still be crippled by their architecture's most basic constraint: **they are sequential**.
+The second limit is about time, not memory. Step *t* of a recurrent network needs the box from step *t* − 1, so step 500 cannot start until step 499 has finished. A graphics card is built to do thousands of things at once, and a chain of dependent steps gives it almost nothing to do side by side.
 
-### The information bottleneck
+<NumberAnswer
+  id="a7-rounds"
+  skill="wall"
+  kind="predict"
+  prompt="You have 4 processors and a 12-word sentence. Each step needs the result of the step before. How many rounds does it take to read the sentence?"
+  answer={12}
+  unit="rounds"
+  label="Rounds"
+  hints={{
+    "3": "That is 12 ÷ 4, which is right only if the 12 steps are independent. Does step 2 need step 1 to be finished?",
+    "4": "That would be the number of processors. Can more than one of them work on the same sentence at the same time, if each step needs the one before?",
+  }}
+  narrower="Step 2 needs the box from step 1, step 3 needs step 2, and so on. Can any of them run at the same time?"
+>
 
-In a standard sequence-to-sequence model (Sutskever et al., 2014), the encoder reads the entire source sentence and compresses it into a single vector - the final hidden state. The decoder then generates the output from that vector alone.
+Twelve. The extra processors sit idle.
 
-<div className="not-prose my-8">
-  <Seq2SeqDiagram />
-</div>
+</NumberAnswer>
 
-For the sentence "The quick brown fox jumped over the lazy dog," the entire meaning - subject, action, object, modifiers, relationships - must fit in one vector. This works for short sentences. For a paragraph? A page? A chapter? The vector can't hold it all.
+<Figure
+  caption="The same 12 jobs on one to eight processors. When each job needs the one before, extra processors do not help."
+  invite="Drag the processors"
+>
+  <WaitingLine />
+</Figure>
 
-Bahdanau et al., 2015 partially addressed this with **attention over encoder states** (allowing the decoder to look back at all encoder positions), but the encoder itself still processed sequentially.
+To be exact: inside one step, the matrix multiplications still run in parallel, and many sentences can train side by side. What cannot overlap are the steps of one sentence. It is a problem of the design, and no amount of hardware removes it.
 
-### The processing bottleneck
+<Choice
+  id="a7-cb"
+  role="callback"
+  skill="rnn"
+  kind="explain"
+  prompt="Which part of the step you ran by hand in Act 4 makes the steps wait for each other?"
+  choices={[
+    { label: "The weights are shared by every step of the network", narrower: "Sharing weights means every step uses the same numbers. What does step *t* take as input, and where does that input come from?" },
+    { label: "The previous box is an input to the next step", correct: true },
+    { label: "Computing tanh is a slow operation on a GPU", narrower: "Tanh is a cheap operation. What else does the step need before it can start?" },
+  ]}
+>
 
-Token $t$ cannot be processed until tokens $1$ through $t-1$ are finished. This is inherent to the recurrence relation $h_t = f(h_{t-1}, x_t)$. You can't parallelize it.
+The old box $h_{t-1}$ is one of the inputs of step $t$. It does not exist until step $t-1$ has finished.
 
-For a 1,000-token document on a GPU with 10,000 CUDA cores, 9,999 cores sit idle at each time step. The sequential nature of RNNs wastes nearly all of the GPU's computational capacity.
+</Choice>
 
-Concrete numbers: training an LSTM-based translation model on WMT'14 English-German took 3.5 days on 8 GPUs (Sutskever et al., 2014). The original Transformer achieved better results in 12 hours on 8 GPUs (Vaswani et al., 2017) - a 7x speedup, driven almost entirely by parallelization.
+What about reading the sentence in both directions? **Bidirectional RNNs** (Schuster & Paliwal, 1997) run one network left to right and another right to left and join their boxes, so that a word such as *bank* can be read with *deposit* on its right. The cost is twice the parameters and two sequential passes instead of one.
 
-### The bidirectionality hack
+So here are the wishes this leaves us with.
 
-Vanilla RNNs only read left to right. But understanding often requires right-to-left context too. "I went to the bank to deposit money" - you need to see "deposit money" to know "bank" means financial institution, not riverbank.
+<Figure
+  width="wide"
+  caption="Three things a model for language needs, and which of the designs so far has them. No design has three yeses."
+>
+  <WishList />
+</Figure>
 
-**Bidirectional RNNs** (Schuster & Paliwal, 1997) run two separate RNNs - one forward, one backward - and concatenate their hidden states. This doubles the parameters and still doesn't solve the sequential bottleneck (you now have two sequential passes instead of one).
+It has to let any word look straight at any other word, handle all the words at once, and still know their order. Every model in this post fails at least one of the three. Back to where we started: to tell *dog bites man* from *man bites dog*, a model needs the words and their order. To tell which noun *were* agrees with, it needs to look across eight words without losing them on the way.
 
-### What an architecture without recurrence would need
+<p className="sb-next">**What would a model need so that every word can look at every other word, all at once?** The next post builds the answer: [Attention Is All You Need](/blog/attention-is-all-you-need).</p>
 
-By 2016, the failure modes were well-understood. Vanishing gradients capped effective context at roughly 200 tokens even with LSTM gating. Sequential processing left GPU utilization near zero. Fixed-size hidden states couldn't represent long documents. And there was no mechanism for a token to directly examine any other specific token without routing information through every intermediate step.
+</Act>
 
-What if instead of threading information through a chain of hidden states, every token could directly compute how much to attend to every other token - simultaneously, in parallel? No recurrence. No bottleneck vector. No sequential dependency.
+## One more, for the curious
 
-That mechanism is **self-attention**, and it's the foundation of the Transformer (Vaswani et al., 2017). Each token computes a weighted combination of all other tokens in a single parallelizable matrix multiplication - O(1) path length between any two positions, no hidden state required.
+<Choice
+  id="edge-bidirectional"
+  role="edge"
+  kind="edge"
+  skill="wall"
+  prompt="A bidirectional RNN reads the sentence in both directions. Does that remove the limits from Act 7, for translation and for generating text one word at a time?"
+  choices={[
+    { label: "Both: every word gets context from both sides, so nothing has to be squeezed", narrower: "Two passes make two boxes instead of one. Is the decoder still handed a fixed-size summary, however many passes made it?" },
+    { label: "Only translation: generating text needs a different kind of network entirely", narrower: "Reading in both directions still ends in a fixed-size summary. Does that solve the squeeze for a 40-word sentence?" },
+    { label: "Neither: translation still ends in one fixed summary, and a new word has no right-hand words yet", correct: true },
+  ]}
+>
 
-Continue to [Attention Is All You Need - A Visual Story](/blog/attention-is-all-you-need).
+A bidirectional encoder gives each source word context from both sides, which helps. But the decoder is still handed a fixed-size summary, and the two passes are still sequential. For generating text, the words to the right have not been written yet, so there is nothing to read in the second direction. Bidirectional networks are for reading, and the steps still have to run in order.
+
+</Choice>
+
+## Check yourself
+
+One question for each act, in mixed order, then two that need several acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-gate"
+    skill="gates"
+    prompt="What does an LSTM’s input gate decide?"
+    choices={[
+      { label: "How much of the old cell state to keep", narrower: "That is the forget gate. Which gate controls how much new content is written?" },
+      { label: "How much of the cell to show to the rest of the network", narrower: "That is the output gate. Which gate controls what is written into the cell?" },
+      { label: "How much new content to write into the cell", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-cut"
+    skill="cut"
+    prompt="What does a model with word pieces do with a word it has never seen?"
+    choices={[
+      { label: "It builds the word from pieces it already knows", correct: true },
+      { label: "It replaces the word with a special unknown token", narrower: "That is what a whole-word vocabulary has to do. Which kind of vocabulary can build *lowest* from *low* and *est*?" },
+      { label: "It adds a new entry to its vocabulary on the spot", narrower: "The vocabulary is fixed before training. Can it change while the model is reading?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-mult"
+    skill="grad"
+    prompt="A factor of 0.5 is applied at each of 10 steps. About how many times smaller is the signal at the end? (Round to the nearest whole number.)"
+    answer={1024}
+    tolerance={24}
+    label="Times smaller"
+    narrower="Halving 10 times: 2, 4, 8, 16 and so on. Keep doubling until you have done it 10 times."
+  />
+  <Choice
+    id="f-order"
+    skill="order"
+    prompt="Why is an average of word vectors a poor summary of a sentence?"
+    choices={[
+      { label: "It is too long to feed into any network", narrower: "An average has the same length as one word vector, however long the sentence. What is lost instead?" },
+      { label: "It forgets the words at the start of the sentence", narrower: "Every word counts equally in an average. What does the average not record?" },
+      { label: "It ignores the order of the words", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-embed"
+    skill="embed"
+    prompt="In an embedding space, what does it mean for two words to be near each other?"
+    choices={[
+      { label: "Their token numbers are close together in the vocabulary table", narrower: "The table could be sorted any way. Where does meaning live: in the row numbers or in the vectors?" },
+      { label: "They often appear next to each other in sentences", narrower: "*The* appears next to nearly everything. What do near words share, apart from neighbours?" },
+      { label: "They are used in similar ways, so training gave them similar numbers", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-rnn"
+    skill="rnn"
+    prompt="What does a recurrent network use, at each step, to work out its new box?"
+    choices={[
+      { label: "The old box and the new word, with the same weights every step", correct: true },
+      { label: "The new word only, with new weights at every step", narrower: "Then nothing would be carried from word to word. What links the steps together?" },
+      { label: "Every word read so far, each looked at directly", narrower: "Only one box passes from step to step. What is in it?" },
+    ]}
+  />
+  <Choice
+    id="f-wall"
+    skill="wall"
+    prompt="A gated network has a very good memory. Which problem does it still have?"
+    choices={[
+      { label: "The steps of one sentence must run in order, so they cannot overlap", correct: true },
+      { label: "It cannot learn anything from a sentence longer than two words", narrower: "Gates help with long-range memory. What is left that gates cannot touch?" },
+      { label: "It forgets every word as soon as the next one arrives", narrower: "Gates were built to stop exactly that. What is left that gates cannot touch?" },
+    ]}
+  />
+  <Match
+    id="f-symptoms"
+    skills={["grad", "wall", "rnn"]}
+    prompt="Three symptoms from three recurrent networks. Put each symptom with its cause."
+    targets={[
+      { id: "fade", label: "The box fades", note: "gates help, a little" },
+      { id: "wait", label: "Steps must wait", note: "no fix inside an RNN" },
+      { id: "boom", label: "Exploding gradients", note: "clip the gradient" },
+    ]}
+    items={[
+      { id: "short", label: "It works on short sentences and fails on long ones", target: "fade", narrower: "Something earlier in the sentence has to survive to the end. Which problem makes early words disappear?" },
+      { id: "slow", label: "Training is ten times slower than a feed-forward network of the same size", target: "wait", narrower: "Same number of weights, yet much slower. What about the order of the work keeps the hardware idle?" },
+      { id: "nan", label: "The loss becomes NaN at step 200", target: "boom", narrower: "NaN means the numbers overflowed. Which problem makes the learning signal grow out of control?" },
+    ]}
+  />
+  <Choice
+    id="f-none"
+    skills={["wall", "grad"]}
+    prompt="Of those three problems, which one has no remedy inside a recurrent network?"
+    choices={[
+      { label: "Gradients that explode during training", narrower: "Gradient clipping handles those. Which problem comes from the design of the step itself?" },
+      { label: "The box fading over a long sentence", narrower: "Gates slow the fading, even if they do not stop it. Which problem comes from the design of the step itself?" },
+      { label: "Steps having to wait for each other", correct: true },
+    ]}
+  >
+
+The waiting is built into the step: each step needs the one before. Clipping handles explosions and gates soften the fading, but nothing inside the recurrence can let the steps overlap.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="wall"
+    prompt="A colleague asks why an LSTM with a very good memory could not simply be scaled up to replace attention. Which explanation would you give?"
+    choices={[
+      { label: "An LSTM has no memory of the words before, so it can only ever be used on single sentences at a time.", narrower: "An LSTM does carry a memory along. What does it still have to do for every word, one after another?" },
+      { label: "Gates slow the fading, but every word still goes through one box, one step at a time, and the steps cannot overlap.", correct: true },
+      { label: "LSTMs need too many parameters for each word, so a GPU runs out of memory long before the sentence has ended.", narrower: "The cost here is not in the number of parameters. What makes a chain of steps slow on hardware that does many things at once?" },
+    ]}
+  />
+</CheckYourself>

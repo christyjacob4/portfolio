@@ -1,124 +1,323 @@
 ---
 title: "PG 101 - Building Postgres Extensions"
 publishedAt: "2025-07-04"
-summary: "Dive into the world of Postgres extensibility. This guide walks you through creating a custom Postgres extension from scratch using C, from the essential macros to the final Makefile."
+summary: "A running Postgres has never heard of hello_world(). Build the four files that teach it, in C, one at a time: predict what breaks without each one, see the real error message, and follow one SQL call into your code and back."
 image: "/blog/postgres-extensions/header.png"
 published: true
+layout: story
 ---
 
-Postgres is a relational database known for its scalability, reliability, and ease of use. It's one of the most popular databases in the world and one of the reasons for its popularity is the ability to extend the database with custom functions, data types and more using the [Postgres Extensions API](https://www.postgresql.org/docs/current/extend-extensions.html).
+<p className="sb-lede">Type this into a running Postgres.</p>
 
-In this post, we'll learn to build a Postgres extension from scratch touching upon all the core concepts. Some knowledge of C, Docker and Postgres is preferred but not required.
+```sql
+SELECT hello_world();
+```
 
-At its core, a Postgres extension is a collection of 4 files:
+There is no such function, so Postgres says so. Nobody has told it about one yet. By the end of this post the same running database, without being recompiled and without being restarted, will answer that call by running C code that you wrote.
 
-1. The `.c` source code file that contains the main business logic for the extension.
-2. A `.sql` file that contains the SQL code for the extension.
-3. A `.control` file that serves as a manifest and defines the extension name, version, and dependencies.
-4. A `Makefile` that defines how to build the extension.
+<Figure
+  caption="Switch between today and the end of this post. Both terminals are recordings of a real PostgreSQL 17.5 session. Nothing runs in the page."
+  invite="Switch the moment"
+>
+  <OpeningCall />
+</Figure>
 
-# The C source file
+Postgres is one of the most used databases in the world, and one reason is that you can add to it. [The Postgres extension system](https://www.postgresql.org/docs/current/extend-extensions.html) lets you add functions, data types and more. Some C, Docker and Postgres helps here. None of it is required, because the C we use is explained as it comes up.
 
-This is our main source code for the extension. We'll organize our source files in a `src/` directory to keep things clean. Let's build up our simple "hello world" function by understanding each component first.
+So here is the question this whole post answers: **what does Postgres have to be told before a function it has never heard of can run your C code?**
 
-Every postgres extension starts with including the necessary header files. We need three essential headers:
+<Diagnostic>
+  <Choice
+    id="d1-loaded"
+    skill="four-files"
+    folds={["four-files"]}
+    prompt="Postgres itself is written in C. A function that an extension adds is…"
+    choices={[
+      { label: "SQL text that Postgres stores and runs" },
+      { label: "Compiled code that Postgres loads into the running server", correct: true },
+      { label: "A separate program that Postgres starts and talks to" },
+    ]}
+  />
+  <Choice
+    id="d2-create"
+    skill="sql-file"
+    folds={["introducing-the-function"]}
+    prompt="You write CREATE FUNCTION add_one(int) RETURNS int LANGUAGE C … and nothing else. What does Postgres still have to be told?"
+    choices={[
+      { label: "Which file holds the code, and what the function is called inside it", correct: true },
+      { label: "Nothing: it finds the C function from the SQL name" },
+      { label: "The C source, which it compiles the first time the function is called" },
+    ]}
+  />
+  <Choice
+    id="d3-datum"
+    skill="c-file"
+    folds={["c-that-postgres-can-call"]}
+    prompt="Why can a Postgres C function not simply take an int and return a char *, as ordinary C would?"
+    choices={[
+      { label: "Postgres only ever calls functions that return a whole number, because it is written in C" },
+      { label: "It can: Postgres reads the C types of the function and converts the values for you" },
+      { label: "Every SQL value travels in one common form, so any function is called the same way", correct: true },
+    ]}
+  />
+  <Choice
+    id="d4-regress"
+    skill="tests"
+    folds={["keep-it-working"]}
+    prompt="A Postgres regression test passes when…"
+    choices={[
+      { label: "No error is raised while the SQL script runs through psql" },
+      { label: "The script’s output matches a saved expected file exactly", correct: true },
+      { label: "The assertions written inside the SQL script all hold" },
+    ]}
+  />
+</Diagnostic>
 
-- **[`postgres.h`](https://github.com/postgres/postgres/blob/master/src/include/postgres.h)** - contains core data types and macros that every extension needs.
-- **[`fmgr.h`](https://github.com/postgres/postgres/blob/master/src/include/fmgr.h)** - handles the Function Manager interface, defining macros like `PG_FUNCTION_ARGS` and `PG_RETURN_*` for function communication.
-- **[`utils/builtins.h`](https://github.com/postgres/postgres/blob/master/src/include/utils/builtins.h)** - provides utility functions including `cstring_to_text()` for converting C strings to Postgres's text type.
+<Act id="four-files" n={1} title="Four files" skill="four-files" recap="An extension is four files. The C file holds the code. The SQL file introduces the function to SQL. The control file labels the package with a name, a version and a library. The Makefile builds the library and copies the files to where Postgres looks. Postgres reads the control file, the SQL file and the library. It never opens the Makefile.">
+
+Postgres has never heard of `hello_world`. Before it can run our C code, it has to be told some things. Take a guess at what they are.
+
+<Choice
+  id="a1-what"
+  kind="predict"
+  skill="four-files"
+  prompt="What does Postgres have to be told before it can run C code it has never seen?"
+  choices={[
+    { label: "Just the C source file. It compiles it the first time the function is called", narrower: "A running Postgres server is not a compiler. What form does code have to be in before a running program can load and run it?" },
+    { label: "Just a CREATE FUNCTION statement with the body of the function written out in C", narrower: "In some languages a function’s body is written inside the statement. Can a statement carry compiled machine code? Where would that code have to live instead?" },
+    { label: "A compiled library, the function’s name in it, a package name and version, and how to build it", correct: true },
+  ]}
+>
+
+Three things, and a fourth to produce them. Postgres loads **compiled code** from a library, so it needs to know where the library is. It needs a **function declaration** in SQL: what the function is called, what it takes and what it returns, and which function inside the library to call. It needs a **package label**: a name and a version, so it can keep track of what is installed. And something has to **build** the library and put each file where Postgres will look.
+
+</Choice>
+
+Those four things are four files. Here they are, with the lines where one file has to agree with another.
+
+<Figure
+  width="wide"
+  caption="The four files of hello_world, as the post builds them. Each card shows only the lines that tie it to another file. Pick something to follow and the same colour appears wherever it has to match."
+  invite="Pick something to follow"
+>
+  <FourFiles />
+</Figure>
+
+1. The **C file**, `src/hello_world.c`. The code that actually runs.
+2. The **SQL file**, `sql/hello_world--0.0.1.sql`. Introduces the function to SQL: its name, its types, and where its code is.
+3. The **control file**, `hello_world.control`. A small manifest: the extension’s name, its version, and the library’s path.
+4. The **Makefile**. A recipe for `make`: build the library, and copy the files to where Postgres looks.
+
+Postgres reads three of them, at different times. It never opens the Makefile; `make` does. Most of this post is about the places where the files have to agree, because that is where almost every mistake lives.
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="four-files"
+  claim="The build checks that the four files agree with each other, so a typo in a name is caught before anything is installed."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing. If a name did not match, the build would refuse to finish", narrower: "Does make read the SQL file and compare its names with the C file? What would it have to understand to do that?" },
+    { label: "Only the version is checked, not the names", narrower: "Where would the build get the version from to check it? What does it actually read: the file contents, or just file names it was told about?" },
+    { label: "Nothing compares them at build time. Postgres only finds out when it loads them", correct: true },
+  ]}
+>
+
+`make` compiles C and copies files. It does not read the SQL file or compare names. Whether the files agree is found out later, by Postgres, when `CREATE EXTENSION` opens them one after another. That is why each act below ends with the real message Postgres prints when one tie is broken.
+
+</Choice>
+
+<p className="sb-next">Start with the file that does the work. What does C have to look like before Postgres will call it?</p>
+
+</Act>
+
+<Act id="c-that-postgres-can-call" n={2} title="C that Postgres can call" skill="c-file" recap="The C file includes Postgres’s headers, carries a stamp (PG_MODULE_MAGIC) that Postgres checks when it loads the library, declares the function with PG_FUNCTION_INFO_V1 (which also makes it visible from outside the library), and defines it as Datum f(PG_FUNCTION_ARGS). Every value travels as a Datum. Text is passed by address, in Postgres’s own format with a length in front.">
+
+Here is the whole C file. It has twelve lines and three parts: a stamp, a declaration and a function.
+
+<Deep label="src/hello_world.c, the whole file" open>
 
 ```c
 #include "postgres.h"
 #include "fmgr.h"
 #include "utils/builtins.h"
-```
 
-Next, we need to include a **mandatory** macro that serves as a version check containing information about the Postgres version, architecture, and ABI compatibility details. Without it, Postgres will refuse to load your extension.
-
-```c
 PG_MODULE_MAGIC;
-```
 
-Before defining our function, we need to register it with Postgres using a macro that declares metadata like the function name and calling convention. Think of it as registering your function with Postgres's function registry.
-
-```c
 PG_FUNCTION_INFO_V1(hello_world);
-```
 
-> The function name `hello_world` here must exactly match the function name you'll define in your SQL file and the actual C function name below.
-
-Finally we define our function. Our function returns a **`Datum`** (Postgres's universal data type) and takes **`PG_FUNCTION_ARGS`** as input, which contains all function arguments and metadata. Inside the function, `cstring_to_text()` converts our C string to Postgres's internal text type, and `PG_RETURN_TEXT_P()` properly returns the text value.
-
-```c
 Datum hello_world(PG_FUNCTION_ARGS)
 {
     PG_RETURN_TEXT_P(cstring_to_text("Hello from hello world extension!"));
 }
 ```
 
-Putting it all together, here's our completed `src/hello_world.c` file
+</Deep>
 
-```c
-#include "postgres.h"
-#include "fmgr.h"
-#include "utils/builtins.h"
+Before we take it apart, an experiment. We delete one line, `PG_MODULE_MAGIC;`, build, and run `CREATE EXTENSION hello_world;`.
 
-PG_MODULE_MAGIC;
+<Choice
+  id="a2-magic"
+  kind="predict"
+  skill="c-file"
+  prompt="What happens?"
+  choices={[
+    { label: "It works. The line is only a note for humans", narrower: "The line is C code, not a comment, but the file may still compile without it. The question is what Postgres does with the finished library. Would you call code from a library you cannot check?" },
+    { label: "The build fails, because C needs the line", narrower: "The file compiles fine without it: the line adds something to the library, it does not declare anything the function uses. So the build succeeds. What happens when Postgres opens the library?" },
+    { label: "The build works, but Postgres refuses to load the library", correct: true },
+  ]}
+>
 
-PG_FUNCTION_INFO_V1(hello_world);
+Postgres refuses, and says why:
 
-Datum hello_world(PG_FUNCTION_ARGS)
-{
-    PG_RETURN_TEXT_P(cstring_to_text("Hello from hello world extension!"));
-}
+```
+ERROR:  incompatible library "/usr/lib/postgresql/17/lib/hello_world.so": missing magic block
+HINT:  Extension libraries are required to use the PG_MODULE_MAGIC macro.
 ```
 
-When someone calls `SELECT hello_world();`, Postgres looks up the function metadata, calls our C function with the standard interface, creates a Postgres text object from our string, and returns it to the user. This demonstrates the fundamental pattern all Postgres extensions follow: receive arguments through the standard interface, process them using Postgres's data types, and return results using Postgres's macros.
+The macro puts a small stamp into the library. When Postgres opens a library it compares the stamp with its own. No stamp, no trust.
 
-# The SQL File
+</Choice>
 
-The SQL file defines the SQL interface for your extension. It creates the function signatures that map to your C functions. We'll place all SQL files in a `sql/` directory to keep them organized. Let's build up our SQL file step by step.
+Now read the file the way Postgres does, a part at a time. Hover the underlined words in the text to light the line they mean.
 
-First, we add a safety mechanism to prevent the SQL file from being executed directly
+<Steps
+  figure={<CFileReader />}
+  caption="The C file with the line under discussion lit, and what that line really is."
+>
+<Step>
 
-```sql
--- complain if script is sourced in psql, rather than via CREATE EXTENSION
-\echo Use "CREATE EXTENSION hello_world" to load this file. \quit
-```
+**Three headers.** <Point to="c:inc">The three `#include` lines</Point> borrow from Postgres. `postgres.h` has the basic types and macros, `fmgr.h` describes how functions are called, and `utils/builtins.h` has helpers such as `cstring_to_text()`. Every Postgres C file starts like this.
 
-This prevents the SQL file from being executed directly with `psql`. It should only be run through `CREATE EXTENSION`.
+</Step>
+<Step>
 
-Next, we define the basic function signature:
+**The stamp.** <Point to="c:magic">`PG_MODULE_MAGIC;`</Point> is a macro. It writes a small block of facts into the library: the Postgres major version, the most arguments a function may take, the most columns an index may have, the longest name. Postgres compares that block, byte for byte, with its own, and refuses the library if anything differs. That is how it avoids calling code built for a different Postgres.
 
-```sql
-CREATE OR REPLACE FUNCTION hello_world()
-RETURNS text
-```
+</Step>
+<Step>
 
-**`CREATE OR REPLACE FUNCTION`** defines the SQL function signature, and **`RETURNS text`** specifies that the function returns a text value.
+**The declaration.** <Point to="c:info">`PG_FUNCTION_INFO_V1(hello_world);`</Point> also writes something: a second, tiny function called `pg_finfo_hello_world` that returns the number 1. The 1 says “call me with the version 1 convention”. The macro also declares your function as visible from outside the library, which matters in a moment.
 
-Now we link our SQL function to the C function:
+</Step>
+<Step>
 
-```sql
-AS 'MODULE_PATHNAME', 'hello_world'
-LANGUAGE C
-```
+**The shape.** <Point to="c:sig">`Datum hello_world(PG_FUNCTION_ARGS)`</Point> is the only shape a function may have. `PG_FUNCTION_ARGS` stands for one parameter, a pointer to a struct that holds all the arguments. The result is a `Datum`, Postgres’s universal box for a value. The signature never changes with the SQL types.
 
-**`AS 'MODULE_PATHNAME', 'hello_world'`** links the SQL function to the C function. `MODULE_PATHNAME` is replaced by the path from the control file. **`LANGUAGE C`** indicates this is a C function.
+</Step>
+<Step>
 
-> **Note**: The second `'hello_world'` parameter must exactly match your C function name and the name used in `PG_FUNCTION_INFO_V1()`. The `MODULE_PATHNAME` is automatically replaced with the `module_pathname` value from your control file.
+**The work.** <Point to="c:body">`cstring_to_text(...)`</Point> copies a C string into a text value in Postgres’s own format. `PG_RETURN_TEXT_P` hands back the address of that value inside the box. Our whole function is that one line.
 
-Finally, we add performance optimization hints:
+</Step>
+</Steps>
 
-```sql
-IMMUTABLE STRICT;
-```
+The declaration macro does two jobs: it writes the note, and it makes the function visible from outside the library. So here is a second deletion.
 
-**`IMMUTABLE`** means the function always returns the same result for the same input, and **`STRICT`** means it returns NULL if any argument is NULL.
+<Choice
+  id="a2-info"
+  kind="predict"
+  skill="c-file"
+  prompt="We put the stamp back and delete `PG_FUNCTION_INFO_V1(hello_world);` instead. Which message does CREATE EXTENSION print?"
+  choices={[
+    { label: 'incompatible library "…/hello_world.so": missing magic block', narrower: "That message is about the stamp, and the stamp is back in the file. What is missing now?" },
+    { label: 'could not find function information for function "hello_world"', narrower: "That message means Postgres found the function and then could not find its note. If the macro also makes the function visible from outside, can Postgres still find the function by name?" },
+    { label: 'could not find function "hello_world" in file "…/hello_world.so"', correct: true },
+  ]}
+>
 
-Here's our complete `sql/hello_world--0.0.1.sql` file:
+Without the macro, the function is not visible from outside the library, so Postgres cannot even find it by name. Try the experiment yourself below. The message about “function information” is real too. It appears only if the function is visible but the note is missing, so it is the one you will see in older guides.
 
-> **Note**: The SQL file name follows the pattern `{extension_name}--{version}.sql`. The `hello_world` part must match the `EXTENSION` name in your Makefile and the control file name. The `0.0.1` version must match the `default_version` in your control file.
+</Choice>
+
+<Figure
+  width="wide"
+  caption="Make each mistake in the C file and see what Postgres says. Each message was recorded by making that mistake in a real PostgreSQL 17.5 server. The library path is shown as the postgres:17 image would print it."
+  invite="Pick a mistake"
+>
+  <MistakeLab lab="c" />
+</Figure>
+
+<Note>The messages in this post come from a PostgreSQL 17.5 built from the official source release, with the four files from this post. Only the name of the library and its folder were changed, to the ones the postgres:17 image uses.</Note>
+
+Now the box. Every function takes `PG_FUNCTION_ARGS` and returns a `Datum`, whatever it does.
+
+<Figure
+  caption="The same function signature carries any SQL value. Small values sit inside the Datum. Larger ones, such as text, are passed by their address."
+  invite="Pick a type"
+>
+  <DatumBoxes />
+</Figure>
+
+<Choice
+  id="a2-datum"
+  kind="explain"
+  skill="c-file"
+  prompt="Why does every function take PG_FUNCTION_ARGS and return a Datum, whatever the SQL types are?"
+  choices={[
+    { label: "Because a C function can only return one kind of value, so Postgres picked one", narrower: "C functions return all sorts of types, such as int and char *. Think about what Postgres, a single program, has to be able to do with every extension function it ever loads." },
+    { label: "So Postgres can call any function the same way, without knowing its types", correct: true },
+    { label: "Because Postgres stores every value of every type as a whole number", narrower: "Is a piece of text a whole number? Where does the text live while the function runs, and what is in the box?" },
+  ]}
+>
+
+Postgres is one program calling code it was not compiled with. It cannot know in advance whether a function takes an int, a text or a timestamp, so every function is given the same one-argument signature and returns the same one-word box. The function itself knows how to unpack its arguments with macros such as `PG_GETARG_INT32(0)`.
+
+</Choice>
+
+One more thing about the body. The string `"Hello from hello world extension!"` is a C string, and we do not return it as it is.
+
+<Figure
+  caption="The same greeting as a C string and as a Postgres text value. The size 37 is what Postgres reports for it (pg_column_size)."
+  invite="Switch the format"
+>
+  <TextBytes />
+</Figure>
+
+<NumberAnswer
+  id="a2-size"
+  kind="predict"
+  skill="c-file"
+  prompt="The greeting has 33 characters. How many bytes does it take as a Postgres text value?"
+  answer={37}
+  unit="bytes"
+  label="Bytes"
+  hints={{
+    "33": "That is the characters alone. A Postgres text value has one more part, in front of them. How big is it?",
+    "34": "That is the C string, which ends with a zero byte. A Postgres text value does not end that way. What does it have instead?",
+  }}
+  narrower="Look at the figure with the Postgres text value selected. Count the extra part in front of the characters, and add it."
+>
+
+33 characters plus a 4-byte header that holds the total size. Postgres then knows where the value ends without searching for a zero.
+
+</NumberAnswer>
+
+<Choice
+  id="a2-text"
+  kind="explain"
+  skill="c-file"
+  prompt="So why can the function not just return the C string it already has?"
+  choices={[
+    { label: "Because a C string lives on the stack and disappears when the function ends", narrower: "A string written in quotes in the source lives as long as the program does. Setting that aside, what does Postgres expect to find at the address it is given?" },
+    { label: "Postgres expects a text value with its length in front, and a C string has no such header", correct: true },
+    { label: "Because Postgres stores text in a different character encoding", narrower: "The characters themselves are the same bytes. What is different about what sits in front of them and after them?" },
+  ]}
+>
+
+`cstring_to_text()` allocates room for the header and the characters, fills in the size, and copies the string in. Postgres can then use the result as any other text value.
+
+</Choice>
+
+<p className="sb-next">The library now has a function in it, and Postgres could find it by name. SQL still has no idea it exists. How does `hello_world()` become something you can type?</p>
+
+</Act>
+
+<Act id="introducing-the-function" n={3} title="Introducing the function" skill="sql-file" recap="The SQL file runs once, inside CREATE EXTENSION. Its CREATE FUNCTION gives the function its SQL name, argument types and return type, and ties it to C with AS 'MODULE_PATHNAME', 'symbol'. MODULE_PATHNAME is replaced by the control file’s path. The symbol must match the C function’s name. The names are checked when the script runs. The types are never checked.">
+
+The SQL file introduces the function to SQL. It is one statement, plus a safety line at the top that stops anyone running the file by hand.
+
+<Deep label="sql/hello_world--0.0.1.sql, the whole file" open>
 
 ```sql
 -- complain if script is sourced in psql, rather than via CREATE EXTENSION
@@ -130,39 +329,95 @@ AS 'MODULE_PATHNAME', 'hello_world'
 LANGUAGE C IMMUTABLE STRICT;
 ```
 
-# The Control File
+</Deep>
 
-The control file serves as a manifest for your extension. It contains metadata that Postgres uses to understand how to install, manage, and interact with your extension. Let's build up our control file step by step.
+The `\echo ... \quit` line makes the file refuse to run under plain `psql`, so it is only run through `CREATE EXTENSION`. The statement has two `hello_world`s in it. One is the name SQL users will type. The other is in quotes, after `MODULE_PATHNAME`. Change the first to `say_hi`.
 
-First, we need to provide a description and version for our extension:
+<Choice
+  id="a3-name"
+  kind="predict"
+  skill="sql-file"
+  prompt="We rename only the first one: CREATE OR REPLACE FUNCTION say_hi(). The quoted symbol stays hello_world. What happens?"
+  choices={[
+    { label: "CREATE EXTENSION fails: the SQL name has to match the C function", narrower: "Which of the two names does Postgres use to look inside the library: the one after CREATE FUNCTION, or the one in quotes after AS?" },
+    { label: "It works, and the function is called say_hi", correct: true },
+    { label: "It works, but the function is still called hello_world", narrower: "Postgres creates a function with the name you write after CREATE FUNCTION. Is the name hello_world still written there?" },
+  ]}
+>
 
-```ini
-# hello_world extension
-comment = 'Simple hello world extension for Postgres'
-default_version = '0.0.1'
-```
+The name after `CREATE FUNCTION` is the SQL name, and it is entirely yours. Only the second name, the one in quotes, goes looking inside the library. That one has to match the C function exactly. The experiment below shows both cases.
 
-The **`comment`** provides a human-readable description of what your extension does, while **`default_version`** specifies the version to install when no version is specified.
+</Choice>
 
-Next, we tell Postgres where to find our compiled shared library:
+<Figure
+  width="wide"
+  caption="Two changes to the SQL file and what Postgres said. Both were recorded from a real PostgreSQL 17.5 server."
+  invite="Pick a change"
+>
+  <MistakeLab lab="sql" />
+</Figure>
 
-```ini
-module_pathname = '$libdir/hello_world'
-```
+Now the whole statement, a part at a time. Each part has a partner somewhere else, or none.
 
-**`module_pathname`** points to the compiled shared library. `$libdir` is a Postgres variable that points to the library directory.
+<Figure
+  width="wide"
+  caption="The CREATE FUNCTION statement. Click each part to see what it says, what it has to agree with, and whether Postgres checks that it does."
+  invite="Click a part of the statement"
+>
+  <SqlLine />
+</Figure>
 
-Finally, we configure how the extension behaves in different schemas:
+<Choice
+  id="a3-cb"
+  role="callback"
+  skill="c-file"
+  kind="try"
+  prompt="A teammate renames the C function to say_hello and changes the SQL file to AS 'MODULE_PATHNAME', 'say_hello'. They leave the line `PG_FUNCTION_INFO_V1(hello_world);` alone. What happens at CREATE EXTENSION?"
+  choices={[
+    { label: "It works. Only the SQL file and the function have to agree", narrower: "Act 2 deleted that macro and the extension broke. What did the macro give the function that Postgres needs? And which name is in its brackets?" },
+    { label: "It fails, because the name in the macro has to match the function too", correct: true },
+    { label: "It works. The macro is optional once the SQL file names the symbol", narrower: "What happened in Act 2 when the macro was deleted and the SQL file still named the symbol?" },
+  ]}
+>
 
-```ini
-relocatable = true
-```
+The macro writes its note under the name in its brackets, and makes that function visible. With the macro still saying `hello_world`, there is no visible function called `say_hello`, so Postgres cannot find it. The name appears in three places: the macro, the function, and the SQL file’s quoted symbol.
 
-**`relocatable`** determines whether the extension can be moved to a different schema after installation. 
+</Choice>
 
-Here's our complete `hello_world.control` file:
+<Choice
+  id="a3-sure"
+  kind="sure"
+  skill="sql-file"
+  claim="Postgres checks that the C function really takes and returns the types the SQL statement says."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing. That is what CREATE FUNCTION does when it opens the library to check it", narrower: "When Postgres opens the library, what does it see for this function: a type signature, or the same Datum f(PG_FUNCTION_ARGS) as every other function?" },
+    { label: "It does not check. The types are your promise, and a broken one gives garbage or a crash", correct: true },
+    { label: "It checks, but only when the function is called and not when it is created", narrower: "Look at the C signature: Datum f(PG_FUNCTION_ARGS). Is any type written in it that Postgres could compare with the SQL?" },
+  ]}
+>
 
-> **Note**: The control file name must be `{extension_name}.control`. The `hello_world` part must exactly match the `EXTENSION` variable in your Makefile.
+Every C function has the same signature, so there is nothing to compare. The SQL file’s types are a promise. If it is broken, the result is garbage or worse, as the experiment below shows. This is why extensions have to be trusted: they run inside the server, with nothing between them and its memory.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="Two broken promises. Both were recorded from a real PostgreSQL 17.5 server. The number in the first run is part of an address, so it changes from run to run."
+  invite="Break the promise"
+>
+  <MistakeLab lab="types" />
+</Figure>
+
+<p className="sb-next">Postgres now knows what to call and where to look. But `MODULE_PATHNAME` is only a placeholder. Something has to say what it stands for.</p>
+
+</Act>
+
+<Act id="naming-the-package" n={4} title="Naming the package" skill="control-file" recap="The control file is the first thing CREATE EXTENSION reads. Its default_version picks the script by name (hello_world--VERSION.sql), its module_pathname becomes MODULE_PATHNAME in that script, its comment shows in \dx, and relocatable says whether the extension can be moved to another schema later. Its file name is the extension’s name.">
+
+The control file is five lines. It is the first file `CREATE EXTENSION` looks for, so it has to be right before anything else can be.
+
+<Deep label="hello_world.control, the whole file" open>
 
 ```ini
 # hello_world extension
@@ -172,56 +427,86 @@ module_pathname = '$libdir/hello_world'
 relocatable = true
 ```
 
-> **Note**: The `default_version = '0.0.1'` must match the version in your SQL file name (`hello_world--0.0.1.sql`). The `module_pathname = '$libdir/hello_world'` should use the same name as your `MODULE_big` variable in the Makefile.
+</Deep>
 
-# The Makefile
+Here is an experiment. We rename the script to `hello_world--0.0.2.sql`, and install that. The control file still says `default_version = '0.0.1'`.
 
-The Makefile defines how to build the extension. Let's build it up step by step to understand each component.
+<Choice
+  id="a4-version"
+  kind="predict"
+  skill="control-file"
+  prompt="What does CREATE EXTENSION hello_world; say?"
+  choices={[
+    { label: 'extension "hello_world" has no installation script nor update path for version "0.0.1"', correct: true },
+    { label: 'could not find function "hello_world" in file "…/hello_world.so"', narrower: "That message comes from opening the library, which happens while the script runs. Does the script ever get to run? Which file does Postgres look for before running anything?" },
+    { label: "Nothing: it runs whichever hello_world--*.sql file it finds", narrower: "The control file says default_version = '0.0.1'. What file name does Postgres build from that?" },
+  ]}
+>
 
-First, we define the basic identity of our extension:
+Postgres reads the control file, takes the version, and builds a file name from it: the extension name, two dashes, the version, `.sql`. There is no `hello_world--0.0.1.sql`, so there is nothing to run. The control file is a manifest, and a manifest that disagrees with the folder fails before any of your code is touched.
+
+</Choice>
+
+Here is what each line of the control file is for.
+
+<Figure
+  width="wide"
+  caption="The control file, line by line, with who reads it."
+>
+  <ControlLines />
+</Figure>
+
+Now try every combination of control file and script. The folder can hold the control file, the script, both, or neither.
+
+<Figure
+  width="wide"
+  caption="Choose what the control file says and which script was installed. The file name Postgres builds is on the middle row. Every result is a message recorded from a real PostgreSQL 17.5 server."
+  invite="Change both, and watch the file name"
+>
+  <NameBuilder />
+</Figure>
+
+The other line that matters is `module_pathname`. It is what `MODULE_PATHNAME` turns into when the script runs. `$libdir` is a Postgres variable for the folder where it keeps its libraries.
+
+<Figure
+  width="wide"
+  caption="Two changes to the control file. Both messages were recorded from a real PostgreSQL 17.5 server."
+  invite="Pick a change"
+>
+  <MistakeLab lab="control" />
+</Figure>
+
+<Choice
+  id="a4-apply"
+  kind="apply"
+  skill="control-file"
+  prompt="A control file says default_version = '1.2'. What is the name of the script file CREATE EXTENSION hello_world; looks for?"
+  choices={[
+    { label: "hello_world-1.2.sql", narrower: "Look at the file name in the figure. How many dashes sit between the extension’s name and the version?" },
+    { label: "hello_world--1.2.sql", correct: true },
+    { label: "hello_world.1.2.sql", narrower: "Dots separate the version’s own parts, and the extension in the name is hello_world. What joins the two?" },
+  ]}
+>
+
+Extension name, two dashes, version, `.sql`. The Makefile’s `DATA` line has to install a file with exactly that name.
+
+</Choice>
+
+The `comment` line is the description that `\dx` shows. The `relocatable` line says whether `ALTER EXTENSION` may later move the extension’s objects to another schema.
+
+<p className="sb-next">Three files are written, and none of them has been put anywhere Postgres can see. The library has not even been compiled. What does all that?</p>
+
+</Act>
+
+<Act id="building-it" n={5} title="Building it" skill="makefile" recap="The Makefile only names things. EXTENSION is the extension’s name (PGXS installs hello_world.control), MODULE_big is the library to build, OBJS are the objects to link into it, and DATA lists the scripts to install. PG_CONFIG and PGXS find Postgres’s own makefile, which supplies the rules: make builds the library, make install copies the library, the control file and the scripts to the folders pg_config reports.">
+
+The Makefile is seven lines. It contains no compile command at all.
+
+<Deep label="Makefile, the whole file" open>
 
 ```makefile
 EXTENSION = hello_world
 MODULE_big = hello_world
-```
-
-**`EXTENSION`** is the name of the extension and **MUST** match the .control file name. **`MODULE_big`** is the name of the shared library that will be created.
-
-> **Note**: `EXTENSION = hello_world` must exactly match your control file name (`hello_world.control`) and the prefix of your SQL file (`hello_world--0.0.1.sql`). `MODULE_big = hello_world` should match the library name in your control file's `module_pathname`.
-
-Next, we specify which files should be included in the build:
-
-```makefile
-DATA = sql/hello_world--0.0.1.sql
-OBJS = src/hello_world.o
-```
-
-**`DATA`** lists the SQL files that should be installed with the extension. **`OBJS`** specifies the object files that need to be compiled and linked.
-
-> **Note**: `DATA = sql/hello_world--0.0.1.sql` must point to your actual SQL file location and name. `OBJS = src/hello_world.o` will be compiled from `src/hello_world.c` - the `.c` extension becomes `.o` during compilation.
-
-Now we set up the build configuration:
-
-```makefile
-PG_CONFIG = pg_config
-```
-
-**`PG_CONFIG`** is the path to the pg_config command, which provides build configuration information.
-
-Finally, we include the Postgres build system:
-
-```makefile
-PGXS := $(shell $(PG_CONFIG) --pgxs)
-include $(PGXS)
-```
-
-**`PGXS`** is the Postgres Extension Building Infrastructure that provides all the build rules and targets we need.
-
-Here's our complete Makefile:
-
-```makefile
-EXTENSION = hello_world
-MODULE_big = hello_world
 DATA = sql/hello_world--0.0.1.sql
 OBJS = src/hello_world.o
 PG_CONFIG = pg_config
@@ -229,9 +514,238 @@ PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 ```
 
-# Local Development with Docker
+</Deep>
 
-Instead of installing Postgres development packages locally, we'll use Docker to ensure a consistent build environment. We'll use the official Postgres Docker image and build our extension in a container.
+<Choice
+  id="a5-pgxs"
+  kind="predict"
+  skill="makefile"
+  prompt="There are no gcc commands in it. Yet make builds a shared library. Where do the compile commands come from?"
+  choices={[
+    { label: "From make itself, which already knows how to compile any C file it is given", narrower: "make has a general rule for turning .c into .o. But a Postgres library needs particular flags: where the server’s header files are, how to link it. Who on this machine knows where Postgres keeps its headers?" },
+    { label: "From a makefile that ships with Postgres and that this one includes", correct: true },
+    { label: "From the control file, which lists the sources and how to compile them", narrower: "The control file is read by Postgres at CREATE EXTENSION time, long after the build. What does read the Makefile, and when?" },
+  ]}
+>
+
+The last two lines do it. `pg_config --pgxs` prints the path of a makefile that Postgres installs, and `include $(PGXS)` pulls it in. That file, called **PGXS** (the Postgres Extension Building Infrastructure), holds the rules for `make`, `make install`, `make installcheck` and `make clean`. Your Makefile only has to name things.
+
+</Choice>
+
+Now look at what each line steers. Pick a line of the Makefile, and see which arrows it controls.
+
+<Figure
+  width="wide"
+  caption="The Makefile on the left. The files on the right are the ones in this post. The lit arrows are the ones the chosen line steers. The commands are shortened: on a real machine make prints the full flags."
+  invite="Pick a Makefile line"
+>
+  <BuildPicture />
+</Figure>
+
+`pg_config` is a small program that Postgres installs. It knows where this Postgres keeps its header files, its libraries and its shared files, and PGXS asks it. Nothing in the Makefile spells out a path.
+
+<Choice
+  id="a5-apply"
+  kind="apply"
+  skill="makefile"
+  prompt="You add sql/hello_world--0.0.2.sql and set default_version to 0.0.2, but leave the DATA line as it was. After make install, what does CREATE EXTENSION say?"
+  choices={[
+    { label: "It works. DATA is only a note about what is in the sql folder, nothing more", narrower: "Open the figure above: which arrow does DATA steer? What gets copied into the extension folder if a file is not listed?" },
+    { label: "make install fails, because it notices a script in the folder that is not listed", narrower: "make install copies what the lists name. Does it go looking through the sql folder for files that nobody mentioned?" },
+    { label: "No installation script for 0.0.2: the script was never copied", correct: true },
+  ]}
+>
+
+`make install` only copies what the Makefile names. The script was never listed, so it never left the source folder. The message is the one from Act 4, and the cause is on a different line.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="Two things left off the install. Both messages were recorded from a real PostgreSQL 17.5 server."
+  invite="Pick a change"
+>
+  <MistakeLab lab="make" />
+</Figure>
+
+<Choice
+  id="a5-cb"
+  role="callback"
+  skill="control-file"
+  kind="connect"
+  prompt="The control file says module_pathname = '$libdir/hello_world'. Which Makefile line has to agree with it?"
+  choices={[
+    { label: "EXTENSION = hello_world", narrower: "EXTENSION is the name PGXS adds .control to. What does it name: the library, or the control file?" },
+    { label: "OBJS = src/hello_world.o", narrower: "OBJS names the pieces that get linked together. Which line names the finished library?" },
+    { label: "MODULE_big = hello_world", correct: true },
+  ]}
+>
+
+`MODULE_big` names the library `make` builds, so `hello_world.so` is what lands in `$libdir`. The control file’s path has to point at that name.
+
+</Choice>
+
+<p className="sb-next">All four files exist, and `make` knows how to turn them into something installed. Now let us follow what Postgres does with them, in order, from `CREATE EXTENSION` to the row on your screen.</p>
+
+</Act>
+
+<Act id="the-whole-trip" n={6} title="The whole trip" skill="trip" recap="CREATE EXTENSION reads the control file, finds and runs the SQL script, and CREATE FUNCTION opens the library, checks its stamp, finds the symbol and its note, then records the function in the catalogue. A call looks the function up there, loads the library once per session, calls the C function with the arguments in fcinfo, and turns the returned Datum into a row. Postgres never opens the Makefile or the C source.">
+
+Two commands, in order: `CREATE EXTENSION hello_world;` and then `SELECT hello_world();`. Postgres meets the files one at a time. Put the first command’s three meetings in order.
+
+<Sort
+  id="a6-order"
+  kind="predict"
+  skill="trip"
+  prompt="In what order does CREATE EXTENSION touch these?"
+  items={[
+    { id: "control", label: "The control file" },
+    { id: "script", label: "The SQL script" },
+    { id: "lib", label: "The compiled library" },
+  ]}
+  start={["lib", "control", "script"]}
+  narrower="Which file does Postgres have to read before it even knows the name of the script to run? And what does the script ask for, when it runs?"
+>
+
+The control file comes first, because it names the version, and the version names the script. The script runs next, and its `CREATE FUNCTION` opens the library to check it. Each file leads to the next.
+
+</Sort>
+
+Now the whole trip, step by step. Watch which file is read, who is acting, and which message each step can raise.
+
+<Steps
+  figure={<TheTrip />}
+  caption="One CREATE EXTENSION and one call, step by step. The messages under “If this step fails” are the real ones from the experiments in Acts 2 to 5."
+>
+<Step>
+
+**Find the control file.** `CREATE EXTENSION hello_world;` starts by looking for `hello_world.control` in the extension folder. From it Postgres learns the version, `0.0.1`, and where the library will be. Without the file there is nothing to go on, and it says so.
+
+</Step>
+<Step>
+
+**Find and run the script.** It builds the file name `hello_world--0.0.1.sql` from the version, reads it, replaces `MODULE_PATHNAME` with the control file’s path, and runs what is inside. The `\echo` line at the top is skipped, because the script is being run the right way.
+
+</Step>
+<Step>
+
+**Open the library, check the stamp.** The script’s `CREATE FUNCTION` has to be sure the function is real, so it opens the library at that path and compares its stamp with the server’s. A wrong path or a missing stamp stops everything here.
+
+</Step>
+<Step>
+
+**Find the symbol and its note.** Next it looks for the name in quotes, `hello_world`, in the library, and then for the small `pg_finfo_hello_world` record that `PG_FUNCTION_INFO_V1` wrote. A misspelt symbol, or a missing macro, is caught here. It has not called your function yet.
+
+</Step>
+<Step>
+
+**Record it.** Postgres writes a row to the `pg_proc` catalogue: a function called `hello_world`, in the library `$libdir/hello_world`, with that symbol. It also records the extension itself. All of this happens inside one transaction, so a failure at any step leaves nothing behind.
+
+</Step>
+<Step>
+
+**Look up the name.** Now `SELECT hello_world();`. Postgres finds `hello_world()` in the catalogue and reads which library and symbol it points at. No file is opened for this.
+
+</Step>
+<Step>
+
+**Load the library, once per session.** This connection has not used the library yet, so Postgres opens it now and checks the stamp again. Every new session does this on its own first call. The catalogue remembers a path, not the code.
+
+</Step>
+<Step>
+
+**Call the function.** Postgres finds the symbol and calls it, with the arguments packed in `fcinfo`. This is the only step where code you wrote runs. Everything before it was Postgres getting ready.
+
+</Step>
+<Step>
+
+**Turn the box into a row.** The function returned a `Datum`, which holds the address of a text value. Postgres follows it, and sends the text to the client as one row. The Makefile was never opened, and neither was the C file: only the library built from it.
+
+</Step>
+</Steps>
+
+<Choice
+  id="a6-after"
+  kind="predict"
+  skill="trip"
+  prompt="CREATE EXTENSION worked. Now the library file is deleted from the server, and you connect with a new psql session and call hello_world(). What happens?"
+  choices={[
+    { label: "It still works. The function was recorded when the extension was created", narrower: "The catalogue holds a name and a path. Where does the code itself run from when the function is called?" },
+    { label: 'function hello_world() does not exist', narrower: "CREATE EXTENSION already finished, so the catalogue still has its row. What does the row point at?" },
+    { label: 'could not access file "$libdir/hello_world": No such file or directory', correct: true },
+  ]}
+>
+
+The catalogue row is still there, so the function exists. But the code is only loaded when a session calls it, and the file is gone:
+
+```
+ERROR:  could not access file "$libdir/hello_world": No such file or directory
+```
+
+That is the same message as the misspelt `module_pathname` in Act 4, from a different cause and at a different moment. The message tells you what failed. The step tells you why.
+
+</Choice>
+
+<Match
+  id="a6-match"
+  role="callback"
+  skills={["control-file", "c-file"]}
+  kind="connect"
+  prompt="Each message below came from one step of CREATE EXTENSION. Put it with the step."
+  targets={[
+    { id: "control", label: "Finding the control file", note: "step 1" },
+    { id: "script", label: "Finding the SQL script", note: "step 2" },
+    { id: "stamp", label: "Opening the library and checking its stamp", note: "step 3" },
+    { id: "symbol", label: "Finding the function in the library", note: "step 4" },
+  ]}
+  items={[
+    { id: "m1", label: 'extension "hello_world" is not available', target: "control", narrower: "That is the message when the folder has no hello_world.control. Which step reads that file?" },
+    { id: "m2", label: 'extension "hello_world" has no installation script nor update path for version "0.0.1"', target: "script", narrower: "The control file was found, because the version is known. Which step builds a file name from the version?" },
+    { id: "m3", label: 'incompatible library "…/hello_world.so": missing magic block', target: "stamp", narrower: "Which macro writes the stamp, and which step compares it with the server’s own?" },
+    { id: "m4", label: 'could not find function "hello_wrld" in file "…/hello_world.so"', target: "symbol", narrower: "The library opened and the stamp was fine. What is Postgres looking for now?" },
+  ]}
+/>
+
+<p className="sb-next">That is the whole trip on paper. To run it for real we need a Postgres that has the right headers, built the same way as the server. Where do we get one?</p>
+
+</Act>
+
+<Act id="run-it" n={7} title="Run it" skill="container" recap="The build needs Postgres’s header files and PGXS for the same major version as the server that will load the library, so the Dockerfile starts from the official postgres image, installs a compiler and postgresql-server-dev, then runs make and make install. Docker Compose builds it, starts it, and psql inside it runs CREATE EXTENSION and the call.">
+
+To build the extension we need a compiler, and also Postgres’s own header files, which `postgres.h` and the others come from. A container gives us both, for a Postgres version we choose.
+
+<Choice
+  id="a7-why"
+  kind="predict"
+  skill="container"
+  prompt="The Dockerfile installs build-essential and postgresql-server-dev-17. Why the second one, and not just a compiler?"
+  choices={[
+    { label: "So that psql inside the container is able to connect to the server", narrower: "psql comes with the server image. What does the very first line of the C file ask the compiler to find?" },
+    { label: "The build needs Postgres’s headers and PGXS, for the server’s major version", correct: true },
+    { label: "So that the server inside the container runs in a development mode", narrower: "Does the extension’s code run any differently on a development server? What does the line #include “postgres.h” need to find when the file is compiled?" },
+  ]}
+>
+
+`#include "postgres.h"` needs the header files, and the Makefile’s `include $(PGXS)` needs PGXS. Both come from the server-dev package. They also have to match the server. The stamp from Act 2 records the major version, so a library built against 16 headers and loaded by a 17 server is refused, with a message like this (read from the Postgres source, not run here):
+
+```
+ERROR:  incompatible library "…/hello_world.so": version mismatch
+DETAIL:  Server is version 17, library is version 16.
+```
+
+</Choice>
+
+Here is the Dockerfile, a step at a time. Click a step to see what the container holds after it.
+
+<Figure
+  width="wide"
+  caption="The Dockerfile, in six steps. Click one to see what it adds to the container."
+  invite="Click a step"
+>
+  <DockerfileSteps />
+</Figure>
+
+<Deep label="Dockerfile">
 
 ```dockerfile
 ARG PG_MAJOR=17
@@ -251,9 +765,9 @@ RUN apt-get update && \
     chmod -R 777 /tmp/pg_hello_world
 ```
 
-This Dockerfile starts with the official PostgreSQL image, installs the necessary build tools and development headers, then compiles and installs our extension using the PGXS build system. We keep the build tools and source code available for testing and development.
+</Deep>
 
-Now that we have all our files, here's what our project structure looks like
+<Deep label="The project folder">
 
 ```bash
 hello_world/
@@ -266,7 +780,9 @@ hello_world/
 └── Dockerfile
 ```
 
-To test our extension locally, we'll use Docker Compose. Create a `docker-compose.yml` file in your project root:
+</Deep>
+
+<Deep label="docker-compose.yml">
 
 ```yaml
 services:
@@ -281,7 +797,37 @@ services:
       - ./:/tmp/pg_hello_world
 ```
 
-This configuration builds our custom Postgres image with the hello_world extension and sets up the database with a password. Run the following command to start the container
+</Deep>
+
+Docker Compose builds that image, starts a server from it, and mounts your project folder in so you can edit files and run tests. Before we run the commands, a prediction.
+
+<Choice
+  id="a7-select"
+  kind="predict"
+  skill="container"
+  prompt="You are in psql inside the container and have just run CREATE EXTENSION hello_world;. What does SELECT hello_world(); print?"
+  choices={[
+    { label: "A table with a column called ?column? and the greeting in one row", narrower: "A bare function call has no alias. Which name does Postgres give the column when you select a function, and where does it take it from?" },
+    { label: "A table with a column called hello_world and the greeting in one row", correct: true },
+    { label: "(0 rows)", narrower: "The function returns one value every time it is called. Is a call with no FROM one row, or none?" },
+  ]}
+>
+
+Postgres names the column after the function, so the header says `hello_world`, and there is one row.
+
+</Choice>
+
+Now run it. This terminal is a simulation: it plays the commands and shows output, and nothing runs.
+
+<Figure
+  width="wide"
+  caption="The commands, played one at a time. The two lines from psql are recorded from a real session, and the rest is made up in the shape Docker Compose prints, so the details will differ on your machine. Nothing runs in the page."
+  invite="Run the commands, one at a time"
+>
+  <PretendTerminal />
+</Figure>
+
+<Deep label="The same commands and what they print">
 
 ```bash
 # Build and start the container
@@ -290,11 +836,9 @@ docker compose up -d --build
 # Check if the container is running
 docker compose ps
 
-NAME                   IMAGE                COMMAND                  SERVICE    CREATED          STATUS          PORTS
-pghashlib-postgres-1   pghashlib-postgres   "docker-entrypoint.s…"   postgres   14 seconds ago   Up 14 seconds   5432/tcp
+NAME                     IMAGE                  COMMAND                  SERVICE    CREATED          STATUS          PORTS
+hello_world-postgres-1   hello_world-postgres   "docker-entrypoint.s…"   postgres   14 seconds ago   Up 14 seconds   5432/tcp
 ```
-
-Now we can connect to the database and test our extension.
 
 ```bash
 # Connect to the database
@@ -316,18 +860,43 @@ You should see the following output
 (1 row)
 ```
 
-When you're done testing, you can stop and remove the containers
+When you are done testing, stop and remove the containers
 
 ```bash
 # Stop the containers
 docker compose down
 ```
 
-## Writing Tests
+</Deep>
 
-Testing is crucial for extension development since bugs can crash the entire PostgreSQL server. PostgreSQL provides `pg_regress`, a robust testing framework used by PostgreSQL itself and the standard way to test extensions.
+<Choice
+  id="a7-cb"
+  role="callback"
+  skill="makefile"
+  kind="try"
+  prompt="make install has finished inside the container. Which of these was NOT copied into one of Postgres’s own folders?"
+  choices={[
+    { label: "hello_world.control", narrower: "Look at the figure in Act 5: which Makefile line steers the control file’s arrow?" },
+    { label: "sql/hello_world--0.0.1.sql", narrower: "Which Makefile line lists the script, and what does PGXS do with the files on that line?" },
+    { label: "src/hello_world.c", correct: true },
+  ]}
+>
 
-For our hello_world extension, we'll create test files in a dedicated `tests/` directory:
+The source is only used by `make` to build the library. What gets installed is the library, the control file and the script. The Makefile and the C file stay in the source folder.
+
+</Choice>
+
+<p className="sb-next">It runs. But it ran today, on this change. How do we know it will still run after the next one?</p>
+
+</Act>
+
+<Act id="keep-it-working" n={8} title="Keep it working" skill="tests" recap="A regression test is a SQL script and a file of expected output. pg_regress runs the script through psql and compares the result with the expected file, character for character. The extension is tested by make installcheck, against the installed library, so changes have to be built and installed first. A one-word change can change a whole table, because psql sizes the table to the widest value.">
+
+Bugs in an extension can take down the whole server, so tests matter. Postgres ships a test tool, `pg_regress`, and it is used by Postgres itself. A test is two files: a SQL script, and the output that script should print.
+
+Here is the test script.
+
+<Deep label="The project folder with tests">
 
 ```bash
 hello_world/
@@ -345,7 +914,9 @@ hello_world/
 └── Dockerfile
 ```
 
-Create the test SQL file `tests/sql/hello_world.sql`:
+</Deep>
+
+<Deep label="tests/sql/hello_world.sql">
 
 ```sql
 -- Test basic functionality
@@ -367,7 +938,9 @@ FROM pg_extension
 WHERE extname = 'hello_world';
 ```
 
-Generate the expected output by running the test manually and saving the output to `tests/expected/hello_world.out`:
+</Deep>
+
+<Deep label="tests/expected/hello_world.out">
 
 ```
 -- Test basic functionality
@@ -402,9 +975,82 @@ WHERE extname = 'hello_world';
 
 ```
 
-The updated Makefile includes several improvements over the basic configuration. The new test configuration automatically discovers test files, loads the extension automatically, and provides better error reporting:
+</Deep>
 
-Update your Makefile to include the test configuration:
+Make the change that is least likely to break anything. We edit the greeting in the C file to say `Hello from the hello world extension!`, run `make` and `make install`, and then run the test.
+
+<Choice
+  id="a8-predict"
+  kind="predict"
+  skill="tests"
+  prompt="What does the test report?"
+  choices={[
+    { label: "It passes. The function still returns text", narrower: "Does the test compare the type, or the text that was printed? Which file holds what the output should be?" },
+    { label: "It fails with an error, because the expected file has to be regenerated first", narrower: "Is the expected file an input to the run, or something the run produces? Who writes it?" },
+    { label: "It fails, and shows the lines where the output differs from the expected file", correct: true },
+  ]}
+>
+
+The test passes only if the output matches the expected file exactly. The greeting is different, so the output is different, and the test fails. It also shows how. The figure below shows the failing run.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="The first query of the test, expected output beside actual output, for three versions of the same change. The messages are from a real run of make installcheck against PostgreSQL 17.5. Paths in the diff are shortened."
+  invite="Pick what was changed"
+>
+  <TestDiff />
+</Figure>
+
+Two things to notice. First, the middle choice: if you change the C file and forget `make` and `make install`, the test passes, because `make installcheck` tests whatever library is installed and does not rebuild it. A green test can mean the test never saw your change. Second, the change was one word, and four lines differ.
+
+<Choice
+  id="a8-why"
+  kind="explain"
+  skill="tests"
+  prompt="Only the greeting changed. Why do the header and the line of dashes differ too?"
+  choices={[
+    { label: "pg_regress always reports the lines that sit next to a change as well", narrower: "The first lines of the output are marked as identical in the diff. So are the lines after the table. What is it about the header and the dashes that is not simply next to the change?" },
+    { label: "psql sizes the table to its widest value, so a longer greeting widens the header too", correct: true },
+    { label: "Changing one line makes the whole script run again, so every line is new output", narrower: "Only these lines of the table are marked as differing. The later queries printed the same. What in a table’s drawing depends on the length of the text it holds?" },
+  ]}
+>
+
+The column is drawn as wide as its longest value. A longer greeting makes a wider column, so the header line is padded further and the line of dashes gets longer. Everything about the table’s shape is part of the output, and the test compares all of it.
+
+</Choice>
+
+When the test fails, `make test` in the Makefile above also prints `regression.diffs`. That is the file you open. It is a standard `diff`: lines starting with `-` are in the expected file only, and lines starting with `+` are in the real output only.
+
+<Choice
+  id="a8-cb"
+  role="callback"
+  skill="sql-file"
+  kind="connect"
+  prompt="The test’s second query checks that proisstrict is t for hello_world. Which line of the SQL file does that come from?"
+  choices={[
+    { label: "RETURNS text", narrower: "RETURNS names the type that comes back. Which keyword in the statement is about NULL arguments?" },
+    { label: "AS 'MODULE_PATHNAME', 'hello_world'", narrower: "That pair says where the code is. Which keyword tells the planner how the function treats NULL?" },
+    { label: "LANGUAGE C IMMUTABLE STRICT;", correct: true },
+  ]}
+>
+
+`STRICT` sets `proisstrict` to true, and `IMMUTABLE` sets `provolatile` to `i`, which is what the second table of the expected file shows. The SQL file is the source of what the catalogue says about the function.
+
+</Choice>
+
+Now write a test yourself. We add one more check to the script: the length of the greeting.
+
+<Figure
+  width="wide"
+  caption="The new end of the test script, and a box for its expected output. The check compares every character, as pg_regress does. The real output was recorded from a PostgreSQL 17.5 server."
+  invite="Write the expected output"
+>
+  <AddTestCase />
+</Figure>
+
+<Deep label="The Makefile with the test settings">
 
 ```makefile {7-10,15-19} showLineNumbers
 EXTENSION = hello_world
@@ -428,16 +1074,11 @@ test:
 .PHONY: test
 ```
 
-Let's break down what each new line does:
+</Deep>
 
-- `TESTS = $(wildcard tests/sql/*.sql)` - Automatically discovers all `.sql` files in the `tests/sql/` directory, making it easy to add new tests without modifying the Makefile
-- `REGRESS = $(patsubst tests/sql/%.sql,%,$(TESTS))` - Converts the full file paths to test names by removing the directory prefix and `.sql` extension
-- `--load-extension=$(EXTENSION)` - Automatically loads your extension before running tests, eliminating the need for manual `CREATE EXTENSION` commands in test files
-- The custom `test` target makes it easier to run tests and see the diffs on failure.
+The new lines do four things. `TESTS` finds every script in `tests/sql/`, so adding a test is adding a file. `REGRESS` turns those paths into test names. `--load-extension=$(EXTENSION)` runs `CREATE EXTENSION` before each test, so the scripts do not have to. And the `test` target prints the diff when a test fails.
 
-## Running Tests with Docker
-
-You can run the pg_regress tests in your Docker environment by building and installing the extension first:
+<Deep label="Running the tests in Docker">
 
 ```bash
 # Build and start the extension 
@@ -447,7 +1088,7 @@ docker compose up -d --build
 docker compose exec postgres make installcheck
 ```
 
-The `make installcheck` command will run your test SQL files against the installed extension and compare the output with your expected results. If everything is working, you should see the following output:
+If everything works, you should see the following output:
 
 ```bash
 echo "# +++ regress install-check in  +++" && /usr/lib/postgresql/17/lib/pgxs/src/makefiles/../../src/test/regress/pg_regress --inputdir=./ --bindir='/usr/lib/postgresql/17/bin'    --inputdir=tests --load-extension=hello_world --dbname=contrib_regression hello_world
@@ -458,16 +1099,196 @@ ok 1         - hello_world                                 7 ms
 # All 1 tests passed.
 ```
 
-## What's Next?
+</Deep>
 
-Creating Postgres extensions opens up endless possibilities for extending your database's capabilities. From simple utility functions to complex data types and operators, extensions allow you to implement performance-critical functionality directly in the database server.
+Back to where we started. Here is the call again, and the path it takes, in steps you can walk with the buttons.
 
-The pattern we've explored - C functions wrapped in SQL interfaces, managed through control files and built with PGXS - forms the foundation for all Postgres extensions. Whether you're building a simple function or a complex full-text search engine, these same principles apply.
+<Stepper
+  labels={["Control file", "Script", "Open library", "Find symbol", "Record", "Look up", "Load library", "Call C", "Make a row"]}
+  figure={<TheTrip />}
+  caption="The whole trip from Act 6, with buttons. Step 8 is the only one that runs your code."
+  width="wide"
+/>
 
-In a future post, we'll explore how to build more complex extensions for real world use cases and also explore [pgrx](https://docs.rs/pgrx/latest/pgrx/), a tool for building Postgres extensions in Rust.
+You now have the pattern that every Postgres extension follows: C functions that receive their arguments through one standard interface, SQL that introduces them, a control file that names the package, and a Makefile that builds it with PGXS. A simple function and a full-text search engine are built the same way.
 
-## Additional Resources
+In a future post we will build a more complex extension for a real-world use, and look at [pgrx](https://docs.rs/pgrx/latest/pgrx/), a tool for building Postgres extensions in Rust.
+
+**More to read**
 
 - [Percona Blog - Writing Postgres Extensions in C](https://www.percona.com/blog/writing-postgresql-extensions-is-fun-c-language/)
 - [Cybertec - Easy Guide to Writing Postgres Extensions](https://www.cybertec-postgresql.com/en/easy-guide-to-writing-postgresql-extensions/)
 - [Postgres Extension Tutorial by Ishaan Adarsh](https://github.com/IshaanAdarsh/Postgres-extension-tutorial/blob/main/SGML/intro_and_toc.md)
+
+<p className="sb-next">One more question, for anyone who wants it. Our function takes no arguments. What changes when it takes one, and the caller passes NULL?</p>
+
+</Act>
+
+## One more, for the curious
+
+The edge case is a function that takes an argument. It needs a second function, `add_one(int)`, written for this question and run for real.
+
+<Choice
+  id="edge-strict"
+  role="edge"
+  kind="edge"
+  skill="sql-file"
+  prompt="The SQL file says LANGUAGE C IMMUTABLE STRICT. add_one(NULL) is called. What does Postgres do, and what would the C code have to do if the function were not declared STRICT?"
+  choices={[
+    { label: "It calls the C function anyway, which receives a 0 for the NULL and returns 1", narrower: "Open the figure below with STRICT selected and the argument NULL. Does the line “add_one was called” appear?" },
+    { label: "It returns NULL without calling C. Without STRICT, the C code must test PG_ARGISNULL", correct: true },
+    { label: "It raises an error, because a C function can never be given a NULL argument", narrower: "The figure below shows add_one(NULL) printing a row. Is there an error?" },
+  ]}
+>
+
+`STRICT` is a promise that the function should only be called with non-NULL arguments. Postgres keeps it by itself: if any argument is NULL, the answer is NULL and the C function never runs. Without `STRICT`, the C function is called with whatever is in the argument slot, and it has to check `PG_ARGISNULL(0)` before using it. A function that does not check reads a meaningless value and returns a wrong answer, as the figure shows.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="The same add_one function in three versions, called with 41 and with NULL. All the runs were recorded from a real PostgreSQL 17.5 server. psql shows NULL as an empty cell."
+  invite="Pick a version and an argument"
+>
+  <StrictSwitch />
+</Figure>
+
+<Deep label="add_one.c, with the NULL check">
+
+```c
+#include "postgres.h"
+#include "fmgr.h"
+
+PG_MODULE_MAGIC;
+
+PG_FUNCTION_INFO_V1(add_one);
+
+Datum add_one(PG_FUNCTION_ARGS)
+{
+    elog(NOTICE, "add_one was called");
+    if (PG_ARGISNULL(0))      /* only needed when the SQL is not STRICT */
+        PG_RETURN_NULL();
+    PG_RETURN_INT32(PG_GETARG_INT32(0) + 1);
+}
+```
+
+</Deep>
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs several acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-build-only"
+    skill="four-files"
+    multi
+    prompt="Two of the four files are used only while building, and never by the running server. Which two?"
+    choices={[
+      { label: "The C file", correct: true },
+      { label: "The SQL script", narrower: "CREATE EXTENSION runs the script on the server, after the build is done. Is that building?" },
+      { label: "The control file", narrower: "Which file does CREATE EXTENSION open first, on the running server?" },
+      { label: "The Makefile", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-magic"
+    skill="c-file"
+    prompt="PG_MODULE_MAGIC; puts something into the library. What is it for?"
+    choices={[
+      { label: "A stamp that Postgres compares with its own when loading the library", correct: true },
+      { label: "The list of all the functions that the library offers to Postgres", narrower: "Which macro marks one particular function and writes a note about it? What does the stamp describe: a function or the whole library?" },
+      { label: "The path of the folder where the library will be installed", narrower: "Which file holds the library’s path? Is it the C file?" },
+    ]}
+  />
+  <Choice
+    id="f-symbol"
+    skill="sql-file"
+    prompt="Which name in the CREATE FUNCTION statement has to match the C function’s name?"
+    choices={[
+      { label: "The one right after CREATE OR REPLACE FUNCTION", narrower: "That is the name SQL users type. In Act 3 it was changed to say_hi and everything still worked. Which name goes looking inside the library?" },
+      { label: "The one in quotes after MODULE_PATHNAME", correct: true },
+      { label: "The name of the SQL file", narrower: "The file’s name is built from the extension name and the version. Which name inside the statement is used to search a library?" },
+    ]}
+  />
+  <Pick
+    id="f-control"
+    skill="control-file"
+    kind="try"
+    prompt="Click the file that decides the name of the SQL script CREATE EXTENSION goes looking for."
+    figure={<WhichFile />}
+    answer="control"
+    answerText="the control file. Its default_version is joined to the extension’s name to give hello_world--VERSION.sql."
+    narrower="Which file holds the version number?"
+    hint="Click a file."
+  />
+  <Choice
+    id="f-pgxs"
+    skill="makefile"
+    prompt="What does the line include $(PGXS) in the Makefile bring in?"
+    choices={[
+      { label: "The rules and flags for building and installing, found through pg_config", correct: true },
+      { label: "A copy of the C compiler, so that the build does not need one installed", narrower: "The compiler is installed separately, in the Dockerfile’s build-essential. What does the Makefile line pull in: a program or a file of rules?" },
+      { label: "The contents of the control file, so make can read the version", narrower: "The control file is read by Postgres, not by make. What does make need that only Postgres can tell it?" },
+    ]}
+  />
+  <Choice
+    id="f-trip"
+    skill="trip"
+    prompt="When does Postgres open the compiled library for the very first time?"
+    choices={[
+      { label: "When the server starts up, before any extension is created", narrower: "The server starts long before the extension exists. What in the trip first needs the library?" },
+      { label: "During CREATE EXTENSION, when CREATE FUNCTION checks the function", correct: true },
+      { label: "The first time that someone calls the function in a session", narrower: "That is when every new session opens it again. But CREATE FUNCTION already needed to check the symbol. Look at steps 3 and 4 of the trip." },
+    ]}
+  />
+  <Choice
+    id="f-container"
+    skill="container"
+    prompt="Why is the extension built inside the container rather than on your own machine?"
+    choices={[
+      { label: "Postgres extensions can only ever be built on a Linux machine", narrower: "PGXS is part of Postgres on every system Postgres supports. What does a machine need besides a compiler to build against Postgres?" },
+      { label: "Docker is the only thing that is able to run a Makefile", narrower: "make runs Makefiles by itself. What did the Dockerfile install beside a compiler?" },
+      { label: "The build needs Postgres’s headers and PGXS, for the server’s major version", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-diffs"
+    skill="tests"
+    prompt="make installcheck reports not ok. You open regression.diffs. What is in it?"
+    choices={[
+      { label: "The lines where the expected output and the real output differ", correct: true },
+      { label: "The error message the SQL script raised", narrower: "The test can fail with no error from Postgres at all: one changed character in the output is enough. What does the file compare?" },
+      { label: "The C code that was changed since the last run", narrower: "pg_regress knows nothing about your C source. What are the two files it compares?" },
+    ]}
+  />
+  <Match
+    id="f-errors"
+    skills={["control-file", "sql-file", "c-file"]}
+    kind="connect"
+    prompt="Each message below has one cause. Put each with the single line you would change."
+    targets={[
+      { id: "control", label: "Control file", note: "the module_pathname line" },
+      { id: "sql", label: "SQL file", note: "the symbol after MODULE_PATHNAME" },
+      { id: "c", label: "C file", note: "the PG_MODULE_MAGIC line" },
+      { id: "make", label: "Makefile", note: "the DATA line" },
+    ]}
+    items={[
+      { id: "e1", label: 'could not access file "$libdir/hello_wor": No such file or directory (the library built fine as hello_world)', target: "control", narrower: "The path in the message is the one Postgres was given. Which file gives Postgres the library’s path?" },
+      { id: "e2", label: 'incompatible library "…/hello_world.so": missing magic block', target: "c", narrower: "Which macro puts the stamp into the library, and in which file is it written?" },
+      { id: "e3", label: 'could not find function "hello_wrld" in file "…/hello_world.so" (the C function is called hello_world)', target: "sql", narrower: "The C function’s name is right. Which file says the name hello_wrld?" },
+    ]}
+  />
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="sql-file"
+    prompt="A colleague asks: the library already has the function in it, so why do we need a SQL file as well? Which explanation would you give?"
+    choices={[
+      { label: "The SQL file contains the real body of the function, and the library is only a cache of that code, kept for speed.", narrower: "Open the SQL file in Act 3: is there any function body in it, or only a pointer to the library?" },
+      { label: "The library is machine code with no SQL names or types. The SQL file says a function with this name and these types lives at that symbol.", correct: true },
+      { label: "Postgres compiles the SQL file into the library when the extension is installed, so both files are needed together at that moment.", narrower: "Who compiles the C file: Postgres at install time, or make before it? What does CREATE EXTENSION do with the SQL file?" },
+    ]}
+  />
+</CheckYourself>

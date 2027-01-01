@@ -7,6 +7,8 @@ type Metadata = {
   summary: string;
   image?: string;
   published?: boolean;
+  /** "story" opts a post into the story layout (docs/story-blog/AUTHORING.md). */
+  layout?: string;
 };
 
 function parseFrontmatter(fileContent: string) {

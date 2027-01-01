@@ -1,35 +1,142 @@
 ---
 title: "Flash Attention - Breaking the Memory Wall"
 publishedAt: "2026-03-26"
-summary: "How Flash Attention bypasses GPU memory bottlenecks by never materializing the N×N attention matrix, and why understanding hardware matters as much as understanding math."
+summary: "Two programs compute the same attention. One does more arithmetic and finishes almost six times sooner. Find out why: where a GPU’s time really goes, how to work through the attention grid in small tiles, and a softmax you can do in pieces and still get the exact answer."
 image: "/blog/flash-attention/cover.jpg"
 published: true
+layout: story
 ---
 
-At a sequence length of 100,000 tokens, computing standard attention requires a single intermediate matrix of **20 GB** - and that's just one head, one layer, one sequence. The GPU runs out of memory before a single forward pass completes. The Transformer's math is elegant. Its memory requirements are catastrophic.
+<p className="sb-lede">A modern GPU can do hundreds of trillions of arithmetic operations a second. Attention over a long text is slow on it anyway.</p>
 
-This is the story of the **Memory Wall**, and the brilliantly simple engineering insight that broke through it: **Flash Attention** (Dao et al., 2022).
+You met attention in [the attention post](/blog/attention-is-all-you-need): every token scores every other token, which gives a grid with one score for every pair. You met the price of memory in [the KV caching post](/blog/kv-caching). This last post is where the two meet.<Note>FlashAttention-3 reaches 740 TFLOPs/s on an H100, which is 740 trillion operations a second (Shah et al., 2024).</Note>
 
-## The $O(N^2)$ Problem
+Here are two programs that compute exactly the same attention. Dao et al. measured both on an A100 GPU in the paper that introduced Flash Attention (2022).
 
-At the heart of the Transformer:
+<Figure
+  caption="Standard attention and Flash Attention, forward and backward pass, for GPT-2 medium: length 1,024, head size 64, 16 heads, batch of 64, on an A100. A billion operations is one GFLOP. Dao et al., 2022, Figure 2."
+>
+  <ProfileCompare />
+</Figure>
 
-<div className="math-display">
+Read the three rows slowly. The second program does *more* arithmetic than the first, and it finishes 5.7 times sooner. So the arithmetic cannot be where the time goes.
 
-$$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V$$
+**Where does the time go, and what did the second program do about it?** The rest of this post is the answer. It ends in a trick with the softmax that is worth the trip by itself.
 
-</div>
+<Diagnostic>
+  <Choice
+    id="d1-double"
+    skill="size"
+    folds={["the-grid-that-does-not-fit"]}
+    prompt="The length of the text doubles. What happens to the memory needed for the grid of attention scores?"
+    choices={[
+      { label: "It doubles too" },
+      { label: "It becomes four times bigger", correct: true },
+      { label: "It stays the same, because the model is the same size" },
+    ]}
+  />
+  <Choice
+    id="d2-row"
+    skill="tiles"
+    prompt="To turn one row of scores into softmax weights, which scores does the softmax need?"
+    choices={[
+      { label: "Every score in the row", correct: true },
+      { label: "Only the largest one" },
+      { label: "Only the scores next to each one" },
+    ]}
+  />
+  <Choice
+    id="d3-bound"
+    skill="trips"
+    folds={["near-memory-and-far-memory"]}
+    prompt="A program is called “memory-bound”. What is it mostly waiting for?"
+    choices={[
+      { label: "Numbers to arrive from memory", correct: true },
+      { label: "Free memory to become available" },
+      { label: "Its arithmetic to finish" },
+    ]}
+  />
+  <Choice
+    id="d4-half"
+    skill="online"
+    prompt="You have computed a softmax over the first half of a row of scores. The second half arrives. Can you fix your answer without reading the first half’s scores again?"
+    choices={[
+      { label: "No, the first half’s scores have to be read again" },
+      { label: "Yes, but the result is only approximate" },
+      { label: "Yes, if you kept the maximum and the sum", correct: true },
+    ]}
+  />
+</Diagnostic>
 
-Beautiful math. But look at the dimensions. If $N$ is the sequence length, both $Q$ and $K$ have $N$ rows. When you multiply $Q$ by $K^T$, the result is an $N \times N$ matrix - the attention score between every token and every other token.
+<Act id="the-grid-that-does-not-fit" n={1} title="The grid that does not fit" skill="size" recap="Attention scores every pair of tokens, so for N tokens the grid has N × N scores. At 2 bytes each, 100,000 tokens need 20 GB for one head. Doubling the length makes the grid four times bigger, while the output only doubles.">
 
-The numbers escalate fast:
+Start with the size of the thing. For one head of attention, the queries Q, the keys K and the values V are each a table with N rows (one per token) and d numbers in each row. The scores are $S = QK^\top$, one score for every pair of tokens, and the weights come from a softmax of each row:
 
-- $N = 1{,}000$: $1{,}000 \times 1{,}000 = 1\text{M}$ elements. Fine.
-- $N = 100{,}000$ (a short novel): $100{,}000 \times 100{,}000 = 10\text{B}$ elements.
+$$
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^\top}{\sqrt{d}}\right)V
+$$
 
-At fp16 (2 bytes per element), that intermediate matrix alone requires **20 GB of memory**. For one head, one sequence, one layer.
+Take a book of 100,000 tokens and a head size of $d = 64$. Store every score in 2 bytes, as the 16-bit numbers that GPUs use for this work. Before the figure, a guess.
 
-You can watch this play out directly:
+<Estimate
+  id="a1-size"
+  skill="size"
+  prompt="How many gigabytes does the grid of scores take for one head, one layer, at 100,000 tokens?"
+  min={0}
+  max={100}
+  step={1}
+  initial={50}
+  answer={20}
+  tolerance={3}
+  format="number"
+  valueLabel="Gigabytes for the grid of scores"
+  minLabel="0 GB"
+  maxLabel="100 GB"
+  tooHigh="Count the scores first: 100,000 × 100,000. Then give each one 2 bytes. A gigabyte is a billion bytes."
+  tooLow="Count the scores first: 100,000 × 100,000. Then give each one 2 bytes. A gigabyte is a billion bytes."
+>
+
+$100{,}000 \times 100{,}000 = 10$ billion scores. At 2 bytes each that is 20 billion bytes: **20 GB**, for one head in one layer. A real model has many heads and many layers.
+
+</Estimate>
+
+Now drag the length yourself and watch the square.
+
+<Figure
+  width="wide"
+  caption="The grid of scores for N tokens is a square with N rows and N columns, drawn to scale inside the grid for 131,072 tokens. The bar compares its memory with a GPU’s far memory (an A100 has 40 or 80 GB, Dao et al., 2022). Turn on 12 heads, the number in GPT-2 small, to see a whole layer."
+  invite="Drag the length"
+>
+  <MatrixSize />
+</Figure>
+
+Each doubling of the length makes the square four times bigger, because both of its sides doubled. Try the length here too: <Scrub name="n" min={1024} max={131072} initial={16384} scale="log" label="length N" /> tokens. The green square above follows it.
+
+The output of attention has a different shape: N rows of only 64 numbers. At 100,000 tokens that is 12.8 MB, about 1,600 times smaller than the grid. The output is small. The grid is the trouble.
+
+<NumberAnswer
+  id="a1-apply"
+  skill="size"
+  kind="apply"
+  prompt="A model goes from a length of 1,024 tokens to 8,192 tokens. How many times bigger does the grid of scores become?"
+  answer={64}
+  unit="times"
+  label="Grid size grows"
+  hints={{
+    "8": "The length grew 8 times. The grid has as many rows as the length and as many columns as the length. How does that change the count?",
+    "16": "That would be the growth for a length 4 times bigger. Here the length grows 8 times: how many times more rows, and how many times more columns?",
+    "512": "That is 8 × 8 × 8. The grid has two sides, not three. Multiply the growth of the rows by the growth of the columns.",
+  }}
+  narrower="The grid has a row for every token and a column for every token. The length grew 8 times: by how much did the rows grow, and by how much the columns?"
+>
+
+Eight times more rows and eight times more columns: $8 \times 8 = 64$. Doubling the length gives 4 times, the square of 2.
+
+</NumberAnswer>
+
+The grid is also the only part of attention that is this large, and nothing needs it afterwards. It is made, turned into weights, used once and thrown away.
+
+<Deep label="Watch the grid grow: the PyTorch script (it needs a GPU)">
 
 ```python
 import torch
@@ -54,74 +161,400 @@ for N in [1024, 4096, 16384]:
     print(f"N={N:5d} | Peak Memory: {peak_mb:,.0f} MB")
 ```
 
-Memory quadruples every time you double the sequence length. At $N = 32{,}768$, a standard GPU throws `OutOfMemoryError` and crashes. The math works, but the hardware physically cannot hold the intermediate matrix.
+`torch.randn` makes 32-bit numbers by default, 4 bytes each. With 12 heads the scores alone are $12 \times N^2 \times 4$ bytes: 805 MB at N = 4,096, 12.9 GB at N = 16,384 and 51.5 GB at N = 32,768, more than an A100’s 40 GB. The softmax then makes a second matrix of the same size, so even an 80 GB card cannot hold both at 32,768. The exact peaks depend on your GPU and PyTorch version, so run it and see.
 
-<div className="not-prose my-8">
-  <MemoryScalingChart />
-</div>
+</Deep>
 
-This curve tells you something important: the problem isn't the final output. The output matrix has size $N \times d$, which is linear in sequence length. The problem is the intermediate $N \times N$ matrix - the thing we compute and immediately throw away. What if we never materialized it?
+<p className="sb-next">So buy a GPU with more memory? Four times the grid for every doubling of the length means more memory only delays the problem. And the size is not even the main cost. What is?</p>
 
-## The Hardware Reality
+</Act>
 
-To understand why that question matters, you need to understand how a GPU is actually structured. It isn't a single bucket of memory - it has a hierarchy:
+<Act id="near-memory-and-far-memory" n={2} title="Near memory and far memory" skill="trips" recap="A GPU has a small fast memory next to its arithmetic units (about 20 MB of SRAM on an A100) and a large slow one (40 to 80 GB of HBM). Standard attention writes the grid to far memory and reads it back several times, and those trips, not the arithmetic, take the time.">
 
-**HBM (High Bandwidth Memory):** The main memory. Large (40-80 GB on an A100), but physically distant from the compute cores. Moving data in and out is slow.
+Back to the opening. The second program did more arithmetic and still won, so it must have saved something else. Guess what.
 
-**SRAM (Shared Memory):** The working memory. Sits directly next to the compute cores. Blazingly fast, but tiny - only about 20 MB per streaming multiprocessor.
+<Choice
+  id="a2-where"
+  kind="predict"
+  skill="trips"
+  prompt="Where does standard attention spend most of its time?"
+  choices={[
+    { label: "In the two big matrix multiplications", narrower: "The second program does more multiplying than the first and still wins. Could the multiplying be the slow part?" },
+    { label: "In the softmax, because exponentials are costly", narrower: "The softmax does one exponential per score, but it also has to bring in every score and carry every weight away. Which is there more of: arithmetic, or numbers to carry?" },
+    { label: "In moving numbers to and from memory", correct: true },
+  ]}
+>
 
-When PyTorch runs naive attention, it executes operations one at a time. Each operation reads inputs from HBM and writes outputs back to HBM:
+Moving numbers. Arithmetic on a GPU has got faster much more quickly than memory has, so on a modern chip most operations in a Transformer are limited by how fast numbers can be fetched and stored, not by how fast they can be added and multiplied (Dao et al., 2022). To see why, we need to look at the chip’s memory.
 
-1. Read $Q$ and $K$ from slow HBM into fast SRAM
-2. Compute $S = QK^T$ in SRAM
-3. **Write the massive $N \times N$ matrix $S$ back to slow HBM** (bottleneck)
-4. **Read $S$ back from HBM into SRAM** (bottleneck)
-5. Compute softmax $P = \text{softmax}(S)$ in SRAM
-6. **Write the massive $P$ matrix back to HBM** (bottleneck)
-7. **Read $P$ and $V$ from HBM into SRAM** (bottleneck)
-8. Compute output and write to HBM
+</Choice>
 
-The compute cores sit idle while gigabytes of intermediate data travel back and forth across a slow bus. This is called being **memory-bound**: the bottleneck isn't computation, it's data movement. The GPU's arithmetic units could compute attention much faster - they're just waiting for data that never arrives quickly enough.
+A GPU has two kinds of memory that are very unlike each other.
 
-<div className="not-prose my-8">
-  <GPUMemoryDiagram />
-</div>
+<Figure
+  caption="The two kinds of memory on an A100 GPU. SRAM is static RAM, the fast kind built into the chip next to the arithmetic. HBM is high bandwidth memory, the big kind beside the chip. One streaming multiprocessor is one of the chip’s 108 small processors. Dao et al., 2022, section 2.1 and Figure 1."
+>
+  <MemoryLevels />
+</Figure>
 
-Profiling a naive attention forward pass confirms this. The GPU's compute utilization is embarrassingly low - most wall-clock time is spent on memory transfers, not on the matrix multiplications we actually care about.
+**Near memory** is on the chip, next to the arithmetic units. It is about 13 times faster than far memory (19 against 1.5 TB/s) and very small: 192 KB in each of 108 processors, about 20 MB in all. **Far memory** holds the model and all its data. It is about 2,000 times bigger and much slower.
 
-The fix isn't to make the transfers faster. It's to do fewer of them.
+The arithmetic units can only use numbers that are in near memory. So a program is always carrying data across: a **trip** is a read from far memory to near memory, or a write back. Every trip crosses the link between the two, the **bus**, and takes as long as its bytes take to get over. A program whose time is mostly trips is **memory-bound**.
 
-## The Solution: Tiling
+Standard attention is three separate operations in PyTorch: the scores, the softmax and the weighted sum. Here is one head of it, step by step, with every trip drawn as long as it takes.
 
-Flash Attention's core idea is deceptively simple: **what if we never write the $N \times N$ matrix to HBM at all?**
+<Steps
+  figure={<TripsTimeline />}
+  caption="The eight steps of standard attention for one head, in 2-byte numbers with head size 64. Each trip is drawn as long as it takes to move its bytes at 1.5 TB/s, the far-memory speed the paper gives. Arithmetic is shown the same width each time and is not to scale. Start-up delays are left out, so real times are longer."
+  illustrative="Computed from the paper’s bandwidth and the sizes of the matrices, not measured."
+>
+<Step>
 
-If we can compute attention scores, apply softmax, and multiply by $V$ entirely inside the fast SRAM, we bypass all those round trips. The problem is that SRAM is only 20 MB. The full $N \times N$ matrix won't fit there either.
+**Read Q and K.** The first operation starts by fetching Q and K from far memory. They are tall and thin, N × 64 each, and the trip is too short to see on the ruler.
 
-The answer is **tiling**. Break $Q$, $K$, and $V$ into small blocks that do fit in SRAM, and process them one tile at a time:
+</Step>
+<Step>
 
-1. Load a block of Queries into SRAM
-2. Iterate over blocks of Keys and Values:
-   - Load a K block and V block into SRAM
-   - Compute a small patch of the attention matrix (fits in SRAM)
-   - Multiply by the V block
-   - Accumulate the result
-3. Write only the final output back to HBM
+**Multiply.** The arithmetic units work out $S = QK^\top$, the whole N × N grid of scores. This is the part a GPU is built for.
 
-The $N \times N$ matrix is never fully materialized - not in HBM, not in SRAM, not anywhere. Each small block is computed, used, and discarded before the next block is loaded.
+</Step>
+<Step>
 
-### The online softmax trick
+**Write S.** The grid is far too big for near memory. At a length of 16,384 it is 537 MB, more than 25 times all of near memory. So it is written out to far memory. Look at the ruler: this one trip is now the longest thing on it.
 
-There's one mathematical obstacle. Standard softmax requires the maximum value of the entire row before computing anything:
+</Step>
+<Step>
 
-<div className="math-display">
+**Read S back.** The softmax is a separate operation, a separate program, and it begins by reading the grid back in. Second big trip.
 
-$$\text{softmax}(x_i) = \frac{e^{x_i - \max(\mathbf{x})}}{\sum_j e^{x_j - \max(\mathbf{x})}}$$
+</Step>
+<Step>
 
-</div>
+**Softmax.** Each row becomes weights that add up to 1. There is very little arithmetic per number here, so the arithmetic units spend most of this step waiting.
 
-When processing tiles, we don't have the full row - we only see one block at a time. We can't compute the global maximum until we've seen everything. But by then, we've already discarded the earlier blocks.
+</Step>
+<Step>
 
-Flash Attention uses **online softmax** (Milakov & Gimelshein, 2018) to resolve this: maintain a running maximum $m$ and a running sum of exponentials $d$. As each new block arrives, rescale the previous accumulator to account for the updated maximum, then fold in the new block.
+**Write P.** The weights, $P = \text{softmax}(S)$, are another N × N grid, and they go out to far memory too. Third big trip.
+
+</Step>
+<Step>
+
+**Read P and V.** The last operation fetches the grid a third time, with V beside it. Fourth big trip.
+
+</Step>
+<Step>
+
+**Multiply and write O.** The output O is only N × 64, small again. Add up the ruler: four trips of a whole grid, each one about a quarter of all the bus time. The grid was made, stored, fetched, stored and fetched again, for one use.
+
+</Step>
+</Steps>
+
+<Choice
+  id="a2-why"
+  kind="explain"
+  skill="trips"
+  prompt="Suppose the grid were tiny, small enough to sit in near memory. Would standard attention still write it out to far memory between the operations?"
+  choices={[
+    { label: "No: if a result fits, it simply stays in near memory for the next operation to use", narrower: "Each operation is a separate program, and near memory belongs to a program while it runs. Can the next program find what the last one left there?" },
+    { label: "Yes: a result written to far memory is rounded more carefully, so the softmax is more accurate", narrower: "Where a number is stored does not change its value. What do two separate programs share, if not near memory?" },
+    { label: "Yes: each operation is its own program, so far memory is the only hand-off", correct: true },
+  ]}
+>
+
+Each operation is a separate program, and a program ends by leaving its result in far memory, the only place the next program can look. The grid is too big as well, but that is a second reason, not the first. PyTorch’s attention is slow because of how the work is cut into operations, not only because of how big the grid is. Putting the three operations into one program would remove the hand-offs, and that is the next idea.
+
+</Choice>
+
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="trips"
+  claim="A GPU with faster arithmetic would fix this."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the arithmetic is the bottleneck, so a faster chip is the fix", narrower: "The arithmetic units already spend most of their time waiting for data. If they were twice as fast, how much sooner would the data arrive?" },
+    { label: "It would help, but only for the softmax, which is the one slow step", narrower: "The softmax is slow because of the trips before and after it, and the multiplies have the same trips. Which part of a step does a faster chip speed up?" },
+    { label: "Faster arithmetic would barely help, because the units are already waiting for data", correct: true },
+  ]}
+>
+
+The units are idle while the grid travels, so making them faster makes them wait longer. Only fewer trips, or faster memory, shorten the time. This is the paper’s main point: count reads and writes between the two kinds of memory, not only arithmetic.
+
+</Choice>
+
+<p className="sb-next">What if a small piece of the grid could be scored, turned into weights and used, entirely in near memory, from start to finish?</p>
+
+</Act>
+
+<Act id="tiles" n={3} title="Tiles" skill="tiles" recap="Cut the grid into tiles small enough for near memory. Score a tile, use it, drop it, move on. Only the finished output rows go to far memory and the grid never exists in far memory. The catch: a softmax divides by a sum over the whole row, and one tile cannot see the whole row.">
+
+The grid is too big to store, but nobody needs all of it at once. Each weight is used for one multiplication and then it is done. So cut the grid into **tiles** small enough for near memory and work through them one at a time.
+
+Here is the running example for the rest of the post, shrunk to fit on a screen. It is the sentence from the attention post, *The animal didn’t cross the street because it*: eight words, so an 8 × 8 grid, with a window of 4 × 4 scores. The row of the word *it* is marked.
+
+<Steps
+  figure={<TileWindow />}
+  caption="An 8 × 8 grid of scores, with a 4 × 4 window sliding over it. Dashed cells are never stored, green cells are in near memory now, grey cells have been used and are gone. The column on the right is the output, the only thing that reaches far memory. The full grid, with no mask."
+  illustrative="A small grid drawn to show the idea. Real windows are 64 to 128 scores on a side."
+>
+<Step>
+
+**The grid, never drawn.** Standard attention would write all 64 of these scores to far memory. Tiled attention never makes that grid: it is shown dashed because no copy of it exists anywhere.
+
+</Step>
+<Step>
+
+**The window.** Take the first four queries and the first four keys. Their 16 scores are worked out inside near memory, with Q, K and V blocks beside them, and nowhere else.
+
+<Choice
+  id="a3-write"
+  kind="predict"
+  skill="tiles"
+  prompt="The window is on the first tile of a row: four of the eight scores. Can it write that row’s output now?"
+  choices={[
+    { label: "No: the softmax’s divisor depends on scores in tiles it has not seen yet", correct: true },
+    { label: "Yes: the weights for those four words are already known, so their part of the output is final", narrower: "A word’s weight is its exponential divided by the total over the whole row. Has the window seen the whole row?" },
+    { label: "No: nothing can be done with a tile until the whole grid exists", narrower: "That is what standard attention does. Could the window keep something small about this tile, and carry on?" },
+  ]}
+>
+
+A softmax weight is the word’s exponential divided by the sum of the exponentials of the whole row. Half of that row is still in tiles the window has not reached. So the output cannot be finished yet. What can be done is the subject of the next act.
+
+</Choice>
+
+</Step>
+<Step>
+
+**Slide right.** The window moves to the next four keys. The scores of the first tile are gone: they were used, and nothing else needs them. At no time are more than 16 scores in near memory.
+
+</Step>
+<Step>
+
+**Write the output.** Once the window has crossed the whole row of tiles, four output rows are finished and written to far memory. That is the only write of the whole pass.
+
+</Step>
+<Step>
+
+**Next queries.** The window goes back to the left and down, to the next four queries and the first four keys.
+
+</Step>
+<Step>
+
+**Across again.** The last tile. Look at the counters: still no score stored in far memory.
+
+</Step>
+<Step>
+
+**Done.** Four tiles, one after another. The 64 scores were all computed, and no more than 16 ever existed at the same moment. Only the 8 output rows, a table as thin as Q, went out to far memory.
+
+</Step>
+</Steps>
+
+How big can a tile be? Bigger tiles mean fewer trips to fetch K and V again, but a tile has to fit in near memory along with everything else it needs. Try it.
+
+<Figure
+  caption="What one tile needs in near memory, and how much data crosses to far memory at a length of 16,384, for one head. Queries, keys and values are 2-byte numbers, the running output and the scores are 4-byte numbers. A simplified count: a real kernel also uses registers and works in slices."
+  illustrative="The sizes are counted from the tile shapes, not read from a real kernel."
+  invite="Change the tile size"
+>
+  <TileBudget />
+</Figure>
+
+A tile of 64 is easy and 128 still fits. A tile of 256 does not: the scores in it alone are bigger than a processor’s whole 192 KB. Each doubling halves the trips for K and V, which is why the tile should be as big as fits. The paper measured the same trade-off with different block sizes on an A100: fewer accesses to far memory meant a faster run, until other limits took over.
+
+<p className="sb-next">One problem is left, and it is the whole difficulty. The softmax needs the whole row before it can divide. How do you finish a softmax that you have only seen in pieces?</p>
+
+</Act>
+
+<Act id="a-softmax-in-pieces" n={4} title="A softmax in pieces" skill="online" recap="Keep a running maximum m, a running sum l and a running output o. When a block arrives with a bigger maximum, multiply the old sum and output by e^(old max − new max), add the new block, and divide by the sum once at the end. The answer is exactly the softmax of the whole row, with nothing dropped.">
+
+The row of the word *it* has eight scores, in two blocks of four. Here is a softmax, as you know it: raise $e$ to each score, then divide by the total. To keep the exponentials from getting huge, every score has the largest score taken off first. That makes no difference to the answer.
+
+$$
+\text{softmax}(x)_i = \frac{e^{x_i - m}}{\sum_j e^{x_j - m}}, \qquad m = \max_j x_j
+$$
+
+Block 1 of the row has arrived and has been folded in, with its own maximum, 3. Block 2 is about to arrive, and it holds a score of 4, bigger than anything seen so far.
+
+<Choice
+  id="a4-open"
+  kind="predict"
+  skill="online"
+  prompt="What has to happen to the numbers we kept for block 1?"
+  choices={[
+    { label: "Nothing: they were right when we computed them, and they stay right", narrower: "They were each measured from the largest score of block 1, which was 3. Is 3 still the largest score of the row?" },
+    { label: "They are measured from the wrong maximum, so they must be converted to the new one", correct: true },
+    { label: "They must be thrown away and recomputed from block 1’s scores", narrower: "Recomputing means reading block 1 again, which is the trip we are trying to avoid. Is there a way to convert the numbers instead?" },
+  ]}
+>
+
+Block 1’s numbers are $e^{\text{score} - 3}$, and the row’s numbers must all be $e^{\text{score} - 4}$, the same ruler for every score. Converting from one ruler to the other turns out to be one multiplication. Let us do the whole row by hand.
+
+</Choice>
+
+<Steps
+  figure={<RunningSoftmax />}
+  caption="The row for *it*, scored against eight words, in two blocks of four. Each value is two numbers. The scores are already divided by √d."
+  illustrative="Made-up numbers, chosen so the arithmetic can be checked by hand."
+>
+<Step>
+
+**The row.** Eight scores for *it*, each with a value (two numbers) to mix into the output. We want the softmax weights and the output, each weight times its value, added up. The tile only holds four scores at a time.
+
+</Step>
+<Step>
+
+**Block 1 on its own.** The largest score here is 3. Work out $e^{\text{score} - 3}$ for each, and add them up. Also keep the running output: each number times its value, added up.
+
+<NumberAnswer
+  id="a4-sum"
+  kind="try"
+  skill="online"
+  prompt="The four numbers in the third row are e to the power of (score − 3). What is their sum?"
+  answer={1.553}
+  tolerance={0.02}
+  label="Sum of the four"
+  hints={{
+    "4": "That is the number of scores, not their exponentials. Add up the four numbers in the third row of the figure.",
+    "1": "That is the biggest of the four numbers, the one for the score 3 (e to the 0). Add the other three as well.",
+  }}
+  narrower="Add the four numbers in the third row of block 1: 0.135, 1, 0.050 and 0.368."
+>
+
+$0.135 + 1 + 0.050 + 0.368 = 1.553$. The running state after block 1: maximum 3, sum 1.553, output (3.05, 0.92). If block 1 were the whole row, we would divide the output by 1.553 and be done.
+
+</NumberAnswer>
+
+</Step>
+<Step>
+
+**Block 2 arrives.** Its largest score is 4, bigger than 3. Its own numbers are measured from 4. Now block 1’s numbers (measured from 3) and block 2’s (measured from 4) are on different rulers and cannot be added.
+
+</Step>
+<Step>
+
+**Re-measure the old numbers.** Every old number was $e^{s - 3}$ and should be $e^{s - 4}$. The difference is a single factor, $e^{3-4}$ (old maximum minus new maximum), because $e^{s-4} = e^{s-3} \times e^{3-4}$. Multiply the old sum and the old output by it.
+
+<NumberAnswer
+  id="a4-factor"
+  kind="try"
+  skill="online"
+  prompt="What is the factor, e to the power of (old maximum − new maximum), that the old sum and output are multiplied by? Use 3 and 4."
+  answer={0.368}
+  tolerance={0.02}
+  label="Factor"
+  hints={{
+    "2.718": "That is e to the power of (4 − 3), the wrong way round. The old numbers are measured from a smaller maximum, so they must come down, not up.",
+    "0.75": "That is 3 ÷ 4. The exponential turns a difference of scores into a ratio, so the power is old maximum minus new maximum.",
+  }}
+  narrower="The power is old maximum minus new maximum, which is 3 − 4 = −1. What is e to the power of −1?"
+>
+
+$e^{-1} = 0.368$. The old sum becomes $1.553 \times 0.368 = 0.571$ and the old output shrinks to (1.12, 0.34). Every old number is now on the new ruler, and the largest score’s exponential is exactly 1.
+
+</NumberAnswer>
+
+</Step>
+<Step>
+
+**Add the new block.** The new running sum is the re-measured old sum plus block 2’s own sum. The output does the same.
+
+<NumberAnswer
+  id="a4-total"
+  kind="try"
+  skill="online"
+  prompt="Block 2’s own sum is 1.320 and the old sum, re-measured, is 0.571. What is the new running sum?"
+  answer={1.891}
+  tolerance={0.02}
+  label="New running sum"
+  hints={{
+    "1.553": "That is the old sum before it was re-measured. Use the re-measured one, 0.571, and add block 2’s.",
+    "1.32": "That is block 2’s sum alone. Add the re-measured old sum to it.",
+  }}
+  narrower="Add the two sums: the re-measured old one, 0.571, and block 2’s own, 1.320."
+>
+
+$0.571 + 1.320 = 1.891$. The running state: maximum 4, sum 1.891, output (1.58, 3.74).
+
+</NumberAnswer>
+
+</Step>
+<Step>
+
+**Divide once.** Only now, when the last block is in, divide the output by the sum. Compare with the softmax done the ordinary way, all eight scores at once: every weight agrees, and so does the output.
+
+</Step>
+</Steps>
+
+Nothing was thrown away, and nothing was estimated. Each block’s numbers were measured from the largest score it knew, and each time a bigger one showed up, a single multiplication put the old numbers on the new ruler. The result is exactly the softmax of the whole row, and the paper proves it.
+
+You can check that on rows of your own. Change the row, and change how many scores go in each block.
+
+<Figure
+  width="wide"
+  caption="The same method on other rows and other block sizes, computed live. Row 1 is the softmax at once; row 2 is the tile-by-tile method with a running maximum and sum; row 3 is a tempting shortcut that leaves the rescaling out."
+  illustrative="The scores are made up. Every number in the weights is computed in the page."
+  invite="Change the row and the block size"
+>
+  <SoftmaxPlayground />
+</Figure>
+
+Row 2 matches row 1 in every case, down to the last digits of ordinary rounding. Row 3 does not, and that is the lesson of the second question below.
+
+<Choice
+  id="a4-flaw"
+  kind="flaw"
+  skill="online"
+  claim="Computing the softmax in blocks is an approximation. It is close enough to be worth the speed."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: any method that avoids seeing the whole row has to give up some accuracy", narrower: "Look at row 2 of the figure next to row 1. Where is the accuracy that was given up?" },
+    { label: "It is only an approximation for short rows, and is exact once the blocks get big enough", narrower: "Try every block size in the figure, from 1 to 8. Does the match depend on the block size?" },
+    { label: "It is exact: the rescaling makes the result equal to the softmax of the whole row, up to rounding", correct: true },
+  ]}
+>
+
+Tiling changes the order in which the numbers are added and the ruler each one is measured from. It does not drop any score or change any weight. Approximate attention methods do exist, and they trade accuracy for speed. Flash Attention is not one of them: its answers match standard attention, so a model gives the same results either way. The paper calls it an *exact* attention algorithm.
+
+</Choice>
+
+<Choice
+  id="a4-sure"
+  kind="sure"
+  skill="online"
+  claim="You do not need the rescaling. Just take the softmax of each block on its own and add up the outputs."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Each block’s weights add up to 1, so the row’s weights add up to more than 1 and are wrong", correct: true },
+    { label: "Nothing: each block’s softmax is a correct softmax, and adding blocks is how tiling works", narrower: "Look at row 3 of the figure. What do its weights add up to? What must the weights of a row add up to?" },
+    { label: "Only the last block’s softmax is correct, because it has seen the whole row", narrower: "The last block has seen only its own four scores, like every other block. What is it missing about the first block?" },
+  ]}
+>
+
+Each block’s softmax divides by its own sum, so each block’s weights add up to 1, and two blocks together add up to 2. A row of weights must add up to 1. The running maximum and sum are exactly what lets each block’s share be measured against the whole row and not against its own block.
+
+</Choice>
+
+<Choice
+  id="a4-max"
+  kind="connect"
+  skill="online"
+  prompt="From the attention post: the method subtracts the largest score before taking exponentials. Subtracting the same number from every score does not change the softmax. So why do it?"
+  choices={[
+    { label: "To make the weights add up to exactly 1", narrower: "The division by the sum already does that, with or without a subtraction. What else could go wrong with e to the power of a large score?" },
+    { label: "To keep the exponentials from overflowing", correct: true },
+    { label: "To make the largest weight exactly 1", narrower: "Subtracting the largest score makes the largest exponential 1, but the weights are those numbers divided by their sum. Is that the reason for doing it?" },
+  ]}
+>
+
+Only the exponentials are in danger. $e^{714}$ does not fit in an ordinary computer number, and in the 16-bit numbers a GPU favours, a score above 11 is already too large. Measuring everything from the largest score keeps every exponential between 0 and 1. The running maximum does that job in the tiled method, too. Try the *Huge scores* row in the figure.
+
+</Choice>
+
+That is the whole trick, in code. It is the three updates you just did by hand, written for tensors: a new maximum, a rescaled sum, and a rescaled output.
+
+<Deep label="The online softmax step in PyTorch" open>
 
 ```python
 def online_softmax_step(m_prev, d_prev, acc_prev, x_new, v_new):
@@ -146,11 +579,125 @@ def online_softmax_step(m_prev, d_prev, acc_prev, x_new, v_new):
 # output = acc / d  ->  mathematically identical to standard softmax
 ```
 
-The final result is mathematically identical to standard softmax - the paper includes a formal proof. The trick is that we never need all $N$ scores at once. We process them tile by tile, correcting our running estimate each time. This is what makes tiling possible: it turns a two-pass algorithm (find max, then normalize) into a single pass.
+Here `m` is the running maximum, `d` is the running sum and `acc` is the running output. Start with `m = -inf`, `d = 0` and `acc = 0`. The method is *online softmax*, from Milakov and Gimelshein (2018), who used it to cut the memory accesses of a softmax. Flash Attention carries the output along with it.
 
-## Implementation: From PyTorch to GPU Kernels
+</Deep>
 
-Standard PyTorch abstracts away memory management. To control what goes into SRAM vs HBM, we need to write a **GPU kernel**. Triton (developed by OpenAI) lets us write GPU kernels in Python:
+<p className="sb-next">With a softmax that works in pieces, the tiles can finally be real. What does the loop that does the whole thing look like, and what is in near memory on each line?</p>
+
+</Act>
+
+<Act id="the-kernel" n={5} title="The kernel" skill="kernel" recap="For each block of queries the kernel loads Q once, loops over blocks of K and V keeping the scores, maximum, sum and output in near memory, and writes the output once at the end. The backward pass rebuilds the tiles from Q, K and the saved statistics instead of reading a stored grid.">
+
+A loop like this has to be one program, a **kernel**, or the trips between programs would come back. PyTorch does not let you say what lives in near memory, so Flash Attention is written in CUDA, and the listing below is in Triton, a language for writing GPU kernels from Python. First, a question about training.
+
+<Choice
+  id="a5-back"
+  kind="predict"
+  skill="kernel"
+  prompt="Training needs a backward pass, which uses the attention weights. The weights were never stored. What can the backward pass do?"
+  choices={[
+    { label: "Read them back from far memory, where the forward pass left them", narrower: "Which trips did this method remove? Was the grid of weights ever written to far memory?" },
+    { label: "Rebuild them tile by tile from Q and K, with the saved maximum and sum", correct: true },
+    { label: "Use an approximation of them, because the exact weights are gone", narrower: "What the forward pass saves is enough to recompute the weights exactly. What would you need in order to rebuild one tile of scores?" },
+  ]}
+>
+
+The forward pass saves the output and the two running numbers for each row, the maximum and the sum. That is enough to rebuild any tile of scores and weights exactly, from Q and K blocks loaded into near memory. The paper notes this adds arithmetic (the opening figure counted 75.2 GFLOPs against 66.6) and still makes the backward pass faster, because a recomputation in near memory is cheaper than a trip to read the grid.
+
+</Choice>
+
+Here is the loop for one block of queries, line by line, in plain pseudocode, with what is in near memory on each line.
+
+<Steps
+  figure={<KernelWalk />}
+  caption="The loop of the tiled kernel for one block of queries, with what sits in near memory on each line. Q_i is the block of queries, K_j and V_j the current blocks of keys and values, s the tile of scores, m, l and o the running maximum, sum and output."
+>
+<Step>
+
+**Load Q.** One block of queries comes into near memory and stays there for the whole loop. This is the first and only read of Q_i.
+
+</Step>
+<Step>
+
+**Start the running numbers.** A maximum of minus infinity, a sum of zero and an output of zero. They live in near memory and are never written out while the loop runs.
+
+</Step>
+<Step>
+
+**Load K and V.** The loop begins. One block of keys and one block of values come in from far memory.
+
+</Step>
+<Step>
+
+**Score the tile.** Multiply the queries by the keys. A small tile of scores now exists in near memory, and nowhere else.
+
+</Step>
+<Step>
+
+**New maximum and sum.** Take the larger of the old maximum and this tile’s maximum. Turn the scores into exponentials measured from it. Rescale the old sum and add the tile’s. This is Act 4 in three lines.
+
+</Step>
+<Step>
+
+**Fold it into the output.** Rescale the old output in the same way and add the tile’s weights times the values. The tile has done its job.
+
+</Step>
+<Step>
+
+**Next block.** Back to the top of the loop: new K and V blocks are loaded over the old ones, and the tile of scores is overwritten by the next. Nothing piles up.
+
+</Step>
+<Step>
+
+**Write the output.** When the last block is done, divide the output by the sum and write it out. One write for this block of queries. In this whole loop, the grid never left near memory, and in fact never existed.
+
+</Step>
+</Steps>
+
+Each block of queries runs this loop on its own, and the different blocks do not depend on each other, so a GPU can run many of them at the same time.<Note>The first Flash Attention paper loops the other way round, with K and V on the outside. FlashAttention-2 swapped the loops to the order shown here, which Phil Tillet first wrote in Triton (Dao, 2023).</Note>
+
+<NumberAnswer
+  id="a5-count"
+  role="callback"
+  kind="apply"
+  skill="tiles"
+  prompt="A block of queries works through a row of 16,384 keys in blocks of 128. How many tiles does it visit?"
+  answer={128}
+  unit="tiles"
+  label="Tiles per block of queries"
+  hints={{
+    "16384": "That is the number of keys. Each tile holds 128 of them at once. How many tiles does it take to cover all the keys?",
+    "2": "Where does a 2 come from? Each tile covers 128 keys, and there are 16,384 keys in the row.",
+    "131072": "That multiplies, and the keys are to be shared out among tiles. Divide the number of keys by the tile width.",
+  }}
+  narrower="Each tile covers 128 keys. How many lots of 128 are there in 16,384?"
+>
+
+$16{,}384 \div 128 = 128$ tiles. The whole grid is 128 × 128 tiles, each a 128 × 128 square of scores, and at any one moment a single tile of scores exists.
+
+</NumberAnswer>
+
+<Choice
+  id="a5-online"
+  role="callback"
+  kind="explain"
+  skill="online"
+  prompt="Lines 8 and 9 of the loop both multiply something old by exp(m − m_new). What is that factor for?"
+  choices={[
+    { label: "To make the tile’s scores smaller so that they fit in near memory", narrower: "The factor multiplies the old sum and the old output, not the scores. What did Act 4 say the old numbers were measured from?" },
+    { label: "To put the old sum and output on the ruler of the new maximum", correct: true },
+    { label: "To check that the maximum has not changed since the last tile", narrower: "The factor is used when the maximum changes, and it equals 1 when it does not. What do the old numbers need when it did change?" },
+  ]}
+>
+
+The old sum and output were built from exponentials measured from the old maximum. The factor $e^{m - m_{new}}$ converts them to the new one. If the maximum did not change, it is exactly 1 and nothing happens.
+
+</Choice>
+
+The full kernel is below, in Triton. The loop is the one you just stepped through.
+
+<Deep label="The kernel in Triton (45 lines)">
 
 ```python
 import triton
@@ -163,10 +710,11 @@ def flash_attention_kernel(
     stride_kb, stride_kh, stride_ks, stride_kd,
     stride_vb, stride_vh, stride_vs, stride_vd,
     stride_ob, stride_oh, stride_os, stride_od,
-    num_heads, seq_len, head_dim,
+    num_heads, seq_len,
+    HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
-    # Which block of Queries does this thread handle?
+    # Which block of Queries does this program handle?
     batch_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
     block_m_idx = tl.program_id(2)
@@ -179,12 +727,14 @@ def flash_attention_kernel(
 
     # Load one block of Queries into SRAM
     offs_m = block_m_idx * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_d = tl.arange(0, head_dim)
+    offs_d = tl.arange(0, HEAD_DIM)
     q_ptrs = Q_ptr + q_off + offs_m[:, None] * stride_qs + offs_d[None, :] * stride_qd
     q_block = tl.load(q_ptrs)
 
-    # Accumulator lives in SRAM - never touches HBM
-    acc = tl.zeros((BLOCK_M, head_dim), dtype=tl.float32)
+    # The running state lives in SRAM - never touches HBM
+    m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)  # running maximum
+    l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)                # running sum
+    acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)       # running output
 
     # Iterate over blocks of K and V
     for block_n_idx in range(0, seq_len // BLOCK_N):
@@ -196,17 +746,24 @@ def flash_attention_kernel(
         k_block = tl.load(k_ptrs)
         v_block = tl.load(v_ptrs)
 
-        # Compute attention for this tile - entirely in SRAM
-        qk = tl.dot(q_block, tl.trans(k_block)) / (head_dim ** 0.5)
-        attn = tl.softmax(qk, axis=1)
-        acc += tl.dot(attn, v_block)
+        # Scores for this tile - entirely in SRAM
+        qk = tl.dot(q_block, tl.trans(k_block)) / (HEAD_DIM ** 0.5)
 
-    # Write final output from SRAM back to HBM
+        # Online softmax: new maximum, rescale what we had, add this tile
+        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+        p = tl.exp(qk - m_new[:, None])
+        scale = tl.exp(m_i - m_new)
+        l_i = l_i * scale + tl.sum(p, axis=1)
+        acc = acc * scale[:, None] + tl.dot(p.to(v_block.dtype), v_block)
+        m_i = m_new
+
+    # Divide once at the end and write the output from SRAM back to HBM
+    acc = acc / l_i[:, None]
     o_ptrs = Out_ptr + o_off + offs_m[:, None] * stride_os + offs_d[None, :] * stride_od
-    tl.store(o_ptrs, acc)
+    tl.store(o_ptrs, acc.to(Out_ptr.dtype.element_ty))
 ```
 
-Look closely: there is no variable for the $N \times N$ matrix. The small `qk` block is computed, used to update `acc`, and overwritten on the next iteration. The full attention matrix never exists in memory.
+There is no variable for the N × N matrix. The small `qk` tile is computed, used to update `acc`, and overwritten on the next pass. The kernel assumes the length is a multiple of `BLOCK_N` and the head size is a power of two, and it leaves out masking and dropout to stay short.
 
 ### The wrapper
 
@@ -223,19 +780,120 @@ def triton_flash_attention(q, k, v):
         k.stride(0), k.stride(1), k.stride(2), k.stride(3),
         v.stride(0), v.stride(1), v.stride(2), v.stride(3),
         out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-        heads, seq_len, head_dim,
+        heads, seq_len,
+        HEAD_DIM=head_dim,
         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
     )
     return out
 ```
 
-## Benchmarking the Difference
+</Deep>
 
-At $N = 16{,}384$, the gap becomes concrete:
+<p className="sb-next">The grid never exists, the answer is the same, and the trips are fewer. What does that buy in memory and in time, and what did the later versions do?</p>
 
-**Memory:** Naive attention demands gigabytes for the intermediate $N \times N$ matrix. Flash Attention's memory footprint stays nearly flat regardless of sequence length - only the final output grows with $N$.
+</Act>
 
-**Speed:** With compute cores no longer waiting for HBM round trips, the kernel runs **2-4x faster** wall-clock time on the same hardware. The computation hasn't changed. The data movement has.
+<Act id="same-answer-far-less-memory" n={6} title="Same answer, far less memory" skill="verdict" recap="The output is the same as standard attention, up to rounding. Memory grows in line with the length, not with its square. The paper reports attention up to 3 times faster across common lengths and whole training runs 2.4 to 3.5 times faster. Versions 2 and 3 kept the algorithm and used the chip’s arithmetic better.">
+
+Before the numbers, a last prediction. Take a length of 16,384 tokens and run both methods on the same input.
+
+<Choice
+  id="a6-predict"
+  kind="predict"
+  skill="verdict"
+  prompt="Compared with standard attention, what will Flash Attention’s output and memory look like?"
+  choices={[
+    { label: "The same output up to rounding, and memory that grows with length, not length squared", correct: true },
+    { label: "The output differs a little, and memory is cut roughly in half", narrower: "Tiling changes the order of the additions and the ruler for the exponentials. Does it change any score or drop any weight?" },
+    { label: "The same output and the same memory, because only the time changes", narrower: "Look back at the opening of Act 3. What happened to the grid that standard attention keeps in far memory?" },
+  ]}
+>
+
+Exactly the same as far as the method goes. The rounding of ordinary computer numbers can differ in the last digits, because the additions happen in a different order. And memory: instead of two N × N grids, only small running numbers per row. Here are the curves.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="Memory held in far memory for one head, in 2-byte numbers with head size 64: standard attention keeps Q, K, V, O and the two grids S and P; the tiled method keeps Q, K, V, O and two running numbers per row (4 bytes each). Counted from those sizes. The dashed lines are the 40 and 80 GB of an A100."
+  illustrative="Counted, not measured: the real footprint of a kernel depends on its settings. The paper measured up to 20 times less memory than exact baselines."
+  invite="Drag the length and switch the axes"
+>
+  <MemoryVsLength />
+</Figure>
+
+Standard attention’s memory grows with the square of the length and hits the wall. The tiled method’s memory grows in line with it: its line stays near the floor of the chart, and at 131,072 tokens it is about 70 MB.
+
+The paper confirmed the linear growth on an A100 and measured up to 20 times less memory than exact baselines. Every other method the paper tested, except one approximate method called Linformer, ran out of memory on the A100 before 64,000 tokens.
+
+And time. Dao et al. report these speed-ups, each with its own setting.
+
+<Figure
+  caption="Speed-ups reported by Dao et al. (2022), each with the setting the paper gives. The line marks 1 time, no faster. The training rows compare the time to train the same model with other implementations."
+>
+  <PaperResults />
+</Figure>
+
+The end-to-end gains are smaller than the 7.6 times for attention alone, because a model does other work besides attention. The abstract counts the wins this way: 15% on BERT-large against the MLPerf 1.1 record, 3 times on GPT-2 at a length of 1,024, and 2.4 times on the long-range arena.
+
+The same paper reports a larger use too: a longer context fits, and GPT-2 trained with a context of 4K was faster than Megatron’s training at 1K and reached a perplexity 0.7 better.
+
+<Choice
+  id="a6-cb-trips"
+  role="callback"
+  kind="connect"
+  skill="trips"
+  prompt="Back to the opening figure. The second program did 13% more arithmetic and finished 5.7 times sooner. What did it save?"
+  choices={[
+    { label: "Arithmetic: the tiled loop avoids most of the multiplications", narrower: "Read the top row of the opening figure again: was the second program’s arithmetic lower or higher?" },
+    { label: "The memory that holds the weights of the model itself", narrower: "The weights are not part of the grid. Which row of the opening figure fell by a factor of 9?" },
+    { label: "Trips to far memory: the grid is never written out or read back", correct: true },
+  ]}
+>
+
+Data moved to and from far memory fell from 40.3 GB to 4.4 GB, a factor of 9, and the time followed. The extra 13% of arithmetic came from recomputing in the backward pass, which costs less than the trips it saves.
+
+</Choice>
+
+<NumberAnswer
+  id="a6-cb-size"
+  role="callback"
+  kind="apply"
+  skill="size"
+  prompt="Standard attention at 65,536 tokens, one head, 2 bytes per score. How many gigabytes does one grid of scores take?"
+  answer={8.6}
+  tolerance={0.3}
+  unit="GB"
+  label="One grid"
+  hints={{
+    "17.2": "That is two grids, S and P. The question asks for one.",
+    "4.3": "Check the bytes per score: each score takes 2 bytes, not 1.",
+    "0.13": "That is the size for 8,192 tokens. Here the length is 65,536, and the grid is length times length.",
+  }}
+  narrower="Multiply 65,536 by 65,536 to get the scores, then by 2 bytes. A gigabyte is a billion bytes."
+>
+
+$65{,}536^2 \times 2 = 8.6$ billion bytes, 8.6 GB for each of S and P.
+
+</NumberAnswer>
+
+What changed between the versions? The algorithm did not. Each one kept the tiling and the running softmax and got better at keeping the arithmetic units busy.
+
+<Figure
+  caption="How much of the chip’s peak arithmetic speed each version reaches, from the abstracts of the three papers (Dao et al., 2022; Dao, 2023; Shah et al., 2024). FlashAttention-2 reaches 2 times the speed of the first version on the same A100."
+>
+  <Versions />
+</Figure>
+
+**FlashAttention-2** (Dao, 2023) made the first version about twice as fast. It did less work that was not a matrix multiplication, because on these chips such work is expensive, it spread the work over the length of the text as well as over batches and heads, and it shared the work better inside each block. On an A100 it reaches 50 to 73% of the chip’s peak, from 25 to 40% before.
+
+**FlashAttention-3** (Shah et al., 2024) is for the H100. It overlaps moving data with computing, overlaps the matrix multiplications with the softmax, and can use 8-bit numbers. It is 1.5 to 2 times faster than version 2 and reaches 740 TFLOPs/s with 16-bit numbers, 75% of the H100’s peak.
+
+Look at the story these three make. The first version removed most of the trips, and still used less than half of the chip’s arithmetic speed. The next two were about keeping the arithmetic units busy.
+
+You do not have to write any of this yourself. PyTorch’s `torch.nn.functional.scaled_dot_product_attention` picks an implementation for you from the inputs. Its documentation lists three: FlashAttention-2, a memory-efficient kernel and a plain PyTorch version, and it notes that results can differ slightly between them because the floating-point operations are fused in different ways.
+
+<Deep label="Time it yourself: the benchmark script (it needs a GPU)">
 
 ```python
 import time
@@ -260,22 +918,144 @@ print(f"Naive:  {naive_ms:.1f} ms")
 print(f"Flash:  {flash_ms:.1f} ms  ({naive_ms / flash_ms:.1f}x faster)")
 ```
 
-Modern PyTorch exposes this directly via `torch.nn.functional.scaled_dot_product_attention`, which automatically dispatches to an optimized Flash Attention kernel. But now you know exactly what it's doing and why.
+The times depend on your GPU, so this post prints none. The speed-ups above are the ones in the paper. `naive_attention` is the function from Act 1 and `triton_flash_attention` the wrapper from Act 5.
 
-## Flash Attention 2 and 3
+</Deep>
 
-The original paper proved the idea. The follow-up papers pushed the implementation toward the GPU's physical limits.
+The same idea, counting trips to far memory and not only the arithmetic, now runs through much of efficient inference, from the KV cache in [the last post](/blog/kv-caching) to the low-bit numbers that shrink what has to cross the bus. The lesson of the whole series is in this post: the maths of attention did not change at all. The order of the operations did.
 
-**Flash Attention 2** (Dao, 2023) achieved roughly **2x speedup** over Flash Attention 1 by reducing the non-matmul overhead that had been accumulating around the online softmax bookkeeping. It also parallelized across the sequence length dimension - not just across batches and heads - which matters when batch sizes are small but sequences are long. On an A100, it reaches 50-73% of theoretical peak throughput for attention.
+<p className="sb-next">One limit is worth testing before you trust the story. Flash Attention removed the memory that grows as N × N. Did it remove the N × N work?</p>
 
-**Flash Attention 3** (Dao et al., 2024) targets the Hopper architecture (H100) specifically. The H100 introduced dedicated hardware for asynchronous data movement - you can start loading the next tile from HBM while the compute cores are still working on the current one. Flash Attention 3 exploits this by:
+</Act>
 
-- Overlapping SRAM-to-register data movement with computation
-- Using FP8 tensor cores, halving memory bandwidth for compatible workloads
-- Scheduling warps to hide instruction latency behind useful work
+## One more, for the curious
 
-Each version pushes closer to the theoretical hardware limit. The algorithm hasn't changed - it's still tiling with online softmax. What changes is how precisely the implementation matches the GPU's physical capabilities.
+Here is what happens to each quantity when the length doubles from 16,384 to 32,768.
 
-This is a pattern worth recognizing: the most impactful systems work happens not by inventing new algorithms, but by mapping existing ones more faithfully onto hardware reality. Flash Attention didn't change the math. It changed the execution order, and that was enough to unlock million-token context windows.
+<Figure
+  caption="What each quantity is multiplied by when the length doubles, for one head, at a tile size of 128. The green cell is the one that changed."
+  illustrative="Counted from the sizes in this post, not measured."
+>
+  <GrowthByDoubling />
+</Figure>
 
-The same IO-aware thinking now runs through nearly every corner of efficient LLM inference: KV cache management (PagedAttention), activation checkpointing, quantization strategies that reduce data volume before it hits the memory bus. Once you see the memory hierarchy clearly, you start seeing the same optimization opportunity everywhere.
+<Choice
+  id="edge-square"
+  role="edge"
+  kind="edge"
+  skill="verdict"
+  prompt="Flash Attention removes the memory that grows as N × N. Does it remove the N × N arithmetic? What does that say about a text of a million tokens?"
+  choices={[
+    { label: "Yes: no grid means no squared work, so the cost now grows in line with the length", narrower: "Every token still has to be scored against every other token. How many pairs are there among N tokens?" },
+    { label: "No: every pair still gets a score, so the work still grows as the square of the length", correct: true },
+    { label: "No, and the memory still grows as the square, too: only the time changed", narrower: "Look at the table: what does the tiled column say about memory when the length doubles?" },
+  ]}
+>
+
+Every pair of tokens still gets its score: the paper states the work as $O(N^2 d)$ operations, and its data movement still grows as the square of the length too (the first paper counts $N^2 d^2 / M$ accesses, far fewer than standard attention but still quadratic).
+
+At a million tokens one head has a trillion scores to work out, and each time the length doubles the work is four times more. Flash Attention moved the wall that memory put in the way. The quadratic work stays, which is why methods that skip part of the grid, and the block-sparse version in the paper, exist.
+
+</Choice>
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs several acts at once, and last, how you would explain the idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-verdict"
+    skill="verdict"
+    prompt="Why can Flash Attention be both faster than standard attention and exact?"
+    choices={[
+      { label: "It skips the scores that would get small weights, so it has less to do", narrower: "Does the tiled method ever leave out a score? Think of the row of eight and its two blocks." },
+      { label: "It computes the same thing in a different order and makes far fewer trips to far memory", correct: true },
+      { label: "It uses lower-precision numbers, which are faster to process", narrower: "Different precision would change the answers. Look at the opening figure: which row fell the most?" },
+    ]}
+  />
+  <Choice
+    id="f-trips"
+    skill="trips"
+    prompt="A program’s arithmetic units spend most of their time waiting for data. Which change helps most?"
+    choices={[
+      { label: "Fewer trips between far memory and near memory", correct: true },
+      { label: "Twice as many arithmetic units on the chip", narrower: "The units are already idle. Would more idle units make the data arrive sooner?" },
+      { label: "More far memory, so more of the grid fits", narrower: "More room does not change how quickly numbers cross the bus. What would?" },
+    ]}
+  />
+  <Choice
+    id="f-size"
+    skill="size"
+    prompt="A model’s context grows from 8,000 to 32,000 tokens. What happens to the memory for one grid of attention scores?"
+    choices={[
+      { label: "It becomes four times bigger", narrower: "The length grew four times. The grid has a row and a column for every token: how does the grid grow?" },
+      { label: "It becomes sixteen times bigger", correct: true },
+      { label: "It becomes eight times bigger", narrower: "The length grew 4 times. The grid has a row and a column for every token. What is 4 times 4?" },
+    ]}
+  />
+  <Sort
+    id="f-tiles"
+    skill="tiles"
+    prompt="Put the work on one tile in order."
+    items={[
+      { id: "load", label: "Load a block of keys and values into near memory" },
+      { id: "score", label: "Score the tile: queries times keys" },
+      { id: "update", label: "Update the running maximum and sum" },
+      { id: "fold", label: "Add the tile’s weights times values to the running output" },
+      { id: "write", label: "After the last tile, write the output to far memory" },
+    ]}
+    narrower="Start with what the tile needs before anything can be scored, and end with the only thing that leaves near memory."
+  />
+  <NumberAnswer
+    id="f-online"
+    skill="online"
+    kind="apply"
+    prompt="Block 1 has a maximum of 2 and a sum of 3. Block 2 arrives with a maximum of 5. The old sum is multiplied by e to the power of (2 − 5), which is 0.0498. What is the old sum afterwards?"
+    answer={0.149}
+    tolerance={0.005}
+    label="Old sum, re-measured"
+    hints={{
+      "0.0498": "That is the factor itself. The old sum, 3, is multiplied by it.",
+      "3": "That is the old sum before it was re-measured. The new maximum is bigger, so the old sum has to shrink.",
+      "60": "That is 3 × e^3, with the power the wrong way round. The old numbers must shrink, not grow.",
+    }}
+    narrower="Multiply the old sum, 3, by the factor, 0.0498."
+  />
+  <Choice
+    id="f-kernel"
+    skill="kernel"
+    prompt="Which of these does the tiled loop write to far memory?"
+    choices={[
+      { label: "Each tile of scores, once it has been used", narrower: "The trip counter in the kernel figure showed a zero for the score grid. Which trips did the loop make?" },
+      { label: "The finished output for a block of queries", correct: true },
+      { label: "The running maximum and sum, after every tile", narrower: "Those stay in near memory for the whole loop, as the running state. What is left at the end of the loop?" },
+    ]}
+  />
+  <Choice
+    id="f-combo"
+    skills={["tiles", "online", "size"]}
+    prompt="A colleague proposes four changes. Which one keeps the output exact and stops memory growing with the square of the length?"
+    choices={[
+      { label: "Store the grid of scores in 8-bit numbers instead of 16-bit", narrower: "Each score then takes half the room. If the length doubles, by how much does the grid grow? And does rounding to 8 bits change the scores?" },
+      { label: "Keep only the 32 biggest scores in each row and ignore the rest", narrower: "Ignoring scores changes the weights. Does it give the same output as the full softmax?" },
+      { label: "Work through the grid in tiles, with a running maximum and sum", correct: true },
+      { label: "Run standard attention on a GPU with twice the memory", narrower: "Twice the memory holds a grid only about 1.4 times as long on a side. Does the grid still grow with the square?" },
+    ]}
+  >
+
+Only the tiled method does both. The 8-bit grid still grows as the square and the rounding changes the scores. Keeping 32 scores per row changes the weights, so the output is no longer exact. A bigger GPU delays the wall without moving it.
+
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="online"
+    prompt="A colleague asks why Flash Attention gives exactly the same answers as standard attention. Which explanation would you give?"
+    choices={[
+      { label: "It splits the softmax into blocks with a running maximum and sum, and rescales the old numbers when the maximum changes, so nothing is dropped.", correct: true },
+      { label: "It is an approximation, but a very good one: the error is too small to change what the model writes, and the paper measured it.", narrower: "Is anything dropped or estimated in the tiled softmax? Look at row 2 next to row 1 in the softmax figure." },
+      { label: "It stores the grid in a compressed form in far memory, and decompresses it exactly when it is needed for the next step.", narrower: "Is the grid ever stored, in any form? Think of the counters in the tile figure." },
+    ]}
+  />
+</CheckYourself>

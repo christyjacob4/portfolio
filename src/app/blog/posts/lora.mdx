@@ -1,206 +1,541 @@
 ---
 title: "LoRA & Parameter-Efficient Fine-Tuning - Adapting Giants on a Budget"
 publishedAt: "2026-04-03"
-summary: "How LoRA decomposes weight updates into low-rank matrices to fine-tune billion-parameter models on a single GPU. Interactive visualizations of matrix decomposition, memory savings, and the math behind efficient adaptation."
+summary: "Fine-tuning a 7-billion-number model the usual way changes every number. LoRA trains about a quarter of one percent of them and lands in nearly the same place. Find out why that works: predict, drag and click your way from the memory bill to two thin matrices, a 4-bit base model and an adapter you can fold away."
 image: "/blog/lora/cover.jpg"
 published: true
+layout: story
 ---
 
-Fine-tuning is how we take a general-purpose language model and make it *yours* - trained on your data, for your task. But there's a problem. A big one.
+<p className="sb-lede">Fine-tune a language model the usual way and you change every one of its numbers.</p>
 
-A 7-billion parameter model in fp16 takes **14 GB** just to load the weights. Full fine-tuning requires storing gradients (another 14 GB) and optimizer states (Adam keeps two fp32 copies per parameter - that's **56 GB**). Add it up: fine-tuning a 7B model needs roughly **84 GB of GPU memory**. That's more than a single A100. For a 70B model? You need a cluster.
+Take Llama-2-7B. It has 6,738,415,616 numbers. Teach it to answer your customers and the optimiser nudges all of them. Now take the same model and train only 16,777,216 of them, about a quarter of one percent, and the result is close to the same. On the models its authors tested, the method in this post matched or beat full fine-tuning.
 
-This is absurd. We want to teach the model a new task - maybe classify customer support tickets, or write code in a particular style. Do we really need to update all 7 billion parameters?
+<Figure
+  caption="Each square is a thousandth of Llama-2-7B’s numbers. Switch between the methods to see how many are trained. LoRA here means rank 16 on the four attention matrices of every block, the setup we count in Act 4."
+  invite="Switch the method"
+>
+  <TrainedShare />
+</Figure>
 
-The answer, as it turns out, is **no**. Not even close.
+So here is the question this post answers: **where did the other 99.75% go? Were they never needed?** They were needed. They were already right. The trick is that the *change* fine-tuning makes is far simpler than the numbers it changes, and a simple change can be written down with very few numbers. We will build the method, called **LoRA** (low-rank adaptation, Hu et al., 2021), one piece at a time.
 
-## The Fine-Tuning Dilemma
+This post stands alone. It assumes you know what it means to multiply a matrix by a vector, and that training a weight means nudging it to lower a loss. If those are new, start with [Deep learning from first principles](/blog/deep-learning-from-first-principles).
 
-Let's break down where the memory goes during full fine-tuning. For a model with $N$ parameters:
+<Diagnostic>
+  <Choice
+    id="d1-copies"
+    skill="bill"
+    folds={["the-bill"]}
+    prompt="You fine-tune one 7B model for 10 customers the usual way, one run each. How many full copies of the model do you have to store?"
+    choices={[
+      { label: "1, because the customers share most of the model" },
+      { label: "10, one per customer", correct: true },
+      { label: "2, one original and one fine-tuned" },
+    ]}
+  />
+  <Choice
+    id="d2-rank"
+    skill="rank"
+    folds={["simple-matrices"]}
+    prompt="A 100 by 100 grid of numbers has the property that every row is a multiple of the first row. How many numbers do you need to describe the whole grid?"
+    choices={[
+      { label: "About 200: the first row, and one multiplier for each row", correct: true },
+      { label: "10,000, one for each cell of the grid, since any cell could be different" },
+      { label: "100, just the first row, as the other rows can be worked out from it" },
+    ]}
+  />
+  <Choice
+    id="d3-count"
+    skill="thin"
+    folds={["two-thin-matrices"]}
+    prompt="A 4,096 by 4,096 update is written as B (4,096 by 8) times A (8 by 4,096). How many numbers are trained?"
+    choices={[
+      { label: "16.8 million, the whole update" },
+      { label: "64, the 8 times 8 in the middle" },
+      { label: "65,536", correct: true },
+    ]}
+  />
+  <Choice
+    id="d4-start"
+    skill="init"
+    folds={["starting-from-nothing"]}
+    prompt="At the very start of LoRA training, what does the adapter add to the model’s output?"
+    choices={[
+      { label: "A copy of the original weights" },
+      { label: "Exactly nothing", correct: true },
+      { label: "A little random noise" },
+    ]}
+  />
+</Diagnostic>
 
-| Component | Memory (fp16/fp32) | 7B Model |
-|-----------|-------------------|----------|
-| Model weights | $2N$ bytes (fp16) | 14 GB |
-| Gradients | $2N$ bytes (fp16) | 14 GB |
-| Adam optimizer (momentum) | $4N$ bytes (fp32) | 28 GB |
-| Adam optimizer (variance) | $4N$ bytes (fp32) | 28 GB |
+<Act id="the-bill" n={1} title="The bill for the usual way" skill="bill" recap="Fine-tuning the usual way stores, for every number, the number itself (2 bytes), its gradient (2 bytes) and Adam’s two running averages (4 bytes each): 12 bytes per number, so 84 GB for 7 billion, more than one 80 GB GPU. Every task also leaves behind a full copy of the model.">
+
+Start with what “the usual way” costs. Fine-tuning means continuing to train a model that is already trained, on your own data. To nudge a number, the computer has to keep more than the number.
+
+A 7-billion-number model is stored in 16 bits, which is 2 bytes a number: **14 GB** just to hold it. Before you scroll on, guess the rest.
+
+<Estimate
+  id="a1-total"
+  skill="bill"
+  prompt="How much GPU memory does it take to fine-tune that 7-billion-number model the usual way? Count the weights, the gradients and the optimiser’s memory."
+  min={0}
+  max={200}
+  step={1}
+  initial={30}
+  answer={84}
+  tolerance={12}
+  format="number"
+  valueLabel="Memory in gigabytes"
+  minLabel="0 GB"
+  maxLabel="200 GB"
+  tooHigh="Count the bytes kept for each number. Two for the number itself, two for its gradient, and Adam’s two running averages at four bytes each. Add those up, then multiply by 7 billion."
+  tooLow="14 GB is only the weights. Training also keeps a gradient for every number, and an optimiser that remembers more. How many bytes per number is that in total?"
+>
+
+About 84 GB: 12 bytes for every one of the 7 billion numbers. The figure adds it up one line at a time.
+
+</Estimate>
+
+<Steps
+  figure={<MemoryBill />}
+  caption="Memory for fine-tuning a 7-billion-number model the usual way. Bar length is gigabytes; the dashed line is one 80 GB GPU."
+  illustrative="The model is rounded to 7 billion numbers. Llama-2-7B has 6.74 billion, which would make every line about 4% smaller."
+>
+<Step>
+
+**The weights.** 7 billion numbers at 2 bytes each is 14 GB. You need these to use the model at all.
+
+</Step>
+<Step>
+
+**Gradients.** Training works out, for every number, which way to nudge it and how far. That is one more number per weight, also 2 bytes: another 14 GB.
+
+</Step>
+<Step>
+
+**Adam, the first average.** The usual optimiser, Adam (see the [optimizers post](/blog/optimizers)), remembers a running average of the recent nudges for every number. It keeps it in 32 bits, which is 4 bytes: 28 GB.
+
+</Step>
+<Step>
+
+**Adam, the second average.** It also remembers a running average of how big those nudges were. Another 4 bytes per number: another 28 GB. The total is 14 + 14 + 28 + 28 = **84 GB**.
+
+</Step>
+<Step>
+
+**It does not fit.** The biggest A100, a workhorse training GPU, has 80 GB. And 84 GB leaves out activations, the intermediate results the backward pass needs, which grow with batch size and with how long your text is. For a 65-billion-number model the same sum gives 12 × 65 = 780 GB.
+
+</Step>
+<Step>
+
+**The bill after training.** Every fine-tuned model is a full new copy of every number. Ten customers means ten copies: 140 GB to store, and 14 GB to load each time you switch between them.
+
+</Step>
+</Steps>
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="bill"
+  claim="Adam keeps two extra copies of the model, so the optimiser needs twice the model’s memory."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: two extra copies of the model, one for each average, make twice the memory", narrower: "Check the sizes. The model is stored at 2 bytes per number. Adam’s averages are stored at 4 bytes per number. How big is one average compared with the model?" },
+    { label: "Both averages are kept in 32 bits, twice the size of a 16-bit weight, so together they are four times the model", correct: true },
+    { label: "Adam only keeps its averages for the largest layers, so the real cost is smaller", narrower: "Does Adam skip any number? Every weight has its own pair of averages, however small its layer." },
+  ]}
+>
+
+The averages are stored in 32 bits so that very small updates are not rounded away. Two of them at 4 bytes each is 8 bytes per number, against 2 for the weight: four times the model. That is why the optimiser is the biggest line in the bill.
+
+</Choice>
+
+<Deep label="The memory formula for any model size" kind="maths">
+
+For a model with $N$ numbers, trained in 16 bits with Adam:
+
+<div className="lr-tablewrap">
+
+| Component | Memory | 7B model |
+|-----------|--------|----------|
+| Model weights | $2N$ bytes (16-bit) | 14 GB |
+| Gradients | $2N$ bytes (16-bit) | 14 GB |
+| Adam, first average | $4N$ bytes (32-bit) | 28 GB |
+| Adam, second average | $4N$ bytes (32-bit) | 28 GB |
 | **Total** | **$12N$ bytes** | **84 GB** |
 
-The optimizer states alone consume 4x the model size. This is because Adam (and AdamW, which we covered in the [optimizers post](/blog/optimizers)) maintains two running averages per parameter in full precision (fp32).
-
-And this is *just* the static memory. During the forward pass, you also store activations for backpropagation - that's additional memory proportional to batch size and sequence length.
-
-<div className="not-prose my-12">
-  <MemorySavings />
 </div>
 
-The chart above tells the story. Select different model sizes and watch the bars. Full fine-tuning scales linearly and brutally. A 65B model needs over **780 GB** - that's 10 A100-80GB GPUs just for optimizer states.
+Activations come on top and depend on batch size and sequence length.
 
-But look at LoRA and QLoRA. The bars barely grow. A 65B model with QLoRA fits on a **single 48GB GPU**. How?
+</Deep>
 
-## The Low-Rank Hypothesis
+<p className="sb-next">What if the change you need is far smaller than the model it changes?</p>
 
-### What is matrix rank?
+</Act>
 
-The **rank** of a matrix is the number of linearly independent rows (or equivalently, columns). It tells you the "true dimensionality" of the information the matrix encodes.
+<Act id="simple-matrices" n={2} title="Simple matrices" skill="rank" recap="A grid of numbers is built from layers, each one column times one row. The rank is how many layers it needs. A grid whose rows are all multiples of one row has rank 1 and needs only 12 numbers instead of 36. Rank is about repeated patterns, not about zeros.">
 
-A $d \times d$ matrix has at most rank $d$. But many real-world matrices have much lower *effective* rank - most of their information concentrates in a few dimensions, with the rest being noise or redundancy.
+Every weight in the model lives in a grid of numbers called a **matrix**. To say that a change is “simple”, we need a way to measure how simple a grid is. Here are four 6 by 6 grids, drawn as heat maps with brighter meaning bigger.
 
-Consider the **Singular Value Decomposition (SVD)**. Any matrix $M$ can be decomposed as:
+<Pick
+  id="a2-grid"
+  skill="rank"
+  prompt="One of these grids can be rebuilt from just 12 numbers: one column of 6 numbers multiplied by one row of 6 numbers. Which one?"
+  figure={<WhichGrid />}
+  answer="2"
+  answerText="grid C. Every row is a multiple of its first row: the second row is twice the first, the third three times, and so on. One column of multipliers and one row of numbers build every cell."
+  narrowers={{
+    "0": "Grid A is mostly zeros. Its first row is 1, 0, 0, 0, 0, 0 and its second is 0, 1, 0, 0, 0, 0. Is one row a multiple of the other?",
+    "1": "Grid B’s first two rows begin 7, 2, 9 and 4, 8, 0. Is the second row a multiple of the first?",
+    "3": "Grid D’s first two rows are 3, 3, 2, 5, 1, 4 and 6, 2, 4, 4, 2, 6. Is the second a multiple of the first?",
+  }}
+  hint="Click a grid."
+>
 
-<div className="math-display">
+Spotting it on sight comes down to this: in a grid built from one column times one row, every row is the same pattern, just brighter or dimmer. The picture shows it as repeated stripes.
+
+</Pick>
+
+Here is how such a grid is built, and what happens when you add a second layer.
+
+<Steps
+  figure={<RankBuilder />}
+  caption="Building a 6 by 6 grid from layers, each one column times one row."
+  illustrative="Made-up whole numbers, chosen so every cell can be checked by hand."
+>
+<Step>
+
+**One layer.** Multiply a column by a row and every cell is a column number times a row number. 12 numbers build 36 cells, and every row is a multiple of the first. We call a grid like this **rank 1**.
+
+</Step>
+<Step>
+
+**Two layers.** Add a second column times a second row. 24 numbers now build all 36 cells, and the sum is no longer a multiplication table. It is **rank 2**. In general, the **rank** of a grid is the fewest layers that build it exactly.
+
+</Step>
+<Step>
+
+**What a layer costs.** For a 6 by 6 grid each layer costs 6 + 6 = 12 numbers, against the 36 cells of the grid itself. Layers save numbers only while there are fewer than 3 of them.
+
+</Step>
+<Step>
+
+**A grid with no pattern.** No row is a multiple of another. It takes all 6 layers, 72 numbers, to rebuild 36 cells. Six is the highest rank a 6 by 6 grid can have, called **full rank**. A **low-rank** grid is one whose rank is far below that.
+
+</Step>
+</Steps>
+
+<Choice
+  id="a2-sure"
+  kind="sure"
+  skill="rank"
+  claim="A low-rank matrix is one with lots of zeros in it."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Rank counts how many different patterns a grid is built from, not how many cells are zero", correct: true },
+    { label: "Nothing: zeros are what make a grid simple to describe", narrower: "Look at the two grids in the figure below. Which one is full of zeros, and which one has none? Then read off the rank of each." },
+    { label: "Zeros do count, but only when they form a whole row or a whole column", narrower: "A row of zeros does lower the rank a little. But is that the only way for a grid to be low rank? Look at the dense grid below." },
+  ]}
+>
+
+Sparse and low-rank are different ideas. The first grid below has no zeros at all and is rank 1. The second is almost all zeros and has the highest rank a 6 by 6 grid can have: its six rows each point in a different direction.
+
+</Choice>
+
+<Figure caption="Two grids, with their number of zero cells and their rank. Rank is counted by the fewest column-times-row layers that build the grid.">
+  <ZerosVsRank />
+</Figure>
+
+Real matrices are not neat multiplication tables, but many are close to one. Here is a picture, 32 by 32, with a cross, a ring and a slow brightness ramp. Keep only its top few layers and see what survives.
+
+<Figure
+  width="wide"
+  caption="A 32 by 32 picture rebuilt from its top layers. The bars show how much each layer adds, largest first. Drag the number of layers."
+  illustrative="A made-up picture. The layers are found with the singular value decomposition, which picks the best rebuild for each number of layers."
+  invite="Drag the number of layers"
+>
+  <CompressPicture />
+</Figure>
+
+Start at four layers. That is 256 numbers, a quarter of the 1,024 cells, and the cross and the ring are already there, a little fuzzy.
+
+Now drag down to two layers. Only broad stripes and a blur are left: nothing round yet. The ring needs more layers, because a ring is not a repeating pattern.
+
+By 12 layers the picture is exact: 12 × 64 = 768 numbers, fewer than the 1,024 cells. Past 16 layers the layered version costs more than the grid itself.
+
+<NumberAnswer
+  id="a2-breakeven"
+  skill="rank"
+  kind="apply"
+  prompt="Each layer of the 32 by 32 picture costs 32 + 32 = 64 numbers. The picture itself has 1,024 cells. At how many layers does the layered version stop saving numbers?"
+  answer={16}
+  label="Layers"
+  hints={{
+    "32": "That is the number of rows. A layer costs 64 numbers, a column of 32 plus a row of 32. When do k layers cost as much as 1,024?",
+    "12": "That is where this picture becomes exact, not where the saving ends. When do k layers of 64 numbers each add up to 1,024?",
+  }}
+  narrower="k layers cost 64 × k numbers. When is that equal to the 1,024 cells of the picture?"
+>
+
+64 × 16 = 1,024. Beyond 16 layers you are paying more than for the plain grid, so low rank helps only when the rank is well under half the size of the grid.
+
+</NumberAnswer>
+
+<Deep label="The singular value decomposition, for the curious" kind="maths">
+
+Any matrix $M$ can be written as
 
 $$M = U \Sigma V^T$$
 
-</div>
+where $U$ and $V$ are rotations and $\Sigma$ is a diagonal matrix of **singular values** $\sigma_1 \geq \sigma_2 \geq \cdots \geq 0$. Think of it as three steps on a vector: rotate it with $V^T$, stretch each axis by its singular value, rotate again with $U$. A large $\sigma_i$ means that direction matters a lot, and a tiny one means it hardly matters.
 
-where $U$ and $V$ are orthogonal matrices and $\Sigma$ is a diagonal matrix of **singular values** $\sigma_1 \geq \sigma_2 \geq \cdots \geq \sigma_d \geq 0$.
+A small example: for $M = \mathrm{diag}(3, 2, 0.01)$ the singular values are $3$, $2$ and $0.01$. Setting the last one to zero gives a rank-2 matrix that is almost identical.
 
-**What does each piece mean?** Think of any matrix as a transformation that acts on vectors. SVD breaks that transformation into three simpler steps:
+Keeping only the top $r$ singular values gives $M \approx U_r \Sigma_r V_r^T$. The **Eckart and Young theorem** says this is the best possible rank-$r$ approximation of $M$ (it minimises the error measured by the Frobenius norm). It needs $r(d + d + 1) = r(2d+1)$ numbers instead of $d^2$. For $d = 4096$ and $r = 16$ that is 131,088 instead of 16,777,216, about 128 times fewer.
 
-1. **$V^T$ (Rotate):** First, rotate the input into a new coordinate system that aligns with the "natural axes" of the transformation — the directions along which the matrix acts most cleanly.
-2. **$\Sigma$ (Scale):** Then, stretch or shrink along each of those axes. The singular values $\sigma_1, \sigma_2, \ldots$ are exactly these stretch factors, sorted from largest to smallest.
-3. **$U$ (Rotate again):** Finally, rotate the result into the output coordinate system.
+This is what the picture above does when it keeps its top layers.
 
-The singular values tell you how much "energy" each dimension carries. A large $\sigma_i$ means that dimension contributes a lot to the matrix's overall effect; a tiny $\sigma_i$ means that dimension is almost negligible.
+</Deep>
 
-**A concrete example.** Take this small $3 \times 3$ matrix:
+<p className="sb-next">So some grids are simple. Is the change that fine-tuning makes to a model one of them?</p>
 
-<div className="math-display">
+</Act>
 
-$$M = \begin{bmatrix} 3 & 0 & 0 \\ 0 & 2 & 0 \\ 0 & 0 & 0.01 \end{bmatrix}$$
+<Act id="the-bet" n={3} title="The bet" skill="bet" recap="LoRA bets that the change fine-tuning makes to a weight matrix, the update ΔW, has low rank even when the matrix itself does not. The evidence is empirical: on GPT-3 175B a rank-1 update on two matrices scores within 0.1 points of a rank-64 one, and a model can be tuned in a space of 200 numbers to 90% of full quality on one task. It is a finding, not a theorem, and it can fail.">
 
-</div>
+Call a weight matrix before fine-tuning $W$, and after it $W + \Delta W$. The matrix $\Delta W$ is the **update**: it has the same shape as $W$, 4,096 by 4,096 in our running example, and it is the whole of what fine-tuning did. LoRA’s bet is that $\Delta W$ is low rank, even if $W$ is not.
 
-This is already diagonal, so the SVD is trivial: $U = V = I$ (the identity matrix) and $\Sigma = M$ itself. The singular values are $\sigma_1 = 3$, $\sigma_2 = 2$, $\sigma_3 = 0.01$. Notice that the third singular value is tiny — it contributes almost nothing. If we set it to zero, we get a **rank-2 approximation** that is nearly identical to the original:
+You can test the bet by forcing the update to be low rank and seeing what you lose. Hu et al. did that on GPT-3 175B, adapting two attention matrices, the query and value matrices (we meet them in Act 6), with a rank-1 update and with a rank-64 update, 64 times more. They scored both on a text-to-SQL task called WikiSQL.
 
-<div className="math-display">
+<Choice
+  id="a3-predict"
+  skill="bet"
+  kind="predict"
+  prompt="How do the rank-1 and the rank-64 scores compare? Run-to-run noise on this task is about half a point."
+  choices={[
+    { label: "Rank 1 is far behind, around 10 points lower", narrower: "If one layer of update was that far behind, why would the authors have gone on to build a method around such small ranks? Think about what a 10-point gap would mean for a bet on low rank." },
+    { label: "Rank 1 is a few points lower, the price of using fewer numbers", narrower: "A few points would be six times the noise. Rank 64 has 64 times as many numbers to train. Does having more numbers have to help if the update is simple?" },
+    { label: "They are within a fraction of a point of each other", correct: true },
+  ]}
+>
 
-$$M \approx \begin{bmatrix} 3 & 0 & 0 \\ 0 & 2 & 0 \\ 0 & 0 & 0 \end{bmatrix}$$
+Rank 1 scored 73.4 and rank 64 scored 73.5. The figure shows the whole sweep.
 
-</div>
+</Choice>
 
-We just went from 9 parameters to describing the matrix with only 2 meaningful values — and barely lost any information.
+<Figure
+  width="wide"
+  caption="Accuracy of GPT-3 175B after adapting different matrices at ranks 1, 2, 4, 8 and 64. Numbers are from Hu et al. (2021), table 6. Switch the task."
+  invite="Switch the task"
+>
+  <RankSweep />
+</Figure>
 
-Of course, real matrices aren't diagonal. But that's exactly what SVD does: it finds the right rotations ($U$ and $V$) so that after rotating, the matrix *becomes* diagonal ($\Sigma$). Then you can look at the diagonal entries and decide which ones actually matter.
+Look at the blue line, which adapts only the query matrix. It does need a little more rank (68.8 at rank 1, about 70 from rank 4 on). The other two sit flat across a 64-fold range. Past rank 4 or so, more rank buys nothing you can measure.
 
-**Why does this help?** If the singular values drop off quickly — say $\sigma_1 = 100, \sigma_2 = 50, \sigma_3 = 0.1, \sigma_4 = 0.01, \ldots$ — then the matrix is well-approximated by keeping only the top $r$ components:
+The authors also compared the directions learned by a rank-8 and a rank-64 run. The top direction of each overlapped strongly, and the others did not, which they read as the extra directions being mostly noise.
 
-<div className="math-display">
+There is older evidence from the same idea. Aghajanyan, Zettlemoyer and Gupta (arXiv 2020, ACL 2021) found that fine-tuning RoBERTa-large to 90% of its full quality on one task, MRPC, needs only about 200 trainable numbers, randomly projected into the full space of 355 million.<Note>That result is about the number of free dials, which they call intrinsic dimension. It is a cousin of rank, not the same thing, but it pointed the same way.</Note> Hu et al. cite it as their starting point.
 
-$$M \approx U_r \Sigma_r V_r^T$$
+Together, these suggest the bet. They do not prove it.
 
-</div>
+<Choice
+  id="a3-flaw"
+  kind="flaw"
+  skill="bet"
+  claim="Rank 1 was enough for GPT-3 on these two tasks, so rank 1 will be enough for any fine-tuning job."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Rank 1 only worked because the query matrix was adapted along with the value matrix", narrower: "Look at the blue line in the figure: the query matrix on its own did worst at rank 1. Which line was the best at rank 1?" },
+    { label: "Two tasks cannot speak for all, and the authors expected small ranks to fail on some", correct: true },
+    { label: "Rank 1 is not really low rank, because it is more than zero and so still a real update", narrower: "A 4,096 by 4,096 matrix can have rank up to 4,096. Where does 1 sit on that scale?" },
+  ]}
+>
 
-Here $U_r$ is the first $r$ columns of $U$, $\Sigma_r$ is the $r \times r$ top-left block of $\Sigma$, and $V_r^T$ is the first $r$ rows of $V^T$. This is known as the **Eckart–Young theorem**: this rank-$r$ matrix is the *best possible* rank-$r$ approximation to $M$ (in terms of minimizing the Frobenius norm of the error).
+The authors say so themselves.
 
-This rank-$r$ approximation uses $r(d + d + 1) = r(2d+1)$ parameters instead of $d^2$. For $d = 4096$ and $r = 16$, that's $131,088$ instead of $16,777,216$ - a **128x reduction**.
+They would not expect a small rank to work for every task. If a model were fine-tuned on a language it was never pre-trained on, retraining everything could clearly do better than a thin update. The bet is a finding about the cases they tried. That is why rank is a setting you choose, and why the usual advice is to raise it for harder tasks (Act 6).
 
-The interactive visualization below lets you see this in action. Drag the slider to change the rank and watch how the approximation converges to the original:
+</Choice>
 
-<div className="not-prose my-12">
-  <RankExplorer />
-</div>
+<p className="sb-next">If the update is that simple, we should not need to learn all 16.8 million numbers of it. We could learn the layers directly. How?</p>
 
-Notice something remarkable: even at very low ranks (5-10), the approximation captures the main structure. The cross pattern, the circular ring, the smooth gradients - all the *meaningful* information lives in a low-dimensional subspace. The high-rank components are just noise.
+</Act>
 
-### Aghajanyan et al.: Intrinsic Dimensionality
+<Act id="two-thin-matrices" n={4} title="Two thin matrices" skill="thin" recap="LoRA freezes W and learns the update as B times A, where B is d by r and A is r by d. That trains 2 × d × r numbers instead of d × d: 65,536 instead of 16.8 million at d = 4,096 and r = 8, which is 256 times fewer. In the forward pass the input goes down two paths, the frozen W and the thin pair, and the outputs are added.">
 
-In 2021, Aghajanyan, Gupta, and Zettlemoyer published a paper called "Intrinsic Dimensionality Explains the Effectiveness of Language Model Fine-Tuning." Their key finding:
-
-> Pre-trained language models have a very low **intrinsic dimensionality** for downstream tasks.
-
-What does this mean? They projected gradient updates into random low-dimensional subspaces and found that fine-tuning worked almost as well. A RoBERTa model with 355 million parameters could be fine-tuned effectively in a subspace of dimension **200** - that's 0.00006% of the full parameter space.
-
-This makes intuitive sense. Pre-training already teaches the model a rich representation of language. Fine-tuning for a specific task is a small *adjustment* to that representation - moving through a low-dimensional manifold in parameter space, not exploring the full $N$-dimensional landscape.
-
-The weight change $\Delta W = W_{\text{fine-tuned}} - W_{\text{pre-trained}}$ has **low intrinsic rank**. This is the key insight that makes LoRA possible.
-
-## LoRA: Low-Rank Adaptation
-
-### The core idea
-
-LoRA (Hu et al., 2021) makes the low-rank hypothesis explicit and practical. Instead of updating a weight matrix $W \in \mathbb{R}^{d \times d}$ directly, we decompose the update into two smaller matrices:
-
-<div className="math-display">
+Here is the method. Keep $W$ exactly as it is, frozen. Write the update as the product of two thin matrices:
 
 $$W' = W + \Delta W = W + BA$$
 
-</div>
+where $B$ is $d \times r$ (tall and thin), $A$ is $r \times d$ (flat and wide) and the **rank** $r$ is much smaller than $d$. By the layers picture of Act 2, $BA$ is a sum of $r$ layers: each is one column of $B$ times one row of $A$. We train $B$ and $A$ and never touch $W$.
 
-where:
-- $B \in \mathbb{R}^{d \times r}$ (the "up-projection")
-- $A \in \mathbb{R}^{r \times d}$ (the "down-projection")
-- $r \ll d$ is the rank
+Here they are for the 4,096 by 4,096 matrix, drawn to scale. Set the rank to <Scrub name="r" min={1} max={256} initial={8} label="rank r" /> and read the count.
 
-The original weight $W$ stays **frozen** - we never compute gradients for it, never store optimizer states for it. Only $B$ and $A$ are trainable.
+<Figure
+  caption="W, B and A drawn to scale for a 4,096 by 4,096 matrix. Drag the rank r (in the text or here) and watch how thin B and A stay."
+  invite="Drag the rank"
+>
+  <ThinMatrices />
+</Figure>
 
-<div className="not-prose my-12">
-  <LowRankDecomposition />
-</div>
+At rank 8, $B$ has 4,096 × 8 numbers and $A$ has 8 × 4,096: 65,536 in all, against 16,777,216 for the full update. That is 256 times fewer. Now try rank 64.
 
-Drag the rank slider above. At $r = 8$ with $d = 64$, we need $64 \times 8 + 8 \times 64 = 1{,}024$ trainable parameters instead of $64 \times 64 = 4{,}096$. That's a 4x reduction in this toy example. At real model scales ($d = 4096$, $r = 16$), the ratio is **256x**.
+<NumberAnswer
+  id="a4-count"
+  skill="thin"
+  kind="apply"
+  prompt="Same matrix, rank 64. How many numbers are trained in B and A together?"
+  answer={524288}
+  label="Trained numbers"
+  hints={{
+    "262144": "That is B alone, or A alone: 4,096 × 64. Count both of them.",
+    "16777216": "That is the whole 4,096 × 4,096 update. B and A are the two thin pieces. Count the cells of each.",
+    "65536": "That was rank 8. Rank 64 is eight times as thick. How does the count change when r changes?",
+  }}
+  narrower="B is 4,096 by 64 and A is 64 by 4,096. Count the cells of each and add them."
+>
 
-### Parameter savings math
+2 × 4,096 × 64 = 524,288. The count grows in step with r, and it is still 32 times fewer than the full matrix. For a square matrix the saving is $d / 2r$ times.
 
-For a single weight matrix $W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$:
+</NumberAnswer>
 
-| Method | Trainable params |
-|--------|-----------------|
-| Full fine-tuning | $d_{\text{out}} \times d_{\text{in}}$ |
-| LoRA (rank $r$) | $d_{\text{out}} \times r + r \times d_{\text{in}}$ |
-| **Savings** | $\frac{d_{\text{out}} \times d_{\text{in}}}{r(d_{\text{out}} + d_{\text{in}})}$ **times fewer** |
+How does this add up over a whole model? Llama-2-7B has 32 blocks. If we put an adapter of rank 16 on the four 4,096 by 4,096 attention matrices of every block, that is
 
-For a square matrix ($d_{\text{out}} = d_{\text{in}} = d$), the savings simplify to $\frac{d}{2r}$. With $d = 4096$ and $r = 16$:
+$$32 \times 4 \times 2 \times 4096 \times 16 = 16{,}777{,}216$$
 
-<div className="math-display">
+trained numbers, 0.25% of the model's 6.74 billion. It is the number in the opening figure. Why four matrices, and which ones, is Act 6.
 
-$$\text{Savings} = \frac{4096}{2 \times 16} = 128\times$$
+Now what happens when the model runs. Each input $x$ goes down two paths and the results are added:
 
-</div>
+$$h = Wx + \frac{\alpha}{r}\, BAx$$
 
-In a transformer model, LoRA is typically applied to the attention projection matrices (Q, K, V, O). A 7B model like LLaMA-2-7B has 32 transformer layers, each with 4 projection matrices of size $4096 \times 4096$. With rank $r = 16$:
+The factor $\alpha / r$ is a dial for how loud the adapter is, with $\alpha$ a setting we choose. Act 5 explains it.
 
-<div className="math-display">
+<Steps
+  figure={<ForwardPass />}
+  caption="One matrix, one input. Bar length shows how many numbers each vector holds."
+  illustrative="Drawn for rank r = 8. Change r with the slider above and the narrow bar changes with it."
+>
+<Step>
 
-$$\text{LoRA params} = 32 \times 4 \times 2 \times 4096 \times 16 = 16{,}777{,}216 \approx 16.8\text{M}$$
+**The input.** A vector $x$ of 4,096 numbers arrives at the layer.
 
-</div>
+</Step>
+<Step>
 
-That's 16.8 million trainable parameters out of 7 billion total - roughly **0.24%** of the model. And yet this achieves performance competitive with full fine-tuning on many tasks.
+**The frozen path.** The original weight $W$ multiplies it, as it always did. This path never changes during training, and nothing is stored for it but the weights themselves.
 
-### The forward pass
+</Step>
+<Step>
 
-During the forward pass, both paths run in parallel:
+**The first thin matrix.** $A$ is $r \times 4096$, so it squeezes the 4,096 numbers down to just $r$. Everything the adapter will ever say about this input has to pass through this narrow gap. That is the low-rank bet, in one picture.
 
-<div className="math-display">
+</Step>
+<Step>
 
-$$h = Wx + \frac{\alpha}{r} BAx$$
+**The second thin matrix.** $B$ is $4096 \times r$ and stretches those $r$ numbers back out to 4,096, so the result fits on top of the frozen path’s output.
 
-</div>
+</Step>
+<Step>
 
-The input $x$ flows through two paths:
-1. **Frozen path**: $Wx$ - the original pretrained computation
-2. **LoRA path**: $BAx$ - the learned adaptation, scaled by $\alpha/r$
+**Add.** The adapter’s output is scaled by $\alpha / r$ and added to the frozen path’s output. The sum is the layer’s answer $h$. Only $A$ and $B$ received gradients.
 
-The results are summed to produce the output $h$.
+</Step>
+</Steps>
 
-<div className="not-prose my-12">
-  <LoRAForwardPass />
-</div>
+The LoRA paper puts the saving in its own terms: on GPT-3 175B, training memory fell from 1.2 TB to 350 GB, and a checkpoint for one task went from 350 GB to 35 MB, about 10,000 times smaller. That used rank 4 on the query and value matrices.
 
-The scaling factor $\alpha/r$ is important. It controls the magnitude of the LoRA update relative to the original weights. The parameter $\alpha$ is a hyperparameter (typically set to 16 or 32). Dividing by $r$ means that when you increase the rank, each individual component contributes less - the total update magnitude stays approximately constant across different rank choices. This makes $\alpha$ roughly invariant to the choice of $r$.
+<Choice
+  id="a4-cb"
+  role="callback"
+  skill="rank"
+  kind="try"
+  prompt="B has 4,096 rows and 8 columns. A has 8 rows and 4,096 columns. What is the largest rank their product BA can have?"
+  choices={[
+    { label: "4,096, the size of the matrix BA", narrower: "BA is built from layers, each one column of B times one row of A. How many columns does B have?" },
+    { label: "8", correct: true },
+    { label: "16, from 8 plus 8", narrower: "Count the layers: one for each column of B paired with a row of A. Does the number of columns of A come into it?" },
+  ]}
+>
 
-### Initialization
+$BA$ is the sum of 8 layers, one per column of $B$, so its rank is at most 8. However large $d$ is, the update cannot be more complex than the thin middle allows. That limit is the bet written into the shape.
 
-LoRA uses a specific initialization scheme that ensures the model starts exactly where pre-training left off:
+</Choice>
 
-- $A$ is initialized with random Gaussian values (small, like Kaiming init)
-- $B$ is initialized to **all zeros**
+<p className="sb-next">One more decision before training can start: B and A are full of numbers. Which numbers do they start with?</p>
 
-This means $BA = 0$ at the start of training. The model's output is initially identical to the pre-trained model. Training then gradually learns the low-rank update $\Delta W = BA$.
+</Act>
 
-This is crucial for stability. You're not perturbing the pretrained model at initialization - you're starting from exactly the pretrained weights and smoothly moving toward the fine-tuned solution.
+<Act id="starting-from-nothing" n={5} title="Starting from nothing" skill="init" recap="B starts at all zeros and A at random numbers, so B·A is zero and the model begins exactly as pretrained. Starting both at zero would freeze them for ever, because each one’s gradient is proportional to the other. The adapter’s output is scaled by alpha over r, a volume knob.">
+
+Think about what we want at step 0: the model should behave exactly as it did before fine-tuning, because that is a good model. And we want training to be able to move. Try the obvious safe choice first.
+
+<Choice
+  id="a5-zero"
+  kind="predict"
+  skill="init"
+  prompt="Start both B and A at all zeros, so the adapter adds nothing. What happens in training?"
+  choices={[
+    { label: "It trains normally, since zero is the safest place to start", narrower: "The gradient on B depends on A, and the gradient on A depends on B. Use the product rule: what are both gradients when both matrices are zero?" },
+    { label: "It trains, but slowly at first", narrower: "Slowly means some movement. Is there any gradient at all on B or on A at step 0?" },
+    { label: "It never moves: both gradients are zero, so neither matrix ever changes", correct: true },
+  ]}
+>
+
+Try it on the smallest case below: one number $b$ times one number $a$.
+
+</Choice>
+
+The smallest case: one input $x = 1$, one frozen weight $W = 3$, and an adapter that is just two single numbers, $b$ and $a$, adding $b \times a$. The model should output 5. Pick each start and look at the table and the curve.
+
+<Figure
+  width="wide"
+  caption="Three ways to start a one-number adapter, trained with plain gradient steps of size 0.1. The grey lines are the other starts. Switch the start."
+  illustrative="A toy with one weight so the arithmetic fits on the page: the loss is half the squared gap to 5, and the numbers are chosen for the example."
+  invite="Switch the start"
+>
+  <ThreeStarts />
+</Figure>
+
+Here is why. The output is $h = Wx + bax$, so by the product rule the gradient on $b$ is proportional to $a$, and the gradient on $a$ is proportional to $b$. If both are zero, both gradients are zero for ever. If only $b$ is zero, the gradient on $b$ is not zero, so $b$ moves on the first step and then $a$ gets a gradient too.
+
+<Deep label="The same thing for whole matrices" kind="maths">
+
+Write $g = \partial L / \partial h$ for the gradient arriving at the layer’s output. With $h = Wx + s\,BAx$ and $s = \alpha / r$, the chain rule gives
+
+$$\frac{\partial L}{\partial B} = s\, g\, (Ax)^T, \qquad \frac{\partial L}{\partial A} = s\, B^T g\, x^T$$
+
+The gradient on $B$ contains $A$, and the gradient on $A$ contains $B$. Both zero means both gradients are zero. With $B = 0$ and $A$ random, the gradient on $B$ is not zero and the gradient on $A$ is zero only for the first step.
+
+</Deep>
+
+So LoRA starts with $B = 0$ and $A$ random (a small Gaussian).<Note>Hu et al. use a random Gaussian for A and zero for B. Swapping them has the same effect in the toy above, so the choice is a convention.</Note>
+
+Then $BA = 0$, the adapter adds nothing, and the model begins exactly where pre-training left off. Starting both random would be allowed by the gradients, as the first curve shows, but it begins by adding noise to every layer’s output that has nothing to do with your task.
+
+<Choice
+  id="a5-sure"
+  kind="sure"
+  skill="init"
+  claim="Since B times A is zero at the start, LoRA training starts with zero gradient on everything."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "B gets a gradient at once, as A is not zero. Only A’s is zero, and only at step 0", correct: true },
+    { label: "Nothing: a zero update means zero gradient everywhere, so training could never begin", narrower: "Look at the table for the third start. The gradient on b was not zero. What does it depend on?" },
+    { label: "A gets a gradient straight away, and B’s is the one that stays at zero throughout", narrower: "Which of the two is zero at the start? Each one’s gradient is proportional to the other matrix." },
+  ]}
+>
+
+The product is zero, but the gradient is not the product. B’s gradient contains A, which is random and not zero. After one step B is no longer zero, and then A’s gradient is not zero either.
+
+</Choice>
+
+Here is the idea as code. The listing is a complete LoRA layer in PyTorch, with the zero start in it.
+
+<Deep label="A LoRA linear layer in PyTorch (24 lines)">
 
 ```python
 import torch
@@ -232,7 +567,11 @@ class LoRALinear(nn.Module):
         return h
 ```
 
-Let's verify the zero-initialization property:
+</Deep>
+
+Check the zero start. Before you read the output: what do you think each of these two lines prints?
+
+<Deep label="Verify the zero start (7 lines, with output)">
 
 ```python
 layer = LoRALinear(in_features=512, out_features=512, rank=8)
@@ -248,47 +587,104 @@ frozen_out = x @ layer.weight.T
 print(f"Max difference: {(full_out - frozen_out).abs().max().item():.6f}")  # 0.000000
 ```
 
-## Where to Apply LoRA
+Both lines print `0.000000`. Multiplying by an all-zero `lora_B` gives exact zeros, so adding them changes nothing at all. 
 
-### Transformer weight matrices
+</Deep>
 
-A standard transformer layer has several weight matrices. Which ones should get LoRA adapters?
+Now the dial. The adapter’s output is multiplied by $\alpha / r$, where $\alpha$ is a setting you choose. How should it move when you change the rank?
 
-**Attention projections:**
-- $W_Q$ (query projection): $d_{\text{model}} \to d_{\text{model}}$
-- $W_K$ (key projection): $d_{\text{model}} \to d_{\text{model}}$
-- $W_V$ (value projection): $d_{\text{model}} \to d_{\text{model}}$
-- $W_O$ (output projection): $d_{\text{model}} \to d_{\text{model}}$
+<Choice
+  id="a5-alpha"
+  kind="apply"
+  skill="init"
+  prompt="You are comparing ranks. You move from r = 8 to r = 32 and leave alpha at 16. What happens to the scale on the adapter?"
+  choices={[
+    { label: "It stays at 2", narrower: "The scale is alpha divided by r. Alpha stays at 16 and r changes. Does a fraction stay the same when its bottom changes?" },
+    { label: "It rises from 2 to 8", narrower: "Alpha over r: 16 over a bigger number. Does a fraction get bigger when its bottom gets bigger?" },
+    { label: "It falls from 2 to 0.5", correct: true },
+  ]}
+>
 
-**Feed-forward network (FFN):**
-- $W_{\text{up}}$ (up-projection): $d_{\text{model}} \to d_{\text{ff}}$ (typically $d_{\text{ff}} = 4 \times d_{\text{model}}$)
-- $W_{\text{down}}$ (down-projection): $d_{\text{ff}} \to d_{\text{model}}$
-- $W_{\text{gate}}$ (gate projection, in gated FFNs like LLaMA): $d_{\text{model}} \to d_{\text{ff}}$
+16 / 8 = 2, and 16 / 32 = 0.5. Four times the rank with the same alpha turns the adapter down by four. That is why sweeps across ranks usually keep $\alpha / r$ fixed, for example with $\alpha = 2r$.
 
-### What the original paper found
+</Choice>
 
-Hu et al. (2021) experimented with different combinations on GPT-3 175B. Their findings:
+<Figure
+  caption="The scale applied to the adapter at different ranks, for three ways of choosing alpha. Switch the rule."
+  invite="Switch the rule"
+>
+  <ScaleKnob />
+</Figure>
 
-| LoRA applied to | Params | WikiSQL Acc | MultiNLI Acc |
-|----------------|--------|-------------|--------------|
-| $W_Q$ only | 4.7M | 73.4 | 91.7 |
-| $W_K$ only | 4.7M | 73.2 | 91.3 |
-| $W_V$ only | 4.7M | 73.8 | 91.7 |
-| $W_Q, W_V$ | 9.4M | 74.4 | 91.7 |
-| $W_Q, W_K, W_V, W_O$ | 18.9M | 74.6 | 91.8 |
+The idea in the paper is that dividing by $r$ means you do not have to retune the learning rate when you change the rank, and that tuning $\alpha$ is roughly like tuning the learning rate.
 
-Key takeaways:
-1. **$W_Q$ and $W_V$ together** gives most of the benefit. Adding $W_K$ and $W_O$ helps only marginally.
-2. More matrices with lower rank can outperform fewer matrices with higher rank, given the same total parameter budget.
-3. Even a single matrix ($W_Q$ or $W_V$) gets remarkably close to the best result.
+Later work disagrees in part: Kalajdzievski (2023) argues that dividing by $r$ slows learning for high-rank adapters, and that dividing by $\sqrt{r}$ is the stable choice.
 
-### Modern practice
+The common conventions are $\alpha = r$ (scale 1), $\alpha = 2r$ (scale 2, a common default), or a fixed $\alpha$ when you want to sweep the rank without changing the scale. Whichever you pick, keep it the same while you compare ranks, or you are comparing ranks and learning rates at once.
 
-In current practice (2024-2026), most practitioners apply LoRA to **all linear layers** - attention projections plus FFN weights. The HuggingFace PEFT library makes this trivial. Here's why the trend shifted:
+<Deep label="A rank sweep that keeps alpha over r constant">
 
-1. **FFN weights store factual knowledge.** The attention layers learn *how* to route information, but the FFN layers store *what* the model knows. For knowledge-intensive tasks (QA, factual generation), adapting FFN layers is important.
-2. **The cost is still tiny.** Even with LoRA on all matrices, trainable parameters are well under 1% of total.
-3. **Rank can be lower.** With more matrices adapted, each individual rank can be smaller while achieving the same total expressiveness.
+```python
+# Rank sweep with constant effective scaling
+configs = [
+    LoraConfig(r=4,  lora_alpha=8,  ...),  # alpha/r = 2
+    LoraConfig(r=8,  lora_alpha=16, ...),  # alpha/r = 2
+    LoraConfig(r=16, lora_alpha=32, ...),  # alpha/r = 2
+    LoraConfig(r=32, lora_alpha=64, ...),  # alpha/r = 2
+]
+```
+
+</Deep>
+
+<p className="sb-next">We have a complete adapter. Which of the model’s matrices should wear one, and how thin should each be?</p>
+
+</Act>
+
+<Act id="where-and-how-thin" n={6} title="Where, and how thin" skill="where" recap="Given a fixed budget of trainable numbers, the LoRA paper found it better to put thin adapters on more matrices (query and value, or all four attention matrices) than a thick one on a single matrix. Current practice puts adapters on all the linear layers at a rank around 16, which is still under 1% of the model. Rank is a setting you tune up if quality falls short.">
+
+A block of a transformer has several weight matrices. In attention there are four: the query, key and value matrices, which decide where each word looks and what it takes, and an output matrix that mixes the results (see [Attention Is All You Need](/blog/attention-is-all-you-need)). The feed-forward part has three more in Llama: gate, up and down. Hu et al. tested attention only, with a fixed budget.
+
+<Choice
+  id="a6-budget"
+  skill="where"
+  kind="predict"
+  prompt="You have 18 million trainable numbers to spend on GPT-3. Which does better on WikiSQL: all of it on the query matrix at rank 8, or split over the query and value matrices at rank 4 each?"
+  choices={[
+    { label: "All on the query matrix: a thicker adapter on one matrix is more expressive", narrower: "Act 3 showed that rank 1 already works well. If extra rank buys little, what would a second matrix buy that more rank on one matrix cannot?" },
+    { label: "No real difference: the same number of trained numbers should give the same quality", narrower: "WikiSQL noise is about half a point. Look at how far apart the two settings are in the figure after you answer. What would it mean if they were equal?" },
+    { label: "The split over query and value: more matrices at lower rank wins", correct: true },
+  ]}
+>
+
+Query alone scored 70.4. Query and value together scored 73.7, a gap of 3.3 points against noise of half a point.
+
+</Choice>
+
+<Figure
+  width="wide"
+  caption="The same 18 million trainable numbers on different matrices of GPT-3. Rank is chosen so that every row trains the same count. Numbers are from Hu et al. (2021), table 5. Switch the task."
+  invite="Switch the task"
+>
+  <BudgetBars />
+</Figure>
+
+What this says: spread the budget over more matrices at a lower rank. The query matrix or the key matrix alone is weakest on WikiSQL (70.4 and 70.0). Value, output, and especially query plus value (73.7) or all four attention matrices (73.7, and the best on MultiNLI at 91.7) do better. Query and value together get most of the benefit.
+
+For a modern model, count for yourself. Here is Llama-2-7B’s block. Click the matrices and move the rank.
+
+<Figure
+  width="wide"
+  caption="One block of Llama-2-7B with the seven matrices LoRA can wear. Each click adds an adapter. The count is for all 32 blocks."
+  invite="Click the matrices"
+>
+  <BlockPicker />
+</Figure>
+
+Attention alone at rank 16 is the 16.8 million of the opening. Putting adapters on all seven matrices at rank 16 gives 39,976,960 numbers, 0.59% of the model: still well under 1%. Most people now do that, for reasons that are practical more than proven.
+
+A common view is that the feed-forward layers hold much of what the model knows and the attention layers route it, so tasks that need new knowledge gain from adapting both. And, in line with the paper’s table 5, adding matrices lets you lower the rank on each.
+
+<Deep label="LoraConfig for all linear layers">
 
 ```python
 # Modern practice: LoRA on all linear layers
@@ -306,29 +702,11 @@ config = LoraConfig(
 )
 ```
 
-## Rank Selection: How to Choose r
+</Deep>
 
-The rank $r$ is LoRA's most important hyperparameter. Too low and the model can't learn the task. Too high and you waste memory without benefit.
+How thin? The paper’s evidence is that very low ranks work on the tasks it tried. Beyond that the advice is practitioners’ experience, as a rough rule of thumb:
 
-### The surprising effectiveness of low ranks
-
-One of the most striking findings in the LoRA paper is how effective very low ranks are. On GPT-3 175B:
-
-| Rank $r$ | Trainable Params | WikiSQL Acc | MultiNLI Acc |
-|----------|-----------------|-------------|--------------|
-| 1 | 0.3M | 73.2 | 91.2 |
-| 2 | 0.6M | 73.6 | 91.6 |
-| 4 | 1.2M | 73.9 | 91.5 |
-| 8 | 2.4M | 74.0 | 91.7 |
-| 64 | 18.9M | 73.7 | 91.6 |
-
-Rank 4 is essentially as good as rank 64. Rank 1 is within 1% of the best! This strongly supports the low-rank hypothesis: the meaningful fine-tuning update really does live in a very low-dimensional subspace.
-
-Performance even *decreases slightly* at rank 64. This is likely overfitting - with more parameters, the model starts memorizing training examples rather than learning the general pattern. LoRA's rank constraint acts as an implicit regularizer (similar to what we discussed in the [regularization post](/blog/regularization)).
-
-### Practical guidelines
-
-Based on the literature and practitioner experience:
+<div className="lr-tablewrap">
 
 | Rank | Use case |
 |------|----------|
@@ -339,82 +717,147 @@ Based on the literature and practitioner experience:
 | $r = 64$ | When you have abundant data and compute; diminishing returns |
 | $r = 128+$ | Rarely needed; consider full fine-tuning if this seems necessary |
 
-The heuristic: start with $r = 16$. If your task is simple and your data is small, try $r = 4$ or $r = 8$. If performance isn't sufficient, increase rank before trying other interventions.
-
-### The rank-alpha relationship
-
-The scaling factor $\alpha/r$ means that changing rank changes the effective learning rate of the LoRA parameters. Common conventions:
-
-- **$\alpha = r$**: Effective scaling is 1.0. The LoRA update magnitude is independent of rank.
-- **$\alpha = 2r$**: The default in many implementations. Slightly amplifies the LoRA update.
-- **Fixed $\alpha = 16$ or $32$**: Used when the practitioner wants to sweep rank without changing the effective scale.
-
-When sweeping rank, keep $\alpha / r$ constant (or equivalently, adjust the learning rate proportionally). Otherwise, you're confounding rank with learning rate.
-
-```python
-# Rank sweep with constant effective scaling
-configs = [
-    LoraConfig(r=4,  lora_alpha=8,  ...),  # alpha/r = 2
-    LoraConfig(r=8,  lora_alpha=16, ...),  # alpha/r = 2
-    LoraConfig(r=16, lora_alpha=32, ...),  # alpha/r = 2
-    LoraConfig(r=32, lora_alpha=64, ...),  # alpha/r = 2
-]
-```
-
-## QLoRA: Quantization Meets LoRA
-
-LoRA reduces the trainable parameter count and the optimizer memory. But the frozen base model still needs to be loaded into GPU memory. A 65B model in fp16 is 130 GB - far beyond any single GPU.
-
-**QLoRA** (Dettmers et al., 2023) solves this by quantizing the frozen base model to 4 bits while keeping LoRA adapters in fp16/bf16. Three innovations make this work:
-
-### 1. 4-bit NormalFloat (NF4) quantization
-
-Standard 4-bit integer quantization is too crude for neural network weights, which follow an approximately normal (Gaussian) distribution. NF4 is an **information-theoretically optimal** data type for normally-distributed data.
-
-The idea: map the 16 possible 4-bit values to the quantiles of a standard normal distribution. This ensures equal numbers of weights map to each quantization bucket, minimizing information loss.
-
-<div className="math-display">
-
-$$q_i = \Phi^{-1}\left(\frac{i + 0.5}{16}\right), \quad i = 0, 1, \ldots, 15$$
-
 </div>
 
-where $\Phi^{-1}$ is the inverse normal CDF (the quantile function). The quantization levels are:
+Start at 16. If the task is simple and the data small, try 4 or 8. If quality falls short, raise the rank before trying other things.
 
-```
-NF4 levels: [-1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0,
-              0.0796, 0.1609, 0.2461, 0.3379, 0.4407, 0.5626, 0.7230, 1.0]
-```
+<Match
+  id="a6-match"
+  skill="where"
+  prompt="Put each job with the rank the table suggests."
+  targets={[
+    { id: "r4", label: "r = 4", note: "small and simple" },
+    { id: "r16", label: "r = 16", note: "the default" },
+    { id: "r32", label: "r = 32", note: "hard tasks" },
+  ]}
+  items={[
+    { id: "tone", label: "Change the tone of support replies", target: "r4", narrower: "Changing tone or style is among the simplest changes. What does the table list for style transfer?" },
+    { id: "first", label: "A first try on a new dataset, with no idea how hard it is", target: "r16", narrower: "When you do not know, which rank does the table call the safe default?" },
+    { id: "math", label: "Teach multi-step maths and code", target: "r32", narrower: "Reasoning, maths and code are the hard tasks in the table. Which rank is listed for them?" },
+  ]}
+/>
 
-Each weight is normalized by the block's absmax value, mapped to the nearest NF4 level, and stored as a 4-bit index. This achieves much better precision than naive int4 quantization.
+<Choice
+  id="a6-cb"
+  role="callback"
+  skill="thin"
+  kind="apply"
+  prompt="At r = 16 an adapter on one 4,096 by 4,096 matrix has 131,072 trained numbers. You double r to 32. How many now?"
+  choices={[
+    { label: "262,144, twice as many", correct: true },
+    { label: "524,288, four times as many", narrower: "The count is 2 × 4,096 × r. If r doubles and 4,096 stays, what happens to the product?" },
+    { label: "131,072, the same: B and A just get thicker", narrower: "Thicker means more cells. Count the cells of B, which is 4,096 by r." },
+  ]}
+>
 
-### 2. Double quantization
+The count is $2 \times 4096 \times r$, so it grows in a straight line with $r$: double the rank, double the numbers.
 
-Each block of weights (typically 64 values) requires a scaling constant (absmax value) stored in fp32 - that's 32 bits of overhead per 64 weights, or 0.5 bits per parameter.
+</Choice>
 
-Double quantization quantizes these scaling constants *themselves* to 8-bit floats, using a second level of block-wise quantization (blocks of 256 scaling constants). This reduces the overhead from 0.5 bits to ~0.127 bits per parameter. Not a huge savings, but it adds up at scale.
+<p className="sb-next">All of that is tiny. But the frozen model still has to sit in memory: 130 GB at 16 bits for 65 billion numbers. Can we shrink the part we are not even training?</p>
 
-### 3. Paged optimizers
+</Act>
 
-When GPU memory is almost full, occasional spikes (from long sequences or large batches) can cause OOM errors. QLoRA uses NVIDIA's unified memory to automatically page optimizer states to CPU RAM when GPU memory is exhausted, and page them back when needed. This acts as a safety net against OOM crashes.
+<Act id="on-a-4-bit-model" n={7} title="On a 4-bit model" skill="qlora" recap="QLoRA stores the frozen base model in 4 bits (a data type called NF4, with levels placed where weights are, and a second round of quantising the rescaling numbers) and trains the 16-bit adapter on top. Gradients pass through the 4-bit weights to the adapter and never update them. A 65B model needs about 36 GB for weights, adapter and optimiser state instead of 780 GB.">
 
-### Memory comparison
+LoRA removed the gradients and optimiser state for the base model, but not the base model itself. A 65-billion-number model still takes 130 GB in 16 bits. **QLoRA** (Dettmers et al., 2023) squeezes the frozen base to 4 bits a number, and trains a 16-bit LoRA adapter on top.
 
-Let's do the full accounting for a 65B model:
+<Estimate
+  id="a7-total"
+  skill="qlora"
+  prompt="With the 65-billion-number base in 4 bits and an adapter on all seven matrices at rank 16, how much memory do the weights, adapter, gradients and optimiser state take?"
+  min={0}
+  max={200}
+  step={1}
+  initial={100}
+  answer={36}
+  tolerance={12}
+  format="number"
+  valueLabel="Memory in gigabytes"
+  minLabel="0 GB"
+  maxLabel="200 GB"
+  tooHigh="In 16 bits the base weights are 130 GB. Four bits is a quarter of sixteen. What is a quarter of 130, and what small things are added to it?"
+  tooLow="4 bits a number for 65 billion numbers is already about 32 GB before anything else is stored. What else has to be kept?"
+>
 
-| Component | Full FT (fp16) | LoRA (fp16) | QLoRA (NF4+fp16) |
-|-----------|---------------|-------------|-------------------|
-| Base model | 130 GB | 130 GB | **33 GB** (4-bit) |
-| LoRA adapters | - | 0.08 GB | 0.08 GB |
-| Gradients | 130 GB | 0.08 GB | 0.08 GB |
-| Optimizer states | 520 GB | 0.32 GB | 0.32 GB |
-| **Total** | **780 GB** | **130.5 GB** | **33.5 GB** |
+About 36 GB. The figure shows where it goes.
 
-QLoRA fits on a **single 48GB GPU**. Full fine-tuning needs a cluster of 10+ A100-80GB GPUs.
+</Estimate>
 
-And the performance? Dettmers et al. showed that QLoRA matches 16-bit LoRA on essentially every benchmark. The 4-bit quantization of the frozen weights introduces negligible error because the LoRA adapters learn to compensate.
+<Figure
+  width="wide"
+  caption="Memory for the three methods on a 7B and a 65B model. The adapter is rank 16 on all seven matrices of every block. Switch the model size."
+  illustrative="Computed from the shapes of Llama-2-7B and LLaMA-65B: weights, adapter, gradients and optimiser state only. Real runs add activations, which depend on batch size and sequence length."
+  invite="Switch the model size"
+>
+  <MemoryCompare />
+</Figure>
 
-### QLoRA in practice
+The base model is now the whole bill, and the adapter is a rounding error. The QLoRA paper measured the same thing for a 7B model: the 4-bit base took 5,048 MB, the adapter weights 26 MB, and the gradients of the adapter’s inputs 567 MB (18 MB per sequence with gradient checkpointing).
+
+Three ideas make a 4-bit base usable.
+
+<Steps
+  figure={<FourBit />}
+  caption="Inside the 4-bit model."
+  illustrative="The block of eight weights is made up so the arithmetic can be followed. A real block has 64."
+>
+<Step>
+
+**NF4 puts the levels where the weights are.** Four bits give 16 levels. Spacing them evenly wastes them, because trained weights follow roughly a bell curve with most near zero. **4-bit NormalFloat** (NF4) places the 16 levels at the quantiles of a normal distribution, so each holds about the same number of weights. Zero is a level of its own, which matters for padding and zero-valued entries.
+
+</Step>
+<Step>
+
+**Each block is rescaled first.** Weights are quantised in blocks of 64. Divide the block by its largest absolute value so it fits between −1 and 1, find the nearest of the 16 levels, and store its 4-bit number. To use the weight, read the level back and multiply by the block’s largest value again.
+
+</Step>
+<Step>
+
+**Double quantisation.** Each block of 64 needs its rescaling number, stored in 32 bits. That is 32 / 64 = 0.5 extra bits per weight. Quantising those numbers as well, to 8 bits in groups of 256, cuts it to 0.127 bits.
+
+</Step>
+<Step>
+
+**Training on top.** The 4-bit weights are read back to 16 bits one layer at a time for the multiplication. The adapter sits on top in 16 bits. The gradient passes back *through* the layer to reach the adapter. It is never used to change the 4-bit weights.
+
+</Step>
+</Steps>
+
+<Choice
+  id="a7-flaw"
+  kind="flaw"
+  skill="qlora"
+  claim="In QLoRA the gradients flow into the 4-bit weights and update them."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the whole model is trained, it is only stored in fewer bits to save space", narrower: "A training step nudges a weight by a tiny amount. If the weight can only be one of 16 levels, where would the nudged value be stored?" },
+    { label: "Gradients stop at the 4-bit weights, so the adapters never learn", narrower: "Blocks above a given adapter sit between that adapter and the loss. If the gradient stopped at 4-bit weights, could any adapter below the top block learn?" },
+    { label: "Gradients pass through the 4-bit weights and update only the adapter", correct: true },
+  ]}
+>
+
+Backward through a layer means multiplying by its weights, and the 4-bit weights can be read back to do that. Nothing needs to be written back into them. The 4-bit weights are as frozen as the 16-bit ones were in plain LoRA.
+
+</Choice>
+
+The third idea has no picture, because it is about spikes. A long sequence or a large batch can briefly push memory over the edge and crash the run. **Paged optimizers** keep Adam’s state in memory that the GPU and CPU share, and move it out to ordinary CPU memory when the GPU runs out, and back when it is needed. It is a safety net, not a saving.
+
+Does squeezing the base to 4 bits cost quality? The QLoRA paper reports that 4-bit NF4 with double quantisation matched 16-bit LoRA and 16-bit full fine-tuning on the benchmarks it ran. For how quantisation works in general, see the [quantization post](/blog/model-quantization).
+
+<Deep label="NF4 levels, and how they are built" kind="maths">
+
+The 16 levels, in order, are
+
+$$-1,\ -0.6962,\ -0.5251,\ -0.3949,\ -0.2844,\ -0.1848,\ -0.0911,\ 0,\ 0.0796,\ 0.1609,\ 0.2461,\ 0.3379,\ 0.4407,\ 0.5626,\ 0.7230,\ 1$$
+
+They are the quantiles of a standard normal distribution, scaled to fit between −1 and 1, built asymmetrically: 8 levels above zero, 7 below, and an exact 0, so that zero is represented with no error.
+
+A tempting formula is $q_i = \Phi^{-1}\big((i + 0.5)/16\big)$, the middle of each of 16 equal-probability slices. That one has no exact zero (its two levels nearest zero are ±0.042 after scaling) and gives different values, so it is not NF4.
+
+</Deep>
+
+<Deep label="QLoRA in practice (Llama-2-70B)">
 
 ```python
 import torch
@@ -452,93 +895,142 @@ lora_config = LoraConfig(
 
 model = get_peft_model(model, lora_config)
 model.print_trainable_parameters()
-# trainable params: 83,886,080 || all params: 68,977,704,960 || trainable%: 0.1216%
+# trainable params: 207,093,760  (computed from Llama-2-70B's shapes; the
+# "all params" and percentage that PEFT prints for a 4-bit model count the
+# packed 4-bit weights, so they come out smaller than the true model size)
 ```
 
-## Other Parameter-Efficient Methods
+The number 83,886,080 would be rank 16 on only the four attention matrices of a 65B-shaped model, not on the seven matrices in the config above. For the seven matrices of Llama-2-70B (hidden size 8,192, 80 blocks, feed-forward 28,672, key and value width 1,024) the count is 207,093,760.
 
-LoRA isn't the only PEFT method. Let's survey the landscape and see how alternatives compare.
+</Deep>
 
-### Prefix Tuning (Li & Liang, 2021)
+<p className="sb-next">The adapter is trained. At serving time it still costs two extra multiplications in every layer. Can that go too?</p>
 
-**Idea**: prepend learnable "virtual tokens" to the key and value sequences in every attention layer. These prefix vectors are the only trainable parameters.
+</Act>
 
-For a model with $L$ layers and prefix length $p$:
+<Act id="folding-it-back" n={8} title="Folding it back" skill="merge" recap="Because the adapter is a plain matrix added to W, you can compute W plus (alpha over r) times B A once and use that single matrix: same answers, no extra cost, but then you hold a full copy again. Or keep the base once and swap small adapters per task: 34 MB instead of 14 GB. Adapters can also be added, but nothing guarantees the sum does both jobs.">
 
-<div className="math-display">
+During training the model runs two paths and adds them. At serving time you would like one.
 
-$$\text{Trainable params} = 2 \times L \times p \times d_{\text{model}}$$
+<Choice
+  id="a8-one"
+  skill="merge"
+  kind="predict"
+  prompt="For every layer the model computes Wx and also (α/r)·B·A·x, then adds them. Is there a single matrix that gives exactly the same answer?"
+  choices={[
+    { label: "No: two separate multiplications cannot be turned into one", narrower: "Multiplication spreads over addition: (W + M)x = Wx + Mx. What would M have to be here?" },
+    { label: "Yes, but only if the rank is 1", narrower: "B times A is a full 4,096 by 4,096 matrix whatever r is. Does adding it to W care what r was?" },
+    { label: "Yes: add (α/r)·B·A into W once, and use the sum", correct: true },
+  ]}
+>
 
-</div>
+$(W + \tfrac{\alpha}{r} BA)\,x = Wx + \tfrac{\alpha}{r} BAx$. The sum is a matrix the same shape as $W$, so the adapter folds in and the model has exactly the shape it had before.
 
-The factor of 2 is for keys and values. With $L = 32$, $p = 20$, $d = 4096$:
+</Choice>
 
-<div className="math-display">
+Here it is on the tiny 6 by 6 example, with a rank-2 adapter, $\alpha = 4$ and so $\alpha / r = 2$. Click any cell to see how its number is worked out.
 
-$$\text{Params} = 2 \times 32 \times 20 \times 4096 = 5{,}242{,}880 \approx 5.2\text{M}$$
+<Figure
+  width="wide"
+  caption="W (grey, frozen), the scaled adapter (α/r) B A (blue below zero, amber above) and their sum (green) for a 6 by 6 matrix. Click a cell to see the arithmetic for it."
+  illustrative="Made-up whole numbers, chosen so every cell can be worked by hand."
+  invite="Click a cell"
+>
+  <MergeByHand />
+</Figure>
 
-</div>
+<NumberAnswer
+  id="a8-cell"
+  skill="merge"
+  kind="try"
+  prompt="Row 4, column 5. W is 6 there. B’s row 4 is [2, 0] and A’s column 5 is [−1, 1], with α/r = 2. What is the merged number?"
+  answer={2}
+  label="Merged cell"
+  hints={{
+    "-4": "That is the scaled update alone: (2 × −1 + 0 × 1) × 2 = −4. The merged matrix is W plus that update. What is W there?",
+    "-2": "That is B times A before the scale. Multiply by α/r = 2 and then add W’s 6.",
+    "6": "That is W alone. Where is the adapter’s part? Work out B times A for this cell, scale it by 2 and add.",
+  }}
+  narrower="B times A for the cell is 2 × (−1) + 0 × 1. Multiply that by α/r = 2, then add W’s 6."
+>
 
-**Pros**: Elegant formulation; no modification to model weights.
-**Cons**: Reduces effective context length by $p$ tokens; training can be unstable; inference has non-trivial overhead (extra KV entries at every layer).
+2 × (−1) + 0 × 1 = −2, times 2 is −4, plus 6 gives 2. After folding there is one matrix again, and a forward pass does one multiplication, exactly as fast as the original model. (Up to rounding in floating-point arithmetic, the answer is identical.)
 
-### Adapters (Houlsby et al., 2019)
+</NumberAnswer>
 
-**Idea**: insert small bottleneck layers (down-project, nonlinearity, up-project) between existing transformer sub-layers.
+Folding has one cost: you now hold a full copy of the model for that task. The alternative is to keep the base model once, loaded and frozen, and swap in a small adapter per request.
 
-```
-x → LayerNorm → Attention → x + Adapter(Attention_out) → LayerNorm → FFN → x + Adapter(FFN_out)
-```
+<Choice
+  id="a8-swap"
+  skill="merge"
+  kind="apply"
+  prompt="You serve 100 customers from one GPU, each with their own adapter, and any one can call at any time. What do you do?"
+  choices={[
+    { label: "Merge each adapter into its own full copy and load that copy for the request", narrower: "How big is each merged copy, and how long does it take to load one when a customer’s request arrives?" },
+    { label: "Keep one base model loaded and swap in the small adapter for each request", correct: true },
+    { label: "Merge all 100 adapters into the base model once", narrower: "Merging adds every adapter’s update to the same matrix. Would a customer get answers in their own style, or in everyone’s at once?" },
+  ]}
+>
 
-Each adapter has $2 \times d \times r + r$ parameters (two projections plus a bias). With adapters after both attention and FFN in all 32 layers:
+Switching an adapter loads tens of megabytes, not the 14 GB of the whole model. The paper makes the same point: swapping only the LoRA weights lets many customised models share one base that stays in GPU memory.
 
-<div className="math-display">
+</Choice>
 
-$$\text{Params} = 32 \times 2 \times (2 \times 4096 \times 64 + 64) \approx 33.6\text{M}$$
+<Figure
+  caption="One frozen base model on the GPU and one small adapter per task. Switch the task."
+  illustrative="Illustrative task names. The adapter size is computed: rank 16 on the four attention matrices of Llama-2-7B is 16,777,216 numbers, 33.6 MB at 2 bytes each."
+  invite="Switch the task"
+>
+  <AdapterSwitcher />
+</Figure>
 
-</div>
+<Choice
+  id="a8-cb-count"
+  role="callback"
+  skill="thin"
+  kind="apply"
+  prompt="Each adapter above has 16,777,216 numbers stored in 16 bits (2 bytes each). About how much disk do ten of them take together?"
+  choices={[
+    { label: "About 336 MB", correct: true },
+    { label: "About 3.4 GB", narrower: "One adapter is about 34 MB: 16.8 million numbers at 2 bytes each. Multiply by ten. Is that thousands of megabytes?" },
+    { label: "About 140 GB, ten times the base model", narrower: "That is what ten full copies cost. An adapter holds only B and A, 16.8 million numbers. How many bytes is that?" },
+  ]}
+>
 
-**Pros**: Well-studied; works reliably across tasks.
-**Cons**: Adds **sequential computation** to the forward pass (adapters can't be parallelized with the main path). This increases inference latency.
+16,777,216 × 2 bytes is 33.6 MB, and ten is about 336 MB, against 140 GB for ten full copies.
 
-### IA3 (Liu et al., 2022)
+</Choice>
 
-**Idea**: learn **scaling vectors** that rescale the keys, values, and FFN intermediate activations. No new weight matrices - just element-wise multiplication.
+<Choice
+  id="a8-cb-init"
+  role="callback"
+  skill="init"
+  kind="explain"
+  prompt="You train a new adapter and, before any training step, check that the adapted model gives exactly the same outputs as the base model. Which fact about the start makes that true?"
+  choices={[
+    { label: "A is zero, so the product B times A is zero", narrower: "In the LoRA setup it is the other way round. Which of the two thin matrices starts at zero, and which at random numbers?" },
+    { label: "B is zero, so B times A is zero whatever A is", correct: true },
+    { label: "Alpha over r is tiny at the start of training, so the adapter is turned right down", narrower: "Alpha over r is a fixed number, such as 2, from the first step. What in the adapter is zero at step 0?" },
+  ]}
+>
 
-<div className="math-display">
+B starts at zero, so the product is zero whatever A holds, and the adapter adds exactly nothing.
 
-$$K' = l_K \odot K, \quad V' = l_V \odot V, \quad \text{FFN}_\text{out}' = l_\text{ff} \odot \text{FFN}_\text{out}$$
+</Choice>
 
-</div>
+Because an adapter is just an added matrix, you can add two of them. This is called adapter arithmetic, and it is experimental.
 
-where $l_K, l_V \in \mathbb{R}^{d_{\text{model}}}$ and $l_\text{ff} \in \mathbb{R}^{d_{\text{ff}}}$.
+<Figure
+  caption="Two rank-2 adapters on the same 6 by 6 matrix, added with weights. Weights can be negative. Drag them."
+  illustrative="Made-up whole numbers for two tiny adapters."
+  invite="Drag the weights"
+>
+  <AdapterMix />
+</Figure>
 
-**Params per layer**: $2d_{\text{model}} + d_{\text{ff}} = 2(4096) + 16384 = 24{,}576$.
-**Total for 32 layers**: $32 \times 24{,}576 = 786{,}432 \approx 0.8\text{M}$.
+The sum $W + \lambda_1 B_1 A_1 + \lambda_2 B_2 A_2$ is a valid matrix, and PEFT’s `add_weighted_adapter` does it. People use it to blend two skills (weights between 0 and 1), to try to remove one (a negative weight), or to ease from one behaviour to another by raising a weight from 0 to 1. Each adapter was trained on its own, though, so the sum is a guess that two separate updates add up, and it needs checking.
 
-**Pros**: Extremely few parameters; zero inference overhead (scaling can be fused into weights).
-**Cons**: Less expressive than LoRA; struggles on tasks requiring significant adaptation.
-
-### Comparison
-
-| Method | Trainable Params (7B model) | Inference Overhead | Training Stability | Performance |
-|--------|---------------------------|-------------------|--------------------|-------------|
-| Full Fine-Tuning | 7B (100%) | None | Good | Best |
-| LoRA (r=16) | ~17M (0.24%) | **None** (merge) | Good | Near-best |
-| QLoRA (r=16) | ~17M (0.24%) | **None** (merge) | Good | Near-best |
-| Prefix Tuning (p=20) | ~5M (0.07%) | Moderate | Unstable | Good |
-| Adapters (r=64) | ~34M (0.49%) | **Sequential** | Good | Good |
-| IA3 | ~0.8M (0.01%) | None | Good | Moderate |
-
-LoRA's unique advantage: **zero inference overhead**. Because $W + BA$ can be merged into a single matrix at deployment time, there's no extra computation during inference. Adapters add sequential bottleneck layers. Prefix tuning adds extra KV entries. LoRA adds nothing.
-
-This is why LoRA dominates in practice.
-
-## Merging LoRA Weights
-
-### The merge operation
-
-One of LoRA's most elegant properties: at inference time, you can compute $W' = W + BA$ once and replace the original weight. The model is now identical to one that was fully fine-tuned (at the rank-$r$ approximation level), with zero runtime overhead.
+<Deep label="Merging with PEFT, and what to do with the result">
 
 ```python
 # During training: two separate paths
@@ -563,9 +1055,11 @@ model = model.merge_and_unload()
 model.save_pretrained("./merged_model")
 ```
 
-### Multiple LoRA adapters: model switching
+A merged model is a plain model with no adapter. If the base model was loaded in 4 bits, the sum has to be rounded back to 4 bits, which loses a little of what the adapter learned, so the usual practice is to merge into a 16-bit copy of the base.
 
-Because LoRA adapters are small (~50-100 MB for a 7B model), you can train many adapters for different tasks and swap them at runtime:
+</Deep>
+
+<Deep label="Swapping and combining adapters with PEFT">
 
 ```python
 from peft import PeftModel
@@ -589,62 +1083,78 @@ model.add_weighted_adapter(
 )
 ```
 
-This is how companies serve hundreds of specialized models from a single base model in production. The base model stays in GPU memory (expensive), while LoRA adapters are swapped in and out (cheap - just loading a few MB of weights).
+</Deep>
 
-### LoRA adapter arithmetic
+Back to the question we began with. Fine-tuning a 6.74-billion-number model changed what it had to, and what it had to change was simple. You can write a simple change with a quarter of one percent as many numbers. The other 99.75% were not wasted. They were the knowledge the change builds on, and they were already right.
 
-Because LoRA adapters are linear updates ($\Delta W = BA$), they support linear arithmetic:
+<Figure
+  caption="Where we began. Switch to ‘LoRA, folded in’ to see the end: one set of numbers, the same size as the original, with the update inside it."
+  invite="Switch the method"
+>
+  <TrainedShare />
+</Figure>
 
-<div className="math-display">
+<p className="sb-next">One question is left for the curious. If you can add an adapter to W, can you add two adapters to each other?</p>
 
-$$W_{\text{combined}} = W + \lambda_1 B_1 A_1 + \lambda_2 B_2 A_2$$
+</Act>
+
+## Reference: the rest of the toolbox
+
+None of this is needed for the acts above. It is here to look things up. It is not part of your map.
+
+### Other ways to train few numbers
+
+LoRA is one of several parameter-efficient methods. All three below are counted here on the same Llama-2-7B shapes (width 4,096, 32 blocks, feed-forward 11,008).
+
+**Prefix tuning** (Li and Liang, 2021) prepends learnable “virtual tokens” to the keys and values of every attention layer. With a prefix of $p = 20$ rows that is $2 \times 32 \times 20 \times 4096 = 5{,}242{,}880$ numbers. It shortens the room left for real context by $p$ tokens, and training is often reported to be less stable than for other methods.
+
+**Adapters** (Houlsby et al., 2019) insert a small bottleneck (down-project, nonlinearity, up-project) after the attention and feed-forward sublayers. Each costs $2dr + r$ numbers, and with width $r = 64$ and two per block that is $32 \times 2 \times (2 \times 4096 \times 64 + 64) = 33{,}558{,}528$. Unlike LoRA the adapter sits in line with the computation, so it adds sequential steps at inference.
+
+**IA3** (Liu et al., 2022) learns scaling vectors that rescale keys, values and the feed-forward activations, with no new matrices. That is $2 \times 4096 + 11008 = 19{,}200$ numbers per block, 614,400 for all 32. (A feed-forward width of 16,384, four times the model width, would give 786,432, but Llama’s is 11,008.)
+
+<Figure
+  width="wide"
+  caption="Trained numbers for each method on Llama-2-7B shapes, on a log scale: each gridline step is ten times more."
+  illustrative="Counts are computed from the formulas above with the settings named (prefix length 20, adapter width 64). Other settings give other counts."
+>
+  <PeftCounts />
+</Figure>
+
+LoRA’s edge is at serving time: it folds into the weights (Act 8), so it adds no latency. An adapter adds sequential layers and prefix tuning adds extra keys and values to attend over. IA3 can also be folded in, but trains far fewer numbers and is less expressive.
+
+<Deep label="Comparison table" kind="maths">
+
+<div className="lr-tablewrap">
+
+| Method | Trained numbers (7B shapes) | Inference overhead | Notes |
+|--------|-----------------------------|--------------------|-------|
+| Full fine-tuning | 6.74B (100%) | None | Best quality, biggest cost |
+| LoRA, attention, r = 16 | 16.8M (0.25%) | None once merged | Near full quality on many tasks |
+| LoRA, all seven matrices, r = 16 | 40.0M (0.59%) | None once merged | Common modern default |
+| QLoRA | same as LoRA | None once merged into a 16-bit copy | Frozen base in 4 bits |
+| Prefix tuning (p = 20) | 5.2M (0.08%) | Moderate | Can be unstable; uses context |
+| Adapters (width 64) | 33.6M (0.50%) | Sequential layers | Well studied |
+| IA3 | 0.6M (0.01%) | None | Least expressive |
 
 </div>
 
-This enables:
-- **Task interpolation**: blend a code adapter and a math adapter to get a model good at both
-- **Task negation**: subtract an adapter's effect ($\lambda < 0$) to remove a capability
-- **Progressive merging**: gradually increase $\lambda$ from 0 to 1 to smoothly transition between behaviors
+</Deep>
 
-This linearity doesn't hold for full fine-tuning (nonlinear optimization landscape), making LoRA uniquely composable.
+### Variants
 
-## Advanced LoRA Variants
+**DoRA** (Liu et al., 2024) splits the update into magnitude and direction: $W' = m \cdot \frac{W + BA}{\lVert W + BA \rVert_c}$, with a learned magnitude vector $m$ and a column-wise norm. It adds one vector and reports gains over LoRA on its benchmarks.
 
-The success of LoRA has spawned numerous variants. Here are the most important ones:
+**AdaLoRA** (Zhang et al., 2023) does not give every matrix the same rank. It starts with a budget and moves rank to the matrices that its importance scores say matter most. A one-line way to see the idea is $r_i = r_{\text{budget}} \cdot s_i / \sum_j s_j$ for importance scores $s_i$, though the paper’s method is more involved: it prunes singular values.
 
-### DoRA (Weight-Decomposed Low-Rank Adaptation)
+**LoRA+** (Hayou et al., 2024) trains $B$ with a larger learning rate than $A$, $\eta_B = \lambda\, \eta_A$ with $\lambda$ around 16, and reports faster and better training.
 
-DoRA (Liu et al., 2024) decomposes the weight update into **magnitude** and **direction** components:
+**rsLoRA** (Kalajdzievski, 2023) divides by $\sqrt{r}$ instead of $r$ (Act 5).
 
-<div className="math-display">
+### Training with QLoRA, end to end
 
-$$W' = m \cdot \frac{W + BA}{\|W + BA\|_c}$$
+A complete example for instruction tuning Llama-2-7B in 4 bits. Every listing is folded.
 
-</div>
-
-where $m$ is a learnable magnitude vector and $\|\cdot\|_c$ denotes column-wise normalization. This is inspired by weight normalization and consistently outperforms standard LoRA by 1-2% across benchmarks, with minimal additional cost (just one extra vector $m$).
-
-### AdaLoRA (Adaptive LoRA)
-
-Standard LoRA uses the same rank $r$ for every weight matrix. AdaLoRA (Zhang et al., 2023) dynamically allocates rank across layers and matrices based on importance scores:
-
-<div className="math-display">
-
-$$r_i = r_{\text{budget}} \cdot \frac{s_i}{\sum_j s_j}$$
-
-</div>
-
-Layers with higher importance (measured by gradient-based sensitivity) get more rank. Empirically, AdaLoRA concentrates rank in the lower and upper layers (which tend to be more task-specific), while middle layers get lower rank.
-
-### LoRA+ (Different Learning Rates for A and B)
-
-Hayou et al. (2024) showed that using different learning rates for $A$ and $B$ improves convergence. Specifically, setting $\eta_B = \lambda \cdot \eta_A$ with $\lambda \approx 16$ consistently outperforms standard LoRA with a single learning rate. The intuition: $A$ handles the down-projection and benefits from a smaller learning rate for stability, while $B$ handles the up-projection and can learn faster.
-
-## Practical Guide: Training with LoRA
-
-Let's put it all together with a complete training example. We'll fine-tune a language model for instruction following using QLoRA.
-
-### Setup
+<Deep label="Setup: model, 4-bit config, tokenizer">
 
 ```python
 import torch
@@ -682,7 +1192,9 @@ tokenizer.pad_token = tokenizer.eos_token
 model = prepare_model_for_kbit_training(model)
 ```
 
-### Configure LoRA
+</Deep>
+
+<Deep label="Configure LoRA">
 
 ```python
 lora_config = LoraConfig(
@@ -699,10 +1211,16 @@ lora_config = LoraConfig(
 
 model = get_peft_model(model, lora_config)
 model.print_trainable_parameters()
-# Output: trainable params: 13,631,488 || all params: 6,751,809,536 || trainable%: 0.2019%
+# trainable params: 39,976,960 (0.59% of the 6,738,415,616 numbers in the
+# base model). PEFT prints a smaller "all params" figure for a 4-bit model,
+# because it counts packed 4-bit weights.
 ```
 
-### Training loop
+This config counts to 39,976,960 trained numbers on Llama-2-7B (see the block picker in Act 6).
+
+</Deep>
+
+<Deep label="The training loop">
 
 ```python
 # Load instruction-following dataset
@@ -749,22 +1267,22 @@ trainer = SFTTrainer(
 trainer.train()
 ```
 
-### Key hyperparameter notes
+</Deep>
 
-A few details that matter in practice:
+A few settings matter more than they look.
 
-**Learning rate**: LoRA benefits from a higher learning rate than full fine-tuning. Typical values are $2 \times 10^{-4}$ to $3 \times 10^{-4}$, compared to $1 \times 10^{-5}$ to $5 \times 10^{-5}$ for full fine-tuning. The reason: LoRA parameters start at zero (due to $B = 0$ initialization), so they need larger updates to move away from the initialization.
+**Learning rate.** LoRA usually runs a higher rate than full fine-tuning: about $2 \times 10^{-4}$ to $3 \times 10^{-4}$, against $1 \times 10^{-5}$ to $5 \times 10^{-5}$. One reason often given is that $B$ starts at zero and has a long way to go.
 
-**Dropout**: LoRA-specific dropout (`lora_dropout`) is applied *between* $A$ and $B$, i.e., to the intermediate rank-$r$ representation. Values of 0.05-0.1 work well. This is separate from any dropout in the base model.
+**Dropout.** `lora_dropout` is applied to the input of the adapter, before $A$, and is separate from any dropout in the base model. Values of 0.05 to 0.1 are common. It does not act between $A$ and $B$.
 
-**Gradient checkpointing**: Always enable this for QLoRA training. It recomputes activations during backprop instead of storing them, trading ~20% speed for ~60% memory savings on activations.
+**Gradient checkpointing.** Turn it on for QLoRA. It recomputes activations in the backward pass instead of storing them, which is commonly put at about 20% slower for about 60% less activation memory. Treat them as rough rules of thumb.
 
-**Optimizer**: `paged_adamw_8bit` combines the QLoRA paged optimizer (OOM safety net) with 8-bit Adam (further memory savings on optimizer states). The 8-bit quantization of optimizer states has been shown to cause no degradation in practice.
+**Optimizer.** `paged_adamw_8bit` combines the paged optimiser, the safety net from Act 7, with 8-bit Adam, which stores Adam’s state in 8 bits to shrink it further.
 
-### Save and merge
+<Deep label="Save the adapter, merge for deployment">
 
 ```python
-# Save LoRA adapter (small - ~50MB)
+# Save LoRA adapter (small - tens of MB)
 model.save_pretrained("./lora-adapter")
 
 # Later: merge for deployment
@@ -777,75 +1295,165 @@ merged.save_pretrained("./merged-model")
 # This is now a standard model with no LoRA overhead
 ```
 
-## Debugging LoRA Training
+</Deep>
 
-Common issues and how to fix them:
+### When something goes wrong
 
-### Loss doesn't decrease
-- **Check rank**: Try increasing to $r = 32$ or $r = 64$
-- **Check target modules**: Are you applying LoRA to the right layers? Use `model.print_trainable_parameters()` to verify
-- **Check learning rate**: LoRA needs higher LR than full FT (try $2 \times 10^{-4}$)
-- **Check alpha**: If $\alpha/r$ is too small, LoRA updates are suppressed
+<Figure caption="Pick what you see. Each cause comes with how to check it, roughly from cheapest to dearest." invite="Pick a symptom">
+  <SymptomLookup />
+</Figure>
 
-### Loss decreases but eval quality is poor
-- **Overfitting**: Lower rank, increase dropout, or add more data
-- **Data quality**: Garbage in, garbage out. Check training examples
-- **Evaluation mismatch**: Ensure eval format matches training format
+### Which method?
 
-### Out of memory
-- **Enable gradient checkpointing**: `model.gradient_checkpointing_enable()`
-- **Reduce batch size**: Use gradient accumulation to maintain effective batch size
-- **Switch to QLoRA**: 4-bit base model + fp16 LoRA
-- **Reduce sequence length**: Memory scales linearly with sequence length
+<Figure caption="Answer three questions about your situation. The advice is a rough rule of thumb." invite="Answer the three questions">
+  <ChooseMethod />
+</Figure>
 
-### Performance gap with full fine-tuning
-This is rare with proper hyperparameters, but if it happens:
-- **Increase rank**: Try $r = 64$ or $r = 128$
-- **Apply to more layers**: Include FFN weights, not just attention
-- **More epochs**: LoRA sometimes needs more epochs to converge
-- **Try DoRA**: The magnitude-direction decomposition often closes the gap
+### The bigger picture
 
-## When to Use What
+LoRA changed how we think about adapting models. Before it, fine-tuning was all or nothing: update every number, or use prompting tricks. Three things follow from the idea that the update is small.
 
-A decision framework:
+**Reach.** A 65B-class model on a single 48 GB GPU with QLoRA, and a 7B model whose 4-bit weights take about 5 GB. **Many models from one.** One base model with many adapters, swapped at request time. **Composition.** Adapters can be added, subtracted and mixed, with the limits from Act 8.
 
-**Full fine-tuning** when:
-- You have abundant compute (multi-GPU cluster)
-- Your task requires fundamentally different behavior from the base model
-- Maximum performance matters more than efficiency
+A last remark. The success of low-rank adaptation says something about how fine-tuning works: it does not roam the whole space of the model’s numbers, it moves along a few directions. Why, exactly, is still an open research question.
 
-**LoRA** when:
-- Single GPU or limited multi-GPU setup
-- Your task is an adaptation of the base model's capabilities
-- You need multiple task-specific models from one base
-- You want zero inference overhead
+LoRA is matrix factorisation applied to weight updates, and QLoRA is quantisation applied to the frozen weights. Next in the series: [mixture of experts](/blog/mixture-of-experts), how sparse models use only a fraction of their numbers for each token.
 
-**QLoRA** when:
-- Single consumer GPU (24-48 GB)
-- Fine-tuning models larger than your GPU can hold in fp16
-- Development/experimentation (fast iteration)
+## One more, for the curious
 
-**IA3 / Prefix Tuning** when:
-- Extremely limited parameter budget
-- Very simple tasks (classification, style transfer)
-- Few-shot scenarios where even LoRA might overfit
+<Choice
+  id="edge-sum"
+  role="edge"
+  kind="edge"
+  skill="merge"
+  prompt="You train one adapter on task X and another on task Y, each alone. You add the two updates together. Why is the result not the same as one adapter trained on both tasks?"
+  choices={[
+    { label: "Adding two adapters is exactly the same as training on both, since LoRA updates are linear", narrower: "The sum is linear in the updates, yes. But what update would training on both tasks together pick? Did either adapter ever see the other task’s data?" },
+    { label: "The sum has twice the rank, which is too much for the matrix to hold", narrower: "A rank-2r sum is a perfectly good matrix, and r is small next to 4,096. Is the rank really the problem?" },
+    { label: "Each adapter was tuned against the base model alone, so nothing makes their updates cooperate when added", correct: true },
+  ]}
+>
 
-## The Bigger Picture
+Training on both tasks together looks for the single update that does best on both at once. Two separate runs each find the update that is best for one task, with the other task absent. Their sum may overshoot, clash, or do neither job well. Sometimes it works, and the blending in Act 8 relies on that, but it has to be checked, not assumed.
 
-LoRA changed how we think about model adaptation. Before LoRA, fine-tuning was an all-or-nothing affair: you either updated every parameter or used prompting tricks. LoRA showed that the parameter space of fine-tuning is much smaller than the model itself - you can navigate it with a tiny steering wheel.
+</Choice>
 
-The implications extend beyond efficiency:
+## Check yourself
 
-1. **Democratization**: Anyone with a consumer GPU can fine-tune state-of-the-art models. The 65B parameter barrier became a 48GB barrier, and the 7B barrier became a 6GB barrier with QLoRA.
+One question for each act, in mixed order, then one that needs two acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
 
-2. **Multi-tenant serving**: One base model, many LoRA adapters. Companies like Predibase and Modal deploy hundreds of specialized models from a single base, swapping adapters at request time.
+<CheckYourself>
+  <Choice
+    id="f-merge"
+    skill="merge"
+    prompt="You want the fastest possible serving for one task with no extra work per token. What do you do with the adapter?"
+    choices={[
+      { label: "Add (α/r)·B·A into W once and serve the single merged matrix", correct: true },
+      { label: "Keep it separate and run both paths, so the adapter can still be switched off", narrower: "Running both paths is what the model does in training. What does that cost at every layer when serving?" },
+      { label: "Delete A and keep only B, since B holds the update", narrower: "B alone is 4,096 by r. Without A, can it be added to a 4,096 by 4,096 matrix?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-bill"
+    skill="bill"
+    prompt="Fine-tuning a 13-billion-number model the usual way with Adam takes 12 bytes per number. How many GB of memory is that, before activations?"
+    answer={156}
+    label="Memory in GB"
+    hints={{
+      "26": "That is only the weights at 2 bytes each. The total is 12 bytes per number, not 2.",
+      "13": "That is the number of billions. Multiply by the 12 bytes per number.",
+    }}
+    narrower="12 bytes per number, 13 billion numbers. Multiply, with the billions as GB."
+  />
+  <Choice
+    id="f-qlora"
+    skill="qlora"
+    prompt="In QLoRA, which part takes most of the memory?"
+    choices={[
+      { label: "The adapter’s optimiser state", narrower: "The adapter is a tiny fraction of the model. How many numbers does the optimiser keep state for?" },
+      { label: "The frozen base model, stored in 4 bits", correct: true },
+      { label: "The gradients for the 4-bit weights", narrower: "Are any gradients stored for the 4-bit weights, which are frozen?" },
+    ]}
+  />
+  <Choice
+    id="f-rank"
+    skill="rank"
+    prompt="A 6 by 6 grid is the sum of three layers, each one column times one row. What is the largest its rank can be?"
+    choices={[
+      { label: "6, the size of the grid", narrower: "Rank is the fewest layers that build the grid. If three layers build it, can it need more than three?" },
+      { label: "9, three layers of three numbers", narrower: "Rank counts layers, not numbers in them. How many layers build this grid?" },
+      { label: "3", correct: true },
+    ]}
+  />
+  <NumberAnswer
+    id="f-thin"
+    skill="thin"
+    prompt="A feed-forward matrix in Llama-2-7B is 11,008 by 4,096. How many numbers does a rank-16 adapter on it train?"
+    answer={241664}
+    label="Trained numbers"
+    hints={{
+      "45088768": "That is the whole matrix, 11,008 × 4,096. The adapter has B and A, the two thin pieces.",
+      "176128": "That is only B: 11,008 × 16. Add A, which is 16 × 4,096.",
+      "65536": "That is the count for a square 4,096 matrix at rank 8. Here the matrix is 11,008 by 4,096 and the rank is 16.",
+    }}
+    narrower="B is 11,008 by 16 and A is 16 by 4,096. Count the cells of each and add."
+  />
+  <Choice
+    id="f-bet"
+    skill="bet"
+    prompt="Which result best supports the idea that the update ΔW is low rank?"
+    choices={[
+      { label: "Rank 1 scored within a fraction of a point of rank 64 on GPT-3 (two matrices adapted)", correct: true },
+      { label: "Full fine-tuning uses far more memory than LoRA does, on every model size", narrower: "That is true, but it is about cost. What would you measure to see whether a thin update loses anything?" },
+      { label: "LoRA trains 0.25% of the numbers, so the update that results must be small", narrower: "Training fewer numbers is the method, not the evidence. What shows that the method loses nothing?" },
+    ]}
+  />
+  <Choice
+    id="f-init"
+    skill="init"
+    prompt="Why is A random and not also zero?"
+    choices={[
+      { label: "So that B gets a non-zero gradient on the first step and can start to move", correct: true },
+      { label: "So that the adapter adds a little noise that acts as regularisation", narrower: "At the start the adapter should add nothing at all. What is B at step 0?" },
+      { label: "Random numbers make the rank higher", narrower: "The rank is limited by r, whatever numbers A holds. What does B’s gradient depend on?" },
+    ]}
+  />
+  <Choice
+    id="f-where"
+    skill="where"
+    prompt="Same budget of trained numbers. Which is the better use, going by the paper’s results?"
+    choices={[
+      { label: "A lower rank spread over more matrices", correct: true },
+      { label: "A high rank on a single matrix, to give it the most room", narrower: "Table 5: query alone at rank 8 scored 70.4 on WikiSQL. What did query plus value at rank 4 score?" },
+      { label: "It makes no difference, as the number of trained numbers is the same", narrower: "The gap in table 5 between those two choices was about 3 points against noise of half a point." },
+    ]}
+  />
+  <Choice
+    id="f-broken"
+    skills={["init", "where"]}
+    multi
+    prompt="A run’s loss does not move at all from step 0. Its config: B and A both initialised to zero, r = 8, alpha = 16, adapters on the query and value matrices. Which two statements are right?"
+    choices={[
+      { label: "Both matrices starting at zero is the cause", correct: true },
+      { label: "r = 8 with alpha = 16 and adapters on query and value are all reasonable settings", correct: true },
+      { label: "Adapting only query and value is too few matrices to learn anything", narrower: "In the paper, query and value together were among the best choices. Would too few matrices leave the loss completely flat?" },
+      { label: "Alpha must equal r, or the scale is wrong", narrower: "Alpha over r is 2 here, a common default. Would a scale of 2 make the loss completely flat?" },
+    ]}
+  >
 
-3. **Composition**: LoRA adapters can be added, subtracted, and interpolated. This opens up model merging, task arithmetic, and continual learning without catastrophic forgetting.
+With both matrices at zero, each one’s gradient is proportional to the other, so both are zero at every step and the loss stays exactly flat (Act 5). The other settings are ordinary: α/r = 2 is a common scale, and query plus value is one of the best choices in the paper’s table (Act 6).
 
-4. **Scientific insight**: The success of low-rank adaptation tells us something deep about the geometry of neural network loss landscapes. Fine-tuning doesn't explore the full parameter space - it follows low-dimensional trajectories. Understanding *why* this works is an active area of research.
-
-The trajectory from full fine-tuning to LoRA to QLoRA mirrors a broader pattern in deep learning: the most impactful ideas are often the simplest. LoRA is just matrix factorization applied to weight updates. QLoRA is just quantization applied to the frozen weights. The genius is in recognizing *where* simplicity suffices.
-
----
-
-*Next in the series: we'll explore mixture of experts (MoE) - how sparse models like Mixtral use conditional computation to scale to hundreds of billions of parameters while only activating a fraction at inference time.*
+  </Choice>
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="merge"
+    prompt="A colleague asks why a trained LoRA adapter can be folded into the model and cost nothing at serving time. Which explanation would you give?"
+    choices={[
+      { label: "The adapter is stored in only 4 bits, so it is far too small to slow anything down.", narrower: "Does the size of the stored adapter change how many multiplications each layer does? What does the model do with B and A at every layer?" },
+      { label: "The adapter’s output is added to W’s output, so (α/r)·B·A can be added into W once: one matrix, original shape.", correct: true },
+      { label: "Folding removes the low-rank limit, so the model then runs faster than the original one.", narrower: "The folded matrix is the same shape as W and does the same number of multiplications as W. Is it faster than the original model, or the same?" },
+    ]}
+  />
+</CheckYourself>

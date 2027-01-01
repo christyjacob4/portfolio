@@ -1,77 +1,364 @@
 ---
 title: "KV Caching - Making Transformers Actually Fast"
 publishedAt: "2026-03-26"
-summary: "Why naive transformer inference is O(N²), how KV caching fixes it, and what happens when the cache itself becomes the bottleneck."
+summary: "A model writing its 1,000th word does not need to read the first 999 again, and mostly does not have to. Work out what is safe to remember, watch a cache fill word by word, and find out what remembering costs when many people use the model at once."
 image: "/blog/kv-caching/cover.jpg"
 published: true
+layout: story
 ---
 
-Generating a single 1,000-token response with a naive transformer requires roughly 500,000 matrix multiplications that produce output you immediately throw away. That number is not a rounding error - it is the actual cost of recomputing the same vectors over and over, for tokens that have not changed, because nobody told the model it was allowed to remember them.
+<p className="sb-lede">A model is about to write the 1,000th word of a story.</p>
 
-Parallel processing is only possible during **training**, when you already have the entire document. During **inference**, the model generates one token at a time - it cannot know token 600 until it has committed to tokens 1 through 599. This is called **autoregressive generation**, and it creates a mismatch between how transformers are designed and how they are deployed.
+How many tokens does it have to process to write that one word? A **token** is the unit a model reads: a word, or a piece of one. Most people say one. The word before it was one token, and the one before that.
 
-## The Autoregressive Loop
+A plain Transformer does something else. To write the 1,000th token it processes all 999 before it, again. It did the same for the 999th token, with 998. Here is the same thing in miniature: the model has read *The cat sat* and writes three words.
 
-Start with a concrete example. The model receives "The cat sat" and must continue.
+<Figure
+  caption="A plain Transformer writing *on*, *the*, *mat* after *The cat sat*. Each row is one pass through the model. Dashed words were already processed in an earlier pass, and are processed again."
+>
+  <ThreePasses />
+</Figure>
 
-**Step 1:** Feed `["The", "cat", "sat"]` into the model. Attention is computed for all 3 tokens. Output: "on".
+Twelve token passes to write three words, and seven of them were repeats. Scale that to a long answer and the repeats are almost all of it.
 
-**Step 2:** Feed `["The", "cat", "sat", "on"]` - all 4 tokens. Attention is recomputed for every token. Output: "the".
+This post is the story of what is safe to remember, how a model remembers it, and what the remembering costs. It builds on [the Attention post](/blog/attention-is-all-you-need): queries, keys and values, and the causal mask.
 
-**Step 3:** Feed `["The", "cat", "sat", "on", "the"]` - all 5. Every token again. Output: "mat".
+So here is the question: **what exactly can a model keep from one step to the next, and what does keeping it cost?**
 
-At step 2, the model recalculates the Q, K, V projections for "The", "cat", and "sat" from scratch. Nothing about those tokens has changed - their embeddings are identical to step 1. At step 3, all of them get recomputed again. Token 1 will be recomputed a total of $N$ times across an $N$-token generation.
+<Diagnostic>
+  <Choice
+    id="d1-mask"
+    skill="unchanged"
+    prompt="A decoder is writing token 5. Which tokens may token 3 attend to?"
+    choices={[
+      { label: "Tokens 1 to 3", correct: true },
+      { label: "Tokens 1 to 5", narrower: "Token 3 sits at position 3. Does the causal mask let a token look at tokens that come after it?" },
+      { label: "All of them", narrower: "That is what an encoder does. Which design needs a mask so that it cannot see the words it has not written yet?" },
+    ]}
+  />
+  <Choice
+    id="d2-count"
+    skill="passes"
+    folds={["reading-the-whole-page"]}
+    prompt="With no cache, a model gets a 3-token prompt and writes 4 more tokens. How many tokens does it process in all, counting every pass?"
+    choices={[
+      { label: "7 tokens", narrower: "That counts each token once. Without a cache, does the model go through the earlier tokens again on every pass?" },
+      { label: "18 tokens", correct: true },
+      { label: "4 tokens", narrower: "That is only the new tokens. How many tokens go into the first pass alone?" },
+    ]}
+  />
+  <Choice
+    id="d3-layers"
+    skill="unchanged"
+    folds={["what-cannot-change"]}
+    prompt="Token 6 has just been written. Does the key vector of token 3 change, in layer 1 and in layer 10?"
+    choices={[
+      { label: "Yes in both layers", narrower: "Token 3 can only look at tokens 1 to 3. Is token 6 among them?" },
+      { label: "No in layer 1, yes in layer 10", narrower: "Layer 10 is built from layer 9, and layer 9 from layer 8. Which tokens could any of those layers have used at position 3?" },
+      { label: "No in both layers", correct: true },
+    ]}
+  />
+  <Choice
+    id="d4-double"
+    skill="size"
+    folds={["the-bill"]}
+    prompt="Double the length of a chat. What happens to the size of its cache?"
+    choices={[
+      { label: "It doubles", correct: true },
+      { label: "It quadruples", narrower: "The cache keeps one key and one value per token. If there are twice as many tokens, how many are there to keep?" },
+      { label: "It stays the same", narrower: "Does the cache hold anything for a token it has not seen? What does a new token add?" },
+    ]}
+  />
+</Diagnostic>
 
-<div className="not-prose my-8">
-  <AutoregressiveLoop />
-</div>
+<Act id="reading-the-whole-page" n={1} title="Reading the whole page to write one word" skill="passes" recap="Without a cache, every new token sends all the tokens so far through the model again. Writing N tokens costs 1 + 2 + ... + N = N(N+1)/2 token passes (500,500 for 1,000 tokens), and only N of them are new.">
 
-The total work sums to $1 + 2 + 3 + \ldots + N = \frac{N(N+1)}{2}$, which is $O(N^2)$. Double the generation length, quadruple the compute. This is why, without caching, LLM inference at 4K+ contexts was essentially unusable.
+A language model writes **one token at a time**. It cannot know token 600 until it has committed to tokens 1 to 599, so the writing cannot be split across tokens. This is called **autoregressive generation**.
 
-## Keys and Values Do Not Change
+Training does not have this problem, because the whole answer is already known and every position can be handled at once. That was the point of the mask in [the Attention post](/blog/attention-is-all-you-need).
 
-To see why caching is possible, look at the attention formula:
+Writing is different, and a plain Transformer handles it simply. To produce each new token it takes all the tokens so far and runs them through the whole model again. That takes one pass for the first token, with 1 token in it, and a second pass with 2, then 3, and so on.
 
-<div className="math-display">
+<NumberAnswer
+  id="a1-total"
+  skill="passes"
+  kind="predict"
+  prompt="A model writes 1,000 tokens, starting from a single start token. Pass 1 has 1 token in it, pass 2 has 2, and so on up to pass 1,000. Roughly how many token passes is that in all?"
+  answer={500500}
+  tolerance={1000}
+  label="Token passes"
+  hints={{
+    "1000": "That is how many tokens get written. Count the tokens that go through the model, and remember pass 1,000 has 1,000 in it by itself.",
+    "1000000": "That would be 1,000 passes with 1,000 tokens in each. The early passes are much shorter: pass 1 has one token. What is the average length of a pass?",
+    "100000": "Pass 1,000 alone has 1,000 tokens. Add up 1 + 2 + 3 + … and think about the average pass, halfway through, being about 500 tokens long.",
+  }}
+  narrower="Pass t has t tokens in it. Add 1 + 2 + 3 + … + 1,000. The average pass is about 500 tokens long, and there are 1,000 passes."
+>
 
-$$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V$$
+500,500. The formula is the one for adding the numbers from 1 to N: N × (N + 1) / 2. With N = 1,000 that is 1,000 × 1,001 / 2.
 
-</div>
+</NumberAnswer>
 
-During generation, the only thing the model needs to produce is the attention output for the **newest token**. What does that token depend on?
+A **token pass** is one token going through the whole model once. Here is where the 500,500 comes from.
 
-- **Its own Query** ($Q$): computed fresh because it is a new token.
-- **All Keys** ($K$): the newest token compares its query against the keys of every previous token. But $K_i = W_K x_i$ depends only on $x_i$, which is fixed once token $i$ has been generated.
-- **All Values** ($V$): same argument. $V_i = W_V x_i$ does not change after token $i$ exists.
+<Steps
+  figure={<WorkTriangle />}
+  caption="Token passes needed to write a text without a cache. Each pass handles every token so far."
+>
+<Step>
 
-The word "cat" produces the same K and V vector whether we are at step 3 or step 900. Every step, we recompute them from scratch and use them once. The fix is obvious in retrospect: compute them once, store the result, and look it up. This is the **KV Cache**.
+Start small: 8 tokens. Pass 1 has one token. Pass 2 has two, and so on, so each pass is one block longer than the one before. Only the last block in every row is new. That is 36 blocks to write 8 tokens, and only 8 of them are new.
 
-## How KV Caching Works
+</Step>
+<Step>
 
-### Prefill phase
+Stretch it to 1,000 tokens and the rows become a triangle. The area is the work: **500,500 token passes**. Double the length and the triangle has twice the width and twice the height, so four times the area.
 
-When the user sends a prompt, the model processes all prompt tokens in parallel - just like training. This **prefill** step computes Q, K, V for every prompt token simultaneously and populates the initial cache. The quadratic cost of attention still applies here, but it happens only once and scales with prompt length, not generation length.
+</Step>
+<Step>
 
-### Decode phase
+Now colour only what was *new* in each pass: the single token written last. It is the thin edge of the triangle, 1,000 token passes. The other **499,500** are tokens the model had already seen, processed again. That is 99.8% of the work.
 
-For each new token generated:
+</Step>
+<Step>
 
-1. Compute only $q_t = W_Q x_t$ - the query for the new token (a single vector, not a matrix)
-2. Compute $k_t = W_K x_t$ and $v_t = W_V x_t$ - the key and value for the new token
-3. **Append** $k_t$ and $v_t$ to the cached $K_{1:t-1}$ and $V_{1:t-1}$
-4. Compute attention: $\text{softmax}\left(\frac{q_t \cdot K_{1:t}^T}{\sqrt{d_k}}\right) V_{1:t}$
+Imagine the model could skip the repeats. The triangle disappears and only the line of new tokens is left: 1,000 token passes for 1,000 tokens. That is the saving this post is about.
 
-The Q matrix has shrunk from $(t \times d)$ to $(1 \times d)$. We eliminated re-projection of all past tokens. Per-step projection cost drops from $O(t \cdot d)$ to $O(d)$, and the total cost across all steps from $O(N^2 \cdot d)$ to $O(N \cdot d)$.
+</Step>
+</Steps>
 
-Step through the visualization below to see it in action:
+<Deep label="Why 1 + 2 + … + N = N(N+1)/2" kind="maths">
 
-<div className="not-prose my-8">
-  <KVCacheVisualizer />
-</div>
+Write the sum twice, once forwards and once backwards, and add them up pair by pair:
 
-### Implementation
+$$
+\begin{aligned}
+1 + 2 + \cdots + N \\
+N + (N-1) + \cdots + 1
+\end{aligned}
+$$
 
-The naive approach recomputes everything:
+Every pair adds up to N + 1 and there are N pairs, so twice the sum is N(N + 1). The sum is N(N + 1) / 2, which grows like N². That is why doubling the length quadruples the work.
+
+</Deep>
+
+<Choice
+  id="a1-sure"
+  kind="sure"
+  skill="passes"
+  claim="Write twice as many tokens and a plain Transformer does about twice the work."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing. Twice the tokens means twice the passes, so twice the work", narrower: "Twice as many passes, yes. But is each pass the same length? What happens to the length of the *last* pass when the text is twice as long?" },
+    { label: "Nothing changes, because the early tokens are already stored", narrower: "A plain Transformer does not store anything between passes yet. What does it do with the early tokens each time?" },
+    { label: "Twice as many passes, and each one is twice as long, so about four times the work", correct: true },
+  ]}
+>
+
+For 1,000 tokens the total is 500,500. For 2,000 it is 2,001,000. The work grows with the *square* of the length, which is why long answers got so slow so quickly.
+
+</Choice>
+
+<p className="sb-next">Almost all of those 499,500 repeated token passes were done before. Did a single one of them come out different the second time?</p>
+
+</Act>
+
+<Act id="what-cannot-change" n={2} title="What cannot change" skill="unchanged" recap="A token’s query, key, value and attention output depend only on that token and the tokens before it, in every layer. Because of the causal mask, a new token cannot change anything that came before it. Keys and values are read by every later step, so they are worth keeping. A query is read once, in its own step, so it is not.">
+
+Here is one attention head with numbers small enough to follow, on the running sentence. Each token has a **query** (what it asks), a **key** (what it offers) and a **value** (what it hands over), as in [the Attention post](/blog/attention-is-all-you-need), and an **attention output**: the values mixed by the weights.
+
+Below are two moments side by side. On the left the model has just processed *The cat sat*. On the right it has been given *on* as well.
+
+Compare the two tables number by number. Which cells on the right are new, or different from the left?
+
+<Pick
+  id="a2-diff"
+  skill="unchanged"
+  kind="predict"
+  multi
+  prompt="Click every cell in the right-hand table that is new or has a different value from the same cell on the left."
+  figure={<ChangedCells />}
+  answer={["3-0", "3-1", "3-2", "3-3"]}
+  answerText={<>the four cells of the <em>on</em> row. Everything for <em>The</em>, <em>cat</em> and <em>sat</em> is exactly what it was.</>}
+  narrowers={{
+    "0-3": "*The* can only look at itself. Could the new word change what it attends to?",
+    "1-3": "The output of *cat* mixes values from *The* and *cat*. Is *on* one of the words *cat* is allowed to look at?",
+    "2-3": "*sat* looks at *The*, *cat* and *sat*. Was *on* among the words it was allowed to look at?",
+  }}
+  narrower="Compare each old row with the same row on the left. The numbers are copied from the same calculation. Which row has no twin on the left?"
+  hint="Click cells, then Check."
+>
+
+Only the new row. Every number for *The*, *cat* and *sat* is the same as before, including the attention outputs. Re-computing them gives the same numbers every time.
+
+</Pick>
+
+<Choice
+  id="a2-why"
+  kind="explain"
+  skill="unchanged"
+  prompt="The attention output of *sat* did not change, even though there is now one more word in the text. Why not?"
+  choices={[
+    { label: "The output is copied from the last step instead of being recomputed", narrower: "Nothing is stored between steps yet in this story. Work out the softmax for *sat*: which scores go into it?" },
+    { label: "The new word’s weight is too small to make a difference", narrower: "Is the new word’s weight small, or is it not in the sum at all? What does the mask do to its score?" },
+    { label: "The causal mask hides *on* from *sat*, so *sat* never sees it", correct: true },
+  ]}
+>
+
+The causal mask from [the Attention post](/blog/attention-is-all-you-need). A token may only attend to itself and the tokens before it, so a token that arrives later is outside its softmax entirely. Nothing about *sat*’s weights, or its output, can depend on it.
+
+</Choice>
+
+That was one layer. A real model stacks dozens, and the second layer reads the *outputs* of the first, not the words. So here is a worry: could the new word sneak into the upper layers through the old words?
+
+<Figure
+  width="wide"
+  caption="Six tokens through four layers (a real model has 32 or more). Choose any square to see what it is built from, and slide the number of tokens written so far."
+  invite="Choose a square"
+>
+  <DependencyCone />
+</Figure>
+
+<Choice
+  id="a2-layer"
+  kind="explain"
+  skill="unchanged"
+  prompt="Layer 10’s key for token 3 is built from layer 9’s output. Why can token 6 never have leaked into it?"
+  choices={[
+    { label: "Layer 9 at token 3 was itself built only from tokens 1 to 3, and so on down", correct: true },
+    { label: "Each layer has its own mask, and layer 9 might have mixed token 6 in before layer 10 saw it", narrower: "Every layer uses the same causal mask. Could layer 9, at position 3, have looked at token 6?" },
+    { label: "Every layer starts again from the raw embedding of the token, not from the layer below", narrower: "Layer 10’s input is the output of layer 9, not the raw embedding. So what matters is what layer 9 used at position 3." },
+  ]}
+>
+
+Each layer only lets position 3 look at positions 1 to 3, so the whole stack is a staircase that only reaches to the left. Nothing to the right of a token can enter it at any layer.
+
+</Choice>
+
+So at every layer, everything already computed for earlier tokens is final. Now, which of it will a later step actually *read*? Each token produces a query, a key and a value. Follow one word through the later steps.
+
+<Figure
+  caption="Each row is the word being written. A coloured cell means that row reads that word’s query, key or value. Pick a word and count how often its vectors are read."
+  invite="Choose a word"
+>
+  <WhoReadsWhat />
+</Figure>
+
+A word’s own query is read in its own row and never again: nobody else asks with it. Its key and value are read in its own row and in every later row, because every later word scores against all earlier keys and mixes all earlier values.
+
+<Choice
+  id="a2-flaw"
+  kind="flaw"
+  skill="unchanged"
+  claim="Keys and values do not change, so cache them. Queries do not change either, so cache them too."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "A query is only used in its own step, so no later step would ever read it", correct: true },
+    { label: "Queries change at every step, so a stored one would soon be out of date", narrower: "Does a token’s query change once it has been computed? Use the same reasoning as for keys and values." },
+    { label: "Queries are too big to store, and would double the size of the cache", narrower: "A query has the same size as a key. If size were the problem, would caching keys be allowed? Ask who would read a stored query later." },
+  ]}
+>
+
+The claim is right that queries do not change. It is wrong that caching them would help: saving a value only helps if something reads it again. The cache keeps keys and values because every later step needs them.
+
+</Choice>
+
+<p className="sb-next">So the keys and values of every earlier token are final and will be read again and again. What happens if we simply keep them?</p>
+
+</Act>
+
+<Act id="keep-the-keys-and-values" n={3} title="Keep the keys and values" skill="cache" recap="The cache stores one key and one value per token, per layer. First the whole prompt goes in at once (prefill) and fills the cache. Then each step (decode) takes one new token: compute its query, key and value, add the key and value to the cache, and score the one query against every cached key. Token passes drop from N(N+1)/2 to N.">
+
+With that, a new token's step has three small jobs: compute its own query, key and value, store the key and value, and score its query against every key already stored.
+
+<Choice
+  id="a3-compare"
+  kind="predict"
+  skill="cache"
+  prompt="With the cache, how does the work to write token 1,000 compare with token 10?"
+  choices={[
+    { label: "About 100 times more work, because the text is 100 times longer", narrower: "How many tokens go through the model on each step when the earlier ones are kept? Count only the work that is not already stored." },
+    { label: "Less work, because by then so much is already stored", narrower: "A step still has to compute a query, a key and a value for its token, and score it against every stored key. Does a longer cache make that shorter?" },
+    { label: "The same amount to process, but it reads 1,000 stored keys, not 10", correct: true },
+  ]}
+>
+
+One token still goes through the whole model, whatever the length. The only thing that grows is the row of scores: one per stored key. Reading a longer row is far cheaper than processing 1,000 tokens.
+
+</Choice>
+
+Here are the same three passes as at the start, with a cache.
+
+<Figure caption="The same sentence with a cache. After the first pass, each pass processes one token and reads the rest from memory.">
+  <ThreePasses cache />
+</Figure>
+
+Now watch the cache itself, with the real numbers of the toy head.
+
+<Steps
+  figure={<DecodeStep />}
+  caption="The cache while the model writes *on*, *the*, *mat*. Each cached row is one key and one value; the bars are the attention weights of the newest word."
+  illustrative="Illustrative: a toy head with made-up numbers (head size 2), the same as the tables in Act 2. The weights are computed from them."
+>
+<Step>
+
+**Prefill.** When a prompt arrives, the model processes all of it in parallel, like training. Three queries, keys and values are computed together and the three keys and values are stored. The cost is quadratic in the prompt length, but it is paid once. The model also writes its first word here: *on*.
+
+</Step>
+<Step>
+
+**Decode, step 1.** Only the new word *on* goes in. Its three small multiplications give one query, one key and one value. The key and value are **added** to the cache (a fourth row). The one query is scored against all four keys, and softmax turns the scores into the four weights shown. The output of the weighted values gives the next word, *the*.
+
+</Step>
+<Step>
+
+**Decode, step 2.** Only *the* goes in. The cache grows to five rows. The three older rows were not touched, only **read**. The row of weights is one entry longer.
+
+</Step>
+<Step>
+
+**Decode, step 3.** Same again: one token computed, five rows read, one row added. Each step costs one token of projections, plus one score per stored key.
+
+</Step>
+</Steps>
+
+Here is the cost side by side. Drag the token number.
+
+<Figure
+  caption="For the t-th token: how many tokens go through the whole model, and how many keys the attention reads, with and without the cache. Drag the token number here or in the text."
+  invite="Drag the token number"
+>
+  <StepCost />
+</Figure>
+
+Writing token <Scrub name="t" min={10} max={1000} initial={10} step={10} label="token number" /> without a cache means running that many tokens through every layer. With the cache it is one. The keys read are the same either way, but with the cache they are read from memory, not recomputed.
+
+The saving is real but narrower than people say. The cache removes the *projections and everything after them* for old tokens.
+
+It does not remove the attention row itself: the new query is still scored against every key, so the scores for 1,000 tokens still add up to 500,500 reads. Those are cheap reads, in place of 500,500 trips through the whole model.
+
+This split is why two speeds are quoted for a model. **Prefill** is the work on the prompt, and what you wait for before the first word appears (the *time to first token*). **Decode** is the work for each word after that, which sets how fast the answer streams (*tokens per second*).
+
+<Choice
+  id="a3-cb"
+  role="callback"
+  skill="passes"
+  kind="apply"
+  prompt="With the cache, how many token passes does it take to write 1,000 tokens from a start token?"
+  choices={[
+    { label: "1,000", correct: true },
+    { label: "500,500", narrower: "That is the number without a cache. With one, how many tokens go through the model when the model writes one new token?" },
+    { label: "About 1,000,000", narrower: "That would be 1,000 passes of 1,000 tokens each, which is worse than no cache. How many tokens does each pass process when the earlier ones are kept?" },
+  ]}
+>
+
+One token per pass, 1,000 passes: **1,000**, against 500,500 without the cache.
+
+</Choice>
+
+In code, the only difference is that the attention function takes the stored keys and values and returns the grown ones. First the plain version, which recomputes everything, then the cached one.
+
+<Deep label="Attention without a cache (9 lines)">
 
 ```python
 def naive_attention(x, W_q, W_k, W_v):
@@ -85,7 +372,9 @@ def naive_attention(x, W_q, W_k, W_v):
     return weights @ V
 ```
 
-With KV caching, we only process the new token:
+</Deep>
+
+<Deep label="Attention with a KV cache (16 lines)">
 
 ```python
 def cached_attention(x_new, past_kv, W_q, W_k, W_v):
@@ -106,7 +395,9 @@ def cached_attention(x_new, past_kv, W_q, W_k, W_v):
     return weights @ V, (K, V)
 ```
 
-The generation loop becomes:
+</Deep>
+
+<Deep label="The generation loop: prefill, then decode (16 lines)">
 
 ```python
 def generate(model, prompt_ids, max_new_tokens):
@@ -126,60 +417,349 @@ def generate(model, prompt_ids, max_new_tokens):
     return generated
 ```
 
-Notice what `kv_cache` is: a list of `(K, V)` tensor pairs, one per transformer layer. Every layer maintains its own cache because every layer has its own K/V projections. The cache grows by one row per layer per generated token.
+</Deep>
 
-## The Memory Wall
+Notice what `kv_cache` is: a list of `(K, V)` tensor pairs, **one per transformer layer**. Every layer keeps its own cache because every layer has its own key and value matrices. The cache grows by one row per layer for every token written.
 
-KV caching trades a compute problem for a memory problem. The compute savings are real and dramatic. The memory cost is also real and dramatic, and at scale, it becomes the binding constraint.
+<p className="sb-next">The cache saved the work. It did not make the numbers disappear: they now have to live somewhere. How much room does a cache take?</p>
 
-### How big is the cache?
+</Act>
 
-The KV cache stores two tensors (K and V) for every layer, every attention head, at every position in the sequence:
+<Act id="the-bill" n={4} title="The bill" skill="size" recap="The cache holds 2 (K and V) × layers × heads × head size × length × users × bytes per number. For Llama 2 7B at 4,096 tokens in fp16 that is 2.0 GB for one user, which is already 0.5 MB for every token. It grows in step with the length and with every user, while the weights stay put.">
 
-<div className="math-display">
+Count what the cache stores for each token: a key and a value, in every layer, for every head, each a list of numbers. Let us price it for a real model. Llama 2 7B has 32 layers and 32 heads, each head working with 128 numbers.
 
-$$\text{Memory} = 2 \times L \times H \times d_h \times N \times B \times \text{sizeof(dtype)}$$
+<NumberAnswer
+  id="a4-size"
+  skill="size"
+  kind="predict"
+  prompt="One user, 4,096 tokens, every number stored in 2 bytes (fp16). How many GB of cache does Llama 2 7B need? Use 1 GB = 1,024 × 1,024 × 1,024 bytes."
+  answer={2}
+  tolerance={0.1}
+  unit="GB"
+  label="Cache size"
+  hints={{
+    "1": "That would be keys alone. The cache keeps values too.",
+    "4": "That would be 4 bytes per number. fp16 is 2 bytes.",
+    "0.5": "0.5 is how many *megabytes* one token needs. How many tokens are there, and how many megabytes make a gigabyte?",
+    "64": "That multiplies by 32 twice. Multiply the factors in order: 2 × layers × heads × head size × tokens × bytes.",
+  }}
+  narrower="Per token and layer: a key and a value (2), for 32 heads, each with 128 numbers, each number 2 bytes. Then multiply by 32 layers and 4,096 tokens."
+>
 
-</div>
+One token needs 2 × 32 layers × 32 heads × 128 numbers × 2 bytes = 524,288 bytes: exactly half a megabyte. Multiply by 4,096 tokens and you get 2 GB.
 
-Where $L$ = layers, $H$ = heads, $d_h$ = head dimension, $N$ = sequence length, $B$ = batch size, and dtype is typically fp16 (2 bytes).
+</NumberAnswer>
 
-Concrete numbers:
+The size of a cache, written as one line:
+
+<Deep label="The size of a KV cache" kind="maths" open>
+
+$$
+\begin{aligned}
+\text{Memory} &= 2 \times L \times H \times d_h \\
+&\quad \times N \times B \times \text{bytes}
+\end{aligned}
+$$
+
+$L$ layers, $H$ heads (with their own keys and values), $d_h$ numbers per head, $N$ tokens, $B$ users at once. The 2 is one key and one value. fp16 is 2 bytes.
+
+</Deep>
+
+Change any factor and watch the bill. The total appears once you have answered above, or when you ask for it.
+
+<Figure
+  width="wide"
+  caption="The cache for one model, factor by factor. Every number is one of the factors in the line above. The weights are the 7 or 13 billion numbers of the model at 2 bytes each."
+  invite="Move the sliders"
+>
+  <CacheCalculator hideUntil="a4-size" />
+</Figure>
+
+Here are three models as code. Each call uses the same function.
+
+<Deep label="The cache size function, with three models">
 
 ```python
-def kv_cache_memory_gb(n_layers, n_heads, d_head, seq_len, batch=1):
-    """KV cache memory in GB (fp16)."""
-    return 2 * n_layers * n_heads * d_head * seq_len * batch * 2 / (1024**3)
+def kv_cache_memory_gb(n_layers, n_kv_heads, d_head, seq_len, batch=1):
+    """KV cache memory in GB (fp16). n_kv_heads counts heads with their own K and V."""
+    return 2 * n_layers * n_kv_heads * d_head * seq_len * batch * 2 / (1024**3)
 
 # Llama 2 7B at 4096 tokens
-kv_cache_memory_gb(32, 32, 128, 4096)   # ~2.0 GB
+kv_cache_memory_gb(32, 32, 128, 4096)   # 2.0 GB
 
 # Llama 2 13B at 4096 tokens
-kv_cache_memory_gb(40, 40, 128, 4096)   # ~3.1 GB
+kv_cache_memory_gb(40, 40, 128, 4096)   # 3.125 GB, about 3.1
 
-# Llama 2 70B at 4096 tokens
-kv_cache_memory_gb(80, 64, 128, 4096)   # ~20.0 GB
+# Llama 2 70B at 4096 tokens: 80 layers, 64 query heads,
+# but only 8 heads with their own keys and values (see Act 6)
+kv_cache_memory_gb(80, 8, 128, 4096)    # 1.25 GB
+
+# The same model if all 64 heads kept their own keys and values
+kv_cache_memory_gb(80, 64, 128, 4096)   # 10.0 GB
 ```
 
-2 GB for a 7B model seems manageable. But scale up the sequence length or batch size and things get dire fast:
+</Deep>
 
-<div className="not-prose my-8">
-  <MemoryWallChart />
-</div>
+<Choice
+  id="a4-sure"
+  kind="sure"
+  skill="size"
+  claim="The cache is small next to the weights. It is 2 GB beside 13 GB, so it is not worth worrying about."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: 2 GB is much smaller than 13 GB, so it hardly matters", narrower: "That is one user at 4,096 tokens. Set the users in the figure to 32. Which number is bigger now?" },
+    { label: "It grows with every user and every token; the weights do not", correct: true },
+    { label: "The cache is already bigger than the weights, even for one user", narrower: "For one user at 4,096 tokens it is 2.0 GB against 13.0 GB. Which is bigger?" },
+  ]}
+>
 
-At batch size 8 with a 32K context window, even a 7B model's KV cache exceeds the memory of a consumer GPU. A 70B model at 128K tokens? The cache alone needs **hundreds of gigabytes** - more than the model weights themselves.
+With <Scrub name="batch" min={1} max={64} initial={1} step={1} label="users" /> users at once, the cache is 2.0 GB times that, and the weights are still 13.0 GB. At 32 users the cache is 64 GB, five times the weights. The weights are paid once, whoever is using the model. The cache is paid for by every user.
 
-This is the **memory wall**. The KV cache becomes the dominant memory consumer, and it determines how many users a single GPU can serve simultaneously. A GPU that can hold the 70B weights and produce one slow response might be able to serve zero concurrent users if there is no memory left for their caches.
+</Choice>
 
-The compute problem was solved by storing more. The memory problem cannot be solved by storing more - it must be attacked by storing less, or storing smarter.
+<Choice
+  id="a4-cb"
+  role="callback"
+  skill="unchanged"
+  kind="connect"
+  prompt="The formula starts with a 2, not a 3. Why does it not count a query, a key and a value?"
+  choices={[
+    { label: "Only keys and values are kept, because a query is read once and never again", correct: true },
+    { label: "Queries are computed from the keys, so they come for free", narrower: "A query is a projection of the token’s own embedding, like a key. It does not come from the keys. What would a later step do with a stored query?" },
+    { label: "The 2 is the number of bytes per number", narrower: "The bytes are the last factor in the formula, 2 for fp16. Which two things are stored for every token and every layer?" },
+  ]}
+>
 
-## Attacking the Memory Wall
+Back to Act 2: the cache keeps what later steps will read again, and only a key and a value qualify.
 
-### Multi-Query and Grouped-Query Attention
+</Choice>
 
-Standard multi-head attention gives each head its own K and V projections. **Multi-Query Attention (MQA)** (Shazeer, 2019) shares a single K/V head across all query heads. The cache shrinks by a factor of $H$ - the number of heads. The quality hit is real but often acceptable.
+<p className="sb-next">Two gigabytes for one chat sounds fine. What happens when a GPU has to serve many chats at once, each as long as a book?</p>
 
-**Grouped-Query Attention (GQA)** (Ainslie et al., 2023) finds a middle ground: groups of query heads share K/V heads. Llama 2 70B uses GQA with 8 KV heads shared across 64 query heads, reducing cache size by 8x with less quality degradation than full MQA.
+</Act>
+
+<Act id="the-wall" n={5} title="The wall" skill="wall" recap="A GPU has a fixed amount of memory. The weights are loaded once and take a fixed slice, and every user brings a cache that grows with their chat. The number of users a GPU can serve is (memory minus weights) divided by one cache. Longer chats mean fewer users. Caching moved the limit from compute to memory.">
+
+A GPU has a fixed amount of memory. An 80 GB card holds Llama 2 7B’s weights, 13 GB (7 billion numbers at 2 bytes each), and what is left is for caches. To keep it simple, ignore everything else that also needs space.
+
+<NumberAnswer
+  id="a5-4k"
+  skill="wall"
+  kind="predict"
+  prompt="How many users, each with a 4,096-token chat (2.0 GB of cache each), fit on an 80 GB GPU that holds the 7B weights?"
+  answer={33}
+  tolerance={1}
+  unit="users"
+  label="Users"
+  hints={{
+    "40": "That divides all 80 GB by 2.0 GB. Part of the memory is already taken by the weights.",
+    "6": "That divides 80 by 13, the weights. The weights are loaded once, not once per user. What is left after them?",
+  }}
+  narrower="Take the weights out of the 80 GB first. Then divide what is left by the cache of one user."
+>
+
+The weights take 13 GB, leaving 67 GB. At 2.0 GB per user that is 33 users.
+
+</NumberAnswer>
+
+<NumberAnswer
+  id="a5-32k"
+  skill="wall"
+  kind="predict"
+  prompt="Now each chat is 32,768 tokens long, eight times longer. How many users fit?"
+  answer={4}
+  tolerance={0}
+  unit="users"
+  label="Users"
+  hints={{
+    "33": "That was the answer at 4,096 tokens. At eight times the length, each user’s cache is eight times bigger. How big is it now?",
+    "8": "That divides the 33 users by 4 (the length). The length is 8 times longer, which makes every cache 8 times bigger.",
+  }}
+  narrower="Each cache is 8 times the size, so 8 × 2.0 GB = 16 GB. Divide the 67 GB that is left by that."
+>
+
+Each cache is now 16 GB, and 67 GB holds four of them. The same GPU served 33 users a moment ago.
+
+</NumberAnswer>
+
+Fill the card yourself, and try the bigger models. A 70B model has 130 GB of weights at 2 bytes each, so it needs more than one card just to be loaded.
+
+<Figure
+  width="wide"
+  caption="One user’s cache is one green slice; the weights are grey. Stripes are memory that does not exist. 80 GB is the size of an A100 or H100 card."
+  invite="Add users, make the chats longer"
+>
+  <GpuMemoryBar hideFitUntil="a5-32k" />
+</Figure>
+
+Here is the other side of it, the cache of one chat as it grows, against the sizes of two real cards.
+
+<Figure
+  width="wide"
+  caption="The cache for 1 to 32 users as the chat gets longer, against a 24 GB consumer card and an 80 GB data-centre card. The axis stops at 160 GB, so longer bars are cut and their size is written out."
+  invite="Choose a model, add users"
+>
+  <CacheByContext />
+</Figure>
+
+Notice how much the 70B model’s 8 key and value groups matter once chats get long: the same model needs eight times the cache without them, and at 128K tokens that is more than its own weights.
+
+<Figure caption="Cache sizes for the cases in the text. Each row gives the users, the tokens per chat and how many sets of keys and values the cache keeps; “64 heads” means every head keeps its own. Computed with the formula from Act 4.">
+  <CacheSizes />
+</Figure>
+
+<Note>Llama 2 was trained for contexts of 4K tokens. The long-context sizes show how the cache scales, not what that model was built for.</Note>
+
+<Choice
+  id="a5-why"
+  kind="explain"
+  skill="wall"
+  prompt="Four users at 32,768 tokens fill the 80 GB card. What is most of that memory holding?"
+  choices={[
+    { label: "The weights of the model", narrower: "The weights are 13 of the 80 GB. What else is stored that grows with each user?" },
+    { label: "The working numbers of the current step", narrower: "A decode step works on one token per user. How big is that next to 16 GB per user?" },
+    { label: "The caches of the four users: 64 GB of it", correct: true },
+  ]}
+>
+
+Four caches at 16 GB each is 64 GB, against 13 GB of weights. The more people you serve, and the longer their chats, the more the cache is the whole story. The compute problem was solved by storing more, and storing more is a memory problem.
+
+</Choice>
+
+<Choice
+  id="a5-cb"
+  role="callback"
+  skill="cache"
+  kind="apply"
+  prompt="The model is at decode step 1,000. What does the cache do on that step?"
+  choices={[
+    { label: "It is rebuilt from all 1,000 tokens, to keep it fresh", narrower: "Rebuilding it is exactly the work we threw away in Act 1. The earlier keys and values cannot change, so why redo them?" },
+    { label: "999 old rows are read and one new row is added, in every layer", correct: true },
+    { label: "Only the newest row is read, because the older ones are already used", narrower: "The new query must be scored against every earlier key. Where does it find those keys?" },
+  ]}
+>
+
+The new query is scored against all 999 stored keys and mixes all 999 stored values, and its own key and value are appended. Nothing old is recomputed.
+
+</Choice>
+
+So the cache is a good deal, and the price is memory that grows with every token and every user. A GPU that holds the 70B weights and can answer one person slowly may have no room left for anyone else’s cache.
+
+<p className="sb-next">If the cache is the limit, which factor in the formula can be shrunk without making the model worse at its job?</p>
+
+</Act>
+
+<Act id="shrinking-it" n={6} title="Shrinking it" skill="shrink" recap="Standard multi-head attention stores one key and one value per head. Multi-query attention shares one set across all heads, and grouped-query attention shares one set per group of heads, so the cache shrinks by heads divided by groups. Other attacks: paged memory (no wasted space), smaller numbers (quantisation), and a faster attention computation that does not touch the cache's size.">
+
+The old formula multiplies layers by heads by head size by length by users by bytes. A designer wants a smaller cache without removing layers or shortening the chat.
+
+<Choice
+  id="a6-pred"
+  kind="predict"
+  skill="shrink"
+  prompt="Which factor is the natural one to change?"
+  choices={[
+    { label: "The 2: keep only the keys and recompute the values", narrower: "The weighted sum in attention mixes values. If a value is not stored, what would have to be computed for every old token?" },
+    { label: "The heads: let several heads share one set of keys and values", correct: true },
+    { label: "The length: keep only every other token", narrower: "Dropping tokens means the model can no longer look at them. The question was about keeping the whole chat." },
+  ]}
+>
+
+Each query head still asks its own question, but nothing says each one needs its own set of keys and values to ask it of.
+
+</Choice>
+
+Standard **multi-head attention** gives every head its own keys and values. **Multi-query attention** (MQA, Shazeer 2019) shares a single set across all the query heads: the cache shrinks by the number of heads. **Grouped-query attention** (GQA, Ainslie et al. 2023) is the middle: the heads are split into groups and each group shares one set.
+
+<Figure
+  width="wide"
+  caption="Eight query heads, and the keys and values they read. Switch between standard, GQA and MQA and watch the number of stored sets and the size of the cache."
+  invite="Switch the sharing"
+>
+  <HeadSharing />
+</Figure>
+
+The query heads all still exist and still ask different questions. They just look the answers up in a shared store.
+
+<NumberAnswer
+  id="a6-apply"
+  kind="apply"
+  skill="shrink"
+  prompt="A model has 64 query heads and 8 groups of keys and values. By what factor is its cache smaller than standard attention?"
+  answer={8}
+  unit="times"
+  label="Smaller by"
+  hints={{
+    "64": "That would be one single set for all 64 heads (MQA). Here there are 8 sets, not 1.",
+    "56": "That is how many sets are removed. The factor is how many times smaller: 64 sets become 8.",
+    "7": "Standard keeps 64 sets, this keeps 8. How many times does 8 fit into 64?",
+  }}
+  narrower="Standard attention stores 64 sets. This model stores 8. How many times smaller is that?"
+>
+
+64 / 8 = 8. This is Llama 2 70B: 64 query heads, 8 key and value heads.
+
+</NumberAnswer>
+
+<Choice
+  id="a6-sure"
+  kind="sure"
+  skill="shrink"
+  claim="MQA has the smallest cache, so it is the best choice every time."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "MQA’s cache is actually larger than the cache GQA needs", narrower: "MQA stores a single set. GQA stores more than one. Which cache is smaller?" },
+    { label: "Sharing costs quality; MQA gives up the most, GQA less", correct: true },
+    { label: "Nothing: a smaller cache is always the better choice", narrower: "Everything is a trade. What does a head lose when it has to look things up in a store shared with every other head?" },
+  ]}
+>
+
+The quality hit of MQA is real, though often acceptable. GQA was proposed as a middle ground: quality close to full multi-head attention, with speed comparable to MQA, from the GQA paper’s abstract.
+
+</Choice>
+
+<Choice
+  id="a6-cb-size"
+  role="callback"
+  skill="size"
+  kind="apply"
+  prompt="Llama 2 70B has 80 layers and 8 heads with keys and values, each of 128 numbers. How big is its cache for one user at 4,096 tokens, in fp16?"
+  choices={[
+    { label: "10 GB", narrower: "That uses all 64 heads. Only 8 of them store keys and values. Redo the product with 8." },
+    { label: "1.25 GB", correct: true },
+    { label: "2.5 GB", narrower: "Check the factors: 2 × 80 layers × 8 heads × 128 numbers × 4,096 tokens × 2 bytes. Is a factor of 2 doubled?" },
+  ]}
+>
+
+2 × 80 × 8 × 128 × 4,096 × 2 bytes = 1.25 GB. Without the sharing, with 64 heads, it would be 10 GB.
+
+</Choice>
+
+<NumberAnswer
+  id="a6-cb-wall"
+  role="callback"
+  skill="wall"
+  kind="apply"
+  prompt="On the 80 GB card, the 7B model fit 4 users at 32,768 tokens. Share keys and values so the cache is 4 times smaller. How many users fit now?"
+  answer={16}
+  tolerance={0}
+  unit="users"
+  label="Users"
+  hints={{
+    "4": "That is the answer before the sharing. Each cache is now 4 times smaller. How big is it?",
+    "17": "A user cannot half fit. 67 GB divided by 4 GB is 16.7, and only 16 whole users fit.",
+  }}
+  narrower="Each cache shrinks from 16 GB to 4 GB. Divide the 67 GB left after the weights by that, and round down."
+>
+
+The cache is 4 GB, and 67 / 4 = 16.7, so 16 users fit. Four times smaller means four times as many users.
+
+</NumberAnswer>
+
+How the shapes change in code:
+
+<Deep label="Cache shapes for MHA, MQA and GQA (9 lines)">
 
 ```python
 # Standard MHA: each head has its own K, V projection
@@ -192,28 +772,152 @@ Standard multi-head attention gives each head its own K and V projections. **Mul
 # KV cache shape: (batch, n_groups, seq_len, d_head)  <- n_groups/n_heads the size
 ```
 
-The cache is just the stored K and V tensors. Fewer KV heads means fewer tensors to store - the query heads still exist and still attend, they just all read from a shared set of keys and values.
+</Deep>
 
-### FlashAttention
+Sharing is not the only way to make the cache cheaper, and the others attack a different factor.
 
-FlashAttention (Dao et al., 2022) does not eliminate the cache, but makes the attention computation itself dramatically faster by being **IO-aware**. Standard attention materializes the full $N \times N$ attention score matrix in GPU high-bandwidth memory (HBM). For long sequences, that matrix dominates memory bandwidth - you spend most of your time reading and writing it, not computing.
+**Paged memory.** Traditional serving reserves one contiguous block of GPU memory for the longest chat each request could have. A request that ends early leaves most of it unused.
 
-FlashAttention tiles the computation into blocks that fit in fast on-chip SRAM, never materializing the full matrix. The result is 2-4x faster attention and significantly lower peak memory, with mathematically identical output.
+**PagedAttention** (Kwon et al. 2023, in vLLM) treats the cache like an operating system treats memory: it hands out small fixed-size pages as a chat grows, wherever there is room, and requests that start with the same prompt can share the same pages.
 
-### PagedAttention
+The vLLM paper reports near-zero waste in cache memory and 2 to 4 times the throughput of the systems it compared with, at the same latency. The maths of attention did not change. The allocator did.
 
-Traditional KV caching pre-allocates a contiguous block of memory for the maximum possible sequence length. A request that terminates early leaves most of that allocation unused. With hundreds of concurrent requests, the fragmentation is massive - you might have 40% of your GPU memory reserved but unreachable.
+**Smaller numbers.** The cache is stored in fp16 because attention is sensitive to precision, but not infinitely so. Store each number in 8 bits and the last factor in the formula halves; in 4 bits it quarters. Try the bytes switch in the calculator above. What it costs in accuracy depends on the model and the method, which is a subject of its own: see the [TurboQuant](/blog/turboquant) post.
 
-**PagedAttention** (Kwon et al., 2023), implemented in vLLM, treats KV cache like virtual memory. Cache is stored in non-contiguous pages that are allocated on demand. Pages can be shared across requests that share a common prefix (system prompts, few-shot examples). Fragmentation drops to near zero. Throughput nearly doubles on realistic serving workloads - not because the math changed, but because the allocator got smarter.
+**A faster attention.** **FlashAttention** (Dao et al. 2022) does not shrink the cache. It computes attention itself faster, by not writing the large table of scores to and from the GPU’s main memory: it works in small tiles that fit in fast on-chip memory, and the answer is the same. That is the next post: [Flash Attention](/blog/flash-attention).
 
-### Quantized KV Caches
+Back to where we started. How many tokens does the model process to write the 1,000th one? **One.** The 999 before it are in the cache, unchanged, and the key and value of the new token are the only thing added.
 
-The cache is in fp16 because attention arithmetic is sensitive to precision. But how sensitive, exactly? If K and V can be quantized to int8 or int4 with acceptable quality loss, the cache shrinks by 2-4x. Research (Hooper et al., 2024) shows models tolerate K quantization better than V quantization, because errors in V accumulate multiplicatively through the weighted sum. Some production systems run K at int8 and V at fp16 as a pragmatic compromise.
+The price is a cache that grows with every token, every layer and every user, and a good part of what makes inference hard is paying for it. The compute was always manageable. The memory is what scales badly.
 
-## What This Means in Practice
+<p className="sb-next">The cache is one half of the cost of long text. The other half is the attention calculation itself, which still builds a table of N × N scores. That is where Flash Attention begins.</p>
 
-Every technique above is a different angle of attack on the same constraint: a fixed amount of GPU memory that must be shared between model weights, KV cache, and activations. The KV cache, unlike the weights, grows with sequence length and batch size - which means at high throughput, it crowds everything else out.
+</Act>
 
-A 70B model serving 100 concurrent users at 32K context each has a KV cache footprint in the terabytes. No single GPU holds that. Production systems shard it across devices, evict cold pages to CPU memory, and batch requests that share prefixes to amortize cache cost. The inference engine is not just attention math running fast - it is a memory allocator that happens to also compute attention.
+## One more, for the curious
 
-Understanding KV caching is understanding why inference infrastructure is hard. The compute was always tractable. The memory is what scales badly.
+A long prompt is already in the cache, and the user edits one word in the middle of it.
+
+<Figure
+  caption="A cached prompt of ten words, with three layers (a real model has dozens). Choose the word that is changed."
+  invite="Choose the word to change"
+>
+  <PrefixReuse />
+</Figure>
+
+<Choice
+  id="edge-edit"
+  role="edge"
+  kind="edge"
+  skill="unchanged"
+  prompt="A user changes one word in the middle of a long cached prompt. How much of the cache can be reused?"
+  choices={[
+    { label: "Everything except the one row for the word that changed", narrower: "The words after the edit were read in the layers above with the old word in view. Do their keys in layers 2 and up still describe the new text?" },
+    { label: "None of it: any change anywhere forces a full rebuild", narrower: "The words before the edit cannot see it, because the mask hides everything after them. Did their keys and values change?" },
+    { label: "Everything before the edit; the rest has to be redone", correct: true },
+  ]}
+>
+
+A word’s row in every layer above the first was built from what came before it. So the rows before the edit cannot have noticed it, and are still right. The rows after the edit were built with the *old* word in view, so in layer 2 and up they are wrong.
+
+(In layer 1 a key is built from the word alone, so those layer-1 rows are unchanged. But a token needs its rows in every layer to be usable.) This is why prompt caching in APIs matches on **prefixes**: only the part before the first difference can be reused.
+
+</Choice>
+
+## Check yourself
+
+One question for each act, in mixed order, then one that needs three acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
+
+<CheckYourself>
+  <Choice
+    id="f-shrink"
+    skill="shrink"
+    prompt="A model has 32 query heads, and they share keys and values in groups of 4 heads. How does its cache compare with standard attention?"
+    choices={[
+      { label: "An eighth of the size of standard attention", narrower: "Count the sets: 32 heads in groups of 4. How many groups is that, and how many sets did standard attention keep?" },
+      { label: "Half the size of standard attention", narrower: "Standard keeps 32 sets. How many sets does this model keep?" },
+      { label: "A quarter of the size, 4 times smaller", correct: true },
+    ]}
+  />
+  <NumberAnswer
+    id="f-passes"
+    skill="passes"
+    prompt="Without a cache, how many token passes does it take to write 10 tokens from a one-token start?"
+    answer={55}
+    unit="token passes"
+    label="Token passes"
+    hints={{
+      "10": "That is the number of tokens written. Pass 10 alone has 10 tokens in it.",
+      "45": "That adds 1 to 9. The tenth pass has 10 tokens in it.",
+      "100": "That would be 10 passes of 10 tokens. The early passes are shorter: add 1 + 2 + … + 10.",
+    }}
+    narrower="Pass t has t tokens. Add 1 + 2 + 3 + … up to 10."
+  />
+  <Choice
+    id="f-wall"
+    skill="wall"
+    prompt="Why is it the cache, and not the weights, that limits how many users one GPU can serve?"
+    choices={[
+      { label: "Every user needs a separate copy of all the weights", narrower: "Do 30 users each load their own 13 GB of weights, or does the GPU hold one copy that all of them use? What is separate for each user?" },
+      { label: "The cache is stored in a bigger number format than the weights are", narrower: "The formula used 2 bytes per number, the same as the weights. What differs is how many copies there are." },
+      { label: "The weights are stored once, but each user brings a cache", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-cache"
+    skill="cache"
+    prompt="At each decode step, what is added to the cache?"
+    choices={[
+      { label: "The new token’s key and value, in every layer", correct: true },
+      { label: "Keys and values for all the tokens so far, recomputed", narrower: "Recomputing everything is what the cache avoids. Which of the stored rows could have changed?" },
+      { label: "The new token’s query, key and value", narrower: "A query is read once, in its own step. Which of the three does a later step need again?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-size"
+    skill="size"
+    prompt="A model has 24 layers and 16 heads of 64 numbers each. How many MB of cache does one user need at 2,048 tokens in fp16? Use 1 MB = 1,024 × 1,024 bytes."
+    answer={192}
+    unit="MB"
+    label="Cache size"
+    hints={{
+      "96": "That is with 1 byte per number. fp16 is 2 bytes.",
+      "384": "That counts K and V twice. The leading 2 is already K and V.",
+    }}
+    narrower="2 (K and V) × 24 layers × 16 heads × 64 numbers × 2,048 tokens × 2 bytes, then divide by 1,024 × 1,024."
+  />
+  <Choice
+    id="f-unchanged"
+    skill="unchanged"
+    prompt="A new token arrives. Which of the values already computed for the earlier tokens changes?"
+    choices={[
+      { label: "None of them: the mask hides the new token from every earlier one", correct: true },
+      { label: "Their attention outputs, because there is one more word to look at", narrower: "Can an earlier word look at a word that comes after it? What does the mask do to that score?" },
+      { label: "Their keys in the upper layers, which are built from many layers of mixing", narrower: "Each layer only lets a position mix tokens up to itself. Could the new token have reached position 3 in any layer?" },
+    ]}
+  />
+  <Sort
+    id="f-service"
+    skills={["size", "wall", "shrink"]}
+    prompt="A service has fast tokens but runs out of memory at 20 users with long chats. Rank these three fixes from the one that frees the most memory to the least."
+    items={[
+      { id: "gqa", label: "GQA with 4 groups, on a model with 32 heads (8 times smaller)" },
+      { id: "layers", label: "Cut the number of layers in half (2 times smaller)" },
+      { id: "gpu", label: "A faster GPU with the same memory (no change in size)" },
+    ]}
+    start={["layers", "gpu", "gqa"]}
+    narrower="Use the formula. Which factor does each fix change, and by how much? Does a faster GPU change any factor?"
+  />
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="unchanged"
+    prompt="A colleague asks why the KV cache stores keys and values but not queries. Which explanation would you give?"
+    choices={[
+      { label: "Queries are computed from the keys, so storing them as well would be a duplicate of what is already there.", narrower: "Is a query computed from the keys, or from the token’s own embedding? And does a later step ever need an old query?" },
+      { label: "An old token’s key and value are read by every later step and never change, because of the mask; its query is read only once, in its own step.", correct: true },
+      { label: "Queries change at every step, because each new token shifts them, so a stored one would be out of date.", narrower: "Does a token’s query change once the token is written? What would be different about keys and values?" },
+    ]}
+  />
+</CheckYourself>

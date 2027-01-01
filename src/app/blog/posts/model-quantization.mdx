@@ -1,203 +1,475 @@
 ---
 title: "Model Quantization - Squeezing Giants into Laptops"
 publishedAt: "2026-04-03"
-summary: "How to shrink a 14GB language model to 3.5GB with barely any quality loss. A deep dive into the math, methods, and magic of quantization: from number formats and PTQ to GPTQ, AWQ, and GGUF."
+summary: "A 7-billion-weight model takes 14 GB at 16 bits and 3.5 GB at 4 bits. Sixteen values per weight sounds impossible. Round a row of numbers yourself, break it with one outlier, then see how GPTQ and AWQ repair what rounding breaks."
 image: "/blog/quantization/cover.jpg"
 published: true
+layout: story
 ---
 
-Large language models are extraordinary. They can write poetry, debug code, explain quantum mechanics. But they have a problem: they are enormous. A 7-billion parameter model stored in standard FP16 precision requires **14 GB of GPU memory** just to hold the weights. No computation, no activations, no KV cache -- just the parameters sitting in VRAM. A 70B model? 140 GB. That doesn't fit on any single consumer GPU in existence.
+<p className="sb-lede">A language model with 7 billion weights takes 14 GB of memory.</p>
+
+Every weight is a number, and each number is stored in 16 bits. Store each one in 4 bits instead and the same model takes 3.5 GB. It fits on a laptop, and it still answers well.
+
+That should bother you. Four bits can hold only 16 different values. Every one of the billions of weights has to become one of sixteen numbers. Try it on a row of eight.
+
+<Figure
+  caption="Eight weights, stored with fewer and fewer bits. The ring is the true weight, the green dot is what gets stored, the red line is the miss. It starts at 4 bits. Try 16 bits, then 3, then 2."
+  illustrative="Made-up weights. The size line is for a real model with 7 billion weights."
+  invite="Try the other settings"
+>
+  <TryBits />
+</Figure>
+
+At 4 bits the dots sit almost on their rings. At 2 bits they do not. So the simple idea, round each weight to the nearest level, nearly works, and then it breaks in ways you can predict. Here is the question this post answers: **how can sixteen values be enough?** We will round a row by hand, break it with one large weight, and meet the three ideas that repair it.
+
+<Diagnostic>
+  <Choice
+    id="d1-size"
+    skill="memory"
+    folds={["the-arithmetic"]}
+    prompt="A model has 7 billion weights, each stored in 4 bits. How much memory do the weights take?"
+    choices={[
+      { label: "28 GB" },
+      { label: "7 GB" },
+      { label: "3.5 GB", correct: true },
+    ]}
+  />
+  <Choice
+    id="d2-round"
+    skill="snap"
+    folds={["snap-to-a-grid"]}
+    prompt="You may store only the whole numbers −8 to 7, and each stored number n stands for n ÷ 8. How is the weight 0.30 stored, and what does it read back as?"
+    choices={[
+      { label: "As 2, which reads back as 0.25", correct: true },
+      { label: "As 0, which reads back as 0" },
+      { label: "As 0.3, which reads back as 0.3" },
+    ]}
+  />
+  <Choice
+    id="d3-outlier"
+    skill="outlier"
+    folds={["the-outlier"]}
+    prompt="A row has seven weights between −0.1 and 0.1, and one weight of 8.0. One scale for the row, with the biggest weight at the top level. What do the seven small weights become?"
+    choices={[
+      { label: "Each one is stored very close to its true value" },
+      { label: "All of them are stored as zero", correct: true },
+      { label: "All of them are stored as 8.0" },
+    ]}
+  />
+  <Choice
+    id="d4-slope"
+    skill="ste"
+    folds={["training-through-a-staircase"]}
+    prompt="Rounding a number to the nearest whole number is a staircase. What is its slope almost everywhere?"
+    choices={[
+      { label: "Zero", correct: true },
+      { label: "One" },
+      { label: "It has no slope at all" },
+    ]}
+  />
+</Diagnostic>
+
+<Act id="the-arithmetic" n={1} title="The arithmetic" skill="memory" recap="A model’s weights take weights × bits ÷ 8 bytes. A 7-billion-weight model is 28 GB at 32 bits, 14 GB at 16, 7 GB at 8 and 3.5 GB at 4. Weights are only part of what a model needs in memory, but they are the biggest part, and the card reads all of them for every word it writes.">
+
+Start with the bill. Every weight is one number, and a number takes a fixed number of bits. Eight bits make one byte. So the memory for the weights is the number of weights times the bits each one takes, divided by eight.
+
+Before the figure, a guess.
+
+<NumberAnswer
+  id="a1-size"
+  skill="memory"
+  kind="predict"
+  prompt="Llama 2 comes in a 70-billion-weight size. Stored at 16 bits each, how many gigabytes do its weights take? (Here 1 GB is a billion bytes.)"
+  answer={140}
+  unit="GB"
+  label="Memory for the weights"
+  hints={{
+    "70": "That would be one byte per weight. 16 bits is how many bytes?",
+    "280": "That is 32 bits a weight. Here it is 16. Divide the bits by 8 to get bytes.",
+    "1120": "That is the number of bits in billions. Divide by 8 to turn bits into bytes.",
+  }}
+  narrower="16 bits is 2 bytes. 70 billion weights of 2 bytes each is how many billion bytes?"
+>
+
+70 billion × 16 ÷ 8 = 140 billion bytes, which is 140 GB. The division by eight turns bits into bytes.
+
+</NumberAnswer>
+
+<Figure
+  caption="Weights only. Pick a model and lower the bits, and watch which cards it fits on. Card sizes are the makers’ figures."
+  illustrative="The speed line is a back-of-envelope ceiling, not a measurement: each new word reads every weight once, so a card that reads 1,000 GB a second can write at most 1,000 ÷ size words a second."
+  invite="Choose a model, then lower the bits"
+>
+  <MemoryCalc />
+</Figure>
+
+For the 7-billion model the sizes are 28 GB at 32 bits, 14 GB at 16, 7 GB at 8 and 3.5 GB at 4. That is the whole trick behind the opening: the weights shrink four times.
+
+It is also why smaller weights run faster. To write one word, the card has to read every weight once. Reading is often the slow part, so fewer bytes to read means a higher ceiling on speed, as the last line of the figure shows. Real speeds gain less than the ceiling does, because reading is not the only work.
+
+<Choice
+  id="a1-fit"
+  kind="apply"
+  skill="memory"
+  prompt="At exactly 4 bits a weight, which is the smallest card in the figure that can hold the weights of the 70-billion model?"
+  choices={[
+    { label: "RTX 4090, 24 GB", narrower: "Work out 70 billion × 4 ÷ 8 first. Is the answer more than 24 GB?" },
+    { label: "RTX A6000, 48 GB", correct: true },
+    { label: "A100, 80 GB", narrower: "It fits there too, but the question asks for the smallest card that works. What is 70 billion × 4 ÷ 8, and is there a smaller card above it?" },
+  ]}
+>
 
-This creates a **memory wall** -- a hard physical constraint that locks the most powerful models behind $10,000+ hardware. Quantization is the sledgehammer that breaks through it.
+70 billion × 4 ÷ 8 = 35 GB. That does not fit in 24 GB and does fit in 48 GB, with room left over for working memory. (Act 4 shows that storing scales adds a little more.)
 
-The core idea is beautifully simple: instead of storing each weight as a 16-bit or 32-bit floating-point number, store it as a 4-bit or 8-bit integer. Fewer bits per weight means less memory, faster memory bandwidth, and faster inference. The catch is that you lose some precision. The art of quantization is minimizing that loss.
+</Choice>
 
-## The Memory Arithmetic
+<p className="sb-next">Sixteen values per weight, but which sixteen? To choose them, it helps to know what the bits of a number can mean.</p>
 
-Let's make the problem concrete. Every parameter in a neural network is a number -- a weight or a bias. The memory footprint depends entirely on how many bits we use to represent each number.
+</Act>
 
-For a model with $P$ parameters at $b$ bits per parameter:
+<Act id="what-bits-buy" n={2} title="What bits buy" skill="formats" recap="A floating-point number spends its bits on a sign, an exponent (how big) and a fraction (which digits). FP16 is 1 + 5 + 10 bits, BF16 is 1 + 8 + 7 (the range of FP32, fewer digits), FP32 is 1 + 8 + 23. An integer has no exponent: every step is the same size, so what a step is worth has to be stored separately, as a scale.">
 
-<div className="math-display">
+Sixteen bits make 65,536 patterns. Does each pattern stand for a number at the same spacing? Guess before we look.
 
-$$\text{Memory (bytes)} = P \times \frac{b}{8}$$
+<Choice
+  id="a2-half"
+  kind="predict"
+  skill="formats"
+  prompt="Of the positive numbers a 16-bit float (FP16) can hold, how many are smaller than 1?"
+  choices={[
+    { label: "Almost none. Most of them are large", narrower: "A float is built like scientific notation, with an exponent for the size. If the exponent has 30 usable values and one of them means ‘about 1’, how many sit below it?" },
+    { label: "About a tenth", narrower: "Count exponents: 15 of the 30 usable values stand for numbers below 1. Is that a tenth?" },
+    { label: "About half", correct: true },
+  ]}
+>
 
-</div>
+Almost exactly half: 15,360 of the 31,744 positive patterns, or 48%. A float spends its patterns on detail near zero, which is where most weights live.
 
-For a 7B parameter model:
+</Choice>
 
-| Precision | Bits | Memory | Fits on... |
-|-----------|------|--------|------------|
-| FP32 | 32 | 28.0 GB | A100 40GB |
-| FP16/BF16 | 16 | 14.0 GB | RTX 4090 (barely) |
-| INT8 | 8 | 7.0 GB | RTX 3060 12GB |
-| INT4 | 4 | 3.5 GB | Any modern GPU, or even a MacBook |
+A floating-point number is built like scientific notation. It has a **sign**, an **exponent** that says how big the number is, and a **fraction** that says which digits. The value is
 
-That last row is the magic. A model that required a $1,600 GPU can now run on a $200 one. The same model, the same architecture, the same capabilities (roughly) -- just stored more efficiently.
+$$(-1)^{\text{sign}} \times 2^{\,\text{exponent}-\text{bias}} \times (1 + \text{fraction})$$
 
-Play with the calculator below to see how different model sizes and precisions translate to memory requirements:
+The bias is a fixed offset (15 for FP16) so that the exponent can stand for small sizes as well as large ones. Flip the switches and watch it work.
 
-<div className="not-prose my-8">
-  <MemoryCalculator />
-</div>
+<Figure
+  caption="Sixteen switches make one FP16 number: a sign (grey), five exponent bits (amber) and ten fraction bits (blue). Switch to BF16 to see the same sixteen bits split another way."
+  invite="Flip the bits"
+>
+  <BitFlipper />
+</Figure>
 
-The memory savings of 4-bit quantization are a 4x reduction over FP16 and an 8x reduction over FP32. But memory is only half the story. Modern GPUs are **memory-bandwidth bound** during inference -- the bottleneck isn't computation, it's moving weight data from VRAM to the compute cores. Smaller weights mean less data to move, which means **faster token generation**. A 4-bit model typically generates tokens 2-3x faster than the same model in FP16.
+<NumberAnswer
+  id="a2-max"
+  skill="formats"
+  kind="try"
+  prompt="Set the switches to make the biggest finite number FP16 can hold. What is it?"
+  answer={65504}
+  label="Largest FP16 number"
+  hints={{
+    "65536": "65,536 is the number of patterns, not a value. The top exponent value (31) is kept for infinity, so the largest exponent used is 30, which means 2 to the 15.",
+    "32768": "That is 2 to the 15, the biggest power of two allowed. The fraction still adds up to almost another 2 to the 15: the biggest fraction is 1 + 1023 ÷ 1024.",
+  }}
+  narrower="Use the largest exponent that is not all ones (11110, which gives 2 to the 15) and a fraction of all ones (1 + 1023 ÷ 1024)."
+>
 
-## Number Representations: The Bit-Level Foundation
+2<sup>15</sup> × (1 + 1023 ÷ 1024) = 65,504. That ceiling is why FP16 overflows: a value past it turns into infinity.
 
-To understand what we lose when we quantize, we first need to understand how computers represent numbers. This is the foundation everything else builds on.
+</NumberAnswer>
 
-### Floating Point: The Scientific Notation of Hardware
+Compare the common formats side by side. Each is drawn to scale, so FP32 is four times as wide as INT8.
 
-Floating-point numbers use a representation inspired by scientific notation. The number $-6.75$ can be written as $-1.1011 \times 2^2$ in binary. This decomposes into three fields:
+<Figure
+  caption="Where each format spends its bits, with the largest number it can hold and the gap between neighbouring numbers near 1. Computed from the field sizes."
+>
+  <FormatBits />
+</Figure>
 
-1. **Sign bit** (1 bit): Is the number positive or negative?
-2. **Exponent** ($e$ bits): What power of 2 to multiply by? (The "scale")
-3. **Mantissa/Significand** ($m$ bits): The fractional digits. (The "precision")
+**BF16** (“brain float”, from Google Brain) is FP32 with the last 16 bits cut off: the same 8 exponent bits, so the same huge range, but only 7 fraction bits. It has fewer digits than FP16 and is far less likely to overflow.
 
-The value is reconstructed as:
+<Choice
+  id="a2-bf16"
+  kind="explain"
+  skill="formats"
+  prompt="BF16 gives up digits of precision to keep range. Why would training want that trade?"
+  choices={[
+    { label: "It is faster, because it has fewer bits than FP16 does and so less to move", narrower: "FP16 and BF16 both use 16 bits. What differs is how those 16 are divided between size and digits." },
+    { label: "Training numbers span many sizes, and reaching all of them matters more than the last digits", correct: true },
+    { label: "Precision does not matter in training, so the fewer digits a format keeps, the better", narrower: "If digits did not matter, would BF16 keep 7 fraction bits? Compare what a number between 10 to the minus 8 and 10 to the 3 needs: many sizes, or many digits?" },
+  ]}
+>
 
-<div className="math-display">
+Gradients can be tiny in one layer and large in another, across many orders of magnitude. The exponent has to reach all of those sizes, and the rounding error of 7 fraction bits is usually small enough not to matter. FP16 does the opposite: more digits, a range that stops at 65,504.
 
-$$(-1)^{\text{sign}} \times 2^{\text{exponent} - \text{bias}} \times (1 + \text{mantissa})$$
+</Choice>
 
-</div>
+Integers are different. **INT8** holds the whole numbers −128 to 127, and **INT4** holds −8 to 7. There is no exponent. Every step from one number to the next is the same size, 1.
 
-The **bias** centers the exponent range around zero so we can represent both very large and very small numbers.
+That is a problem and an opportunity. Sixteen whole numbers are not weights. Something has to say what a step of 1 is worth. But look at where the levels fall.
 
-### FP32: The Gold Standard
+<Figure
+  caption="Sixteen levels placed two ways between −1 and 1. The curve is the rough shape of a weight matrix: most weights are near 0. The 4-bit float has 15 levels, because two of its patterns both mean 0."
+>
+  <SixteenPlaces />
+</Figure>
 
-FP32 (IEEE 754 single precision) uses 32 bits:
+A float bunches its levels near zero, where the weights are. An integer spreads them evenly. (The 4-bit float here has 1 sign bit, 2 exponent bits and 1 fraction bit, the layout of the FP4 type in the Open Compute Project’s microscaling formats.) The even spacing is simple and cheap for hardware, and it is the one this post works with. (The NF4 format you will meet in Act 8 is a third way: sixteen levels placed to suit bell-shaped weights, as the [LoRA post](/blog/lora) shows.)
 
-- **1 bit** sign
-- **8 bits** exponent (bias = 127), giving range $2^{-126}$ to $2^{127} \approx 1.7 \times 10^{38}$
-- **23 bits** mantissa, giving ~7 decimal digits of precision
+The integer still has a gap to fill. The number 5 has to mean something like 0.58 of a weight. The meaning is stored once, beside the integers, as one number.
 
-This is what CPUs use natively. It's the default for most scientific computing and was the standard for deep learning training until ~2018.
+<p className="sb-next">An integer has no exponent, so the size of its steps has to live somewhere else. It lives in the scale. How does a scale turn eight weights into eight integers?</p>
 
-### FP16: Half Precision
+</Act>
 
-FP16 uses 16 bits:
+<Act id="snap-to-a-grid" n={3} title="Snap to a grid" skill="snap" recap="To quantise a row: pick a step size s, divide every weight by s, round to the nearest whole number, store that. To read a weight back, multiply by s. No weight inside the grid is off by more than half a step. If every number is positive, a zero-point shifts the grid so no levels are wasted. The misses add up in the output, and nothing makes them cancel.">
 
-- **1 bit** sign
-- **5 bits** exponent (bias = 15), giving range $2^{-14}$ to $2^{15} = 32{,}768$
-- **10 bits** mantissa, giving ~3.3 decimal digits of precision
+Here is the plan. Pick a **step size** (also called the **scale**), call it *s*. Divide each weight by *s*, round to the nearest whole number, and store that whole number. Later, multiply by *s* to read the weight back.
 
-Half the bits, half the memory. But the reduced exponent range is a problem: the maximum representable value is only 65,504. In deep learning, loss values and gradient accumulations can easily exceed this, causing **overflow** (values becoming infinity). This is why mixed-precision training uses FP16 for forward/backward passes but keeps an FP32 master copy of the weights.
+<Choice
+  id="a3-half"
+  kind="predict"
+  skill="snap"
+  prompt="Inside the range the grid covers, what is the largest miss that rounding to the nearest level can make on any one weight?"
+  choices={[
+    { label: "A whole step", narrower: "A weight that lands exactly halfway between two levels is the worst case. How far is it from the nearer of the two?" },
+    { label: "It depends on the weight: big weights miss by more", narrower: "Rounding to the nearest whole number misses by at most 0.5 whatever the number is. Does the size of the weight change that?" },
+    { label: "Half a step", correct: true },
+  ]}
+>
 
-### BF16: Brain Float -- Google's Trick
+Half a step. The nearest level is never more than half the gap to the next one away. That is why a smaller step means a smaller error, and it is the number to keep in mind for the rest of the post.
 
-BF16 (Brain Floating Point) uses 16 bits differently:
+</Choice>
 
-- **1 bit** sign
-- **8 bits** exponent (bias = 127), same range as FP32!
-- **7 bits** mantissa, giving ~2.4 decimal digits of precision
+Here is the recipe worked by hand on one row of eight made-up weights. We use 4 bits, so each stored number is a whole number from −8 to 7.
 
-The genius insight: for deep learning, **dynamic range matters more than precision**. Neural network training produces values spanning many orders of magnitude (gradients can be $10^{-8}$ in one layer and $10^{3}$ in another). BF16 keeps the full FP32 range while sacrificing some precision. In practice, the rounding errors from 7 mantissa bits rarely affect model quality.
+<Steps
+  figure={<HandRow />}
+  caption="Eight weights, stored in 4 bits: the same arithmetic down each column."
+  illustrative="Made-up weights, the row this post keeps using."
+>
+<Step>
 
-BF16 is now the default for training large models on TPUs and modern NVIDIA GPUs (A100, H100).
+**Eight weights.** This is the row the rest of the post keeps using. We want to store each one as a whole number from −8 to 7.
 
-### INT8 and INT4: The Quantization Targets
+</Step>
+<Step>
 
-Integer formats are fundamentally different from floating point. There's no exponent -- every number is uniformly spaced:
+**The step size.** Let the biggest weight, 0.81, land on the biggest whole number, 7. One step is then 0.81 ÷ 7 = 0.1157. This is called **symmetric** quantisation, because the grid is centred on zero. (Only −7 to 7 are used this way, so the −8 is a spare.)
 
-- **INT8**: 256 discrete values, typically $[-128, 127]$ (signed) or $[0, 255]$ (unsigned)
-- **INT4**: 16 discrete values, typically $[-8, 7]$ (signed) or $[0, 15]$ (unsigned)
+</Step>
+<Step>
 
-The uniform spacing is both the strength and weakness. Floating-point numbers have higher density near zero (where most neural network weights live) and lower density for large values. Integers space everything evenly, which wastes precision on the tails of the distribution.
+**Divide.** Divide every weight by the step. The weight 0.42 is 3.63 steps.
 
-Use the explorer below to type any number and see exactly how it gets stored in each format, bit by bit:
+</Step>
+<Step>
 
-<div className="not-prose my-8">
-  <NumberFormatExplorer />
-</div>
+**Round.** Round to the nearest whole number. 3.63 becomes 4, and the 4 is what gets stored, in 4 bits. The biggest weight comes out as exactly 7.
 
-### Why This Matters for Quantization
+</Step>
+<Step>
 
-When we convert a model from FP16 to INT8, we're going from 65,536 possible values (per number) to 256 possible values. That's a 256x reduction in expressiveness. For INT4, it's 16 possible values -- a 4,096x reduction.
+**Multiply back.** To use the weight, multiply by the step: 4 × 0.1157 = 0.463. The weight was 0.42, so the miss is 0.043. Every miss is under half a step, 0.058.
 
-The entire field of quantization is about choosing **which** 16 (or 256) values to use, and **how** to map each weight to its closest representative.
+</Step>
+</Steps>
 
-## Post-Training Quantization (PTQ)
+That step size was one choice among many. Try others.
 
-The simplest approach: take a fully trained FP16 model and convert it to lower precision after training is complete. No retraining, no fine-tuning. Just map the weights.
+<Figure
+  width="wide"
+  caption="Each weight snaps to the nearest of the grid’s levels (the short grey lines). Drag the reach of the grid and watch the misses. Then find the reach with the least total error, and check it."
+  illustrative="Made-up weights."
+  invite="Make the total error as small as you can"
+>
+  <SnapToGrid />
+</Figure>
 
-### Symmetric Quantization
+Two things to notice. If the grid reaches too far, the levels are far apart and every weight misses by a lot. If it reaches too short, the biggest weights hit the edge and are squashed (their rings turn dashed). The least error sits a little inside the largest weight, because giving up a little on the biggest weight buys a finer grid for all the others.
 
-In symmetric quantization, we center the quantization grid at zero. The mapping is:
+One more case. Suppose every number is positive, as they are after a ReLU. A grid centred on zero wastes its negative half.
 
-<div className="math-display">
+<NumberAnswer
+  id="a3-waste"
+  skill="snap"
+  kind="apply"
+  prompt="All eight numbers are positive and the grid is centred on zero. How many of its 16 levels are negative, where no number can land?"
+  answer={8}
+  unit="levels"
+  label="Unused negative levels"
+  hints={{
+    "7": "The levels are −8, −7 and so on up to 7. Count the negative ones: −8 to −1.",
+    "16": "That is every level. Some of them are positive, and zero is neither. Which are negative?",
+    "0": "The numbers are all positive, so which levels can never be the nearest one to any of them?",
+  }}
+  narrower="The levels are the whole numbers −8 to 7, times the step. Count the ones below zero."
+>
 
-$$x_q = \text{round}\left(\frac{x}{s}\right)$$
+−8, −7, and so on up to −1: eight levels. Half the grid does nothing.
 
-</div>
+</NumberAnswer>
 
-where the **scale factor** $s$ is determined by the maximum absolute value of the tensor:
+The cure is a **zero-point**: a whole number *z*, stored beside the scale, that shifts the grid so the smallest number lands on the lowest level and the largest on the highest. This is **asymmetric** quantisation. Switch between the two.
 
-<div className="math-display">
+<Figure
+  caption="The same eight positive numbers on a grid centred on zero and on one with a zero-point. The grid with a zero-point has steps three times finer, and about a tenth of the error."
+  illustrative="Made-up numbers, all positive."
+  invite="Switch the grid"
+>
+  <ZeroPoint />
+</Figure>
 
-$$s = \frac{\max(|x|)}{2^{b-1} - 1}$$
+<Deep label="The formulas for symmetric and asymmetric quantisation" kind="maths">
 
-</div>
+Symmetric, for $b$ bits:
 
-To dequantize (reconstruct the approximate original value):
+$$s = \frac{\max|x|}{2^{b-1}-1}, \qquad x_q = \text{round}\!\left(\frac{x}{s}\right), \qquad \hat{x} = x_q \, s$$
 
-<div className="math-display">
+With $b = 8$ and a largest weight of 1.5: $s = 1.5 / 127 = 0.01181$, the weight 0.75 is stored as round(63.5) = 64, and reads back as 0.7559, a miss of 0.0059.
 
-$$\hat{x} = x_q \times s$$
+Asymmetric, with a zero-point $z$:
 
-</div>
+$$s = \frac{\max(x) - \min(x)}{2^b - 1}, \qquad z = \text{round}\!\left(\frac{-\min(x)}{s}\right), \qquad x_q = \text{round}\!\left(\frac{x}{s}\right) + z, \qquad \hat{x} = (x_q - z)\, s$$
 
-For example, quantizing to INT8 ($b = 8$):
-- If the maximum absolute weight is 1.5, then $s = 1.5 / 127 = 0.01181$
-- A weight of $0.75$ maps to $\text{round}(0.75 / 0.01181) = \text{round}(63.5) = 64$
-- Dequantized: $64 \times 0.01181 = 0.7559$ (error = 0.0059)
+The whole range $[0, 2^b - 1]$ of stored numbers now maps onto $[\min(x), \max(x)]$.
 
-The simplicity is appealing, but the symmetric constraint wastes quantization levels when the distribution isn't centered at zero.
+</Deep>
 
-### Asymmetric Quantization
+Now a claim that sounds reasonable.
 
-Asymmetric quantization adds a **zero-point** offset to handle distributions that aren't centered at zero:
+<Choice
+  id="a3-sure"
+  kind="sure"
+  skill="snap"
+  claim="Rounding errors are random, so they average out and do not matter."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: the misses have random signs, so they cancel in the output", narrower: "Switch the inputs in the figure below to ‘lined up’. Do the misses still cancel?" },
+    { label: "Whether they cancel depends on the inputs, and nothing in rounding makes sure they do", correct: true },
+    { label: "Each miss is too large to cancel against another", narrower: "All the misses here are under 0.06. Is it their size that decides the result, or their signs against the inputs?" },
+  ]}
+>
 
-<div className="math-display">
+One output of a layer is a sum over many weights, so the misses are added up after each is multiplied by its input. If the inputs have nothing to do with the misses they partly cancel. If they line up with them, every miss pushes the same way.
 
-$$x_q = \text{round}\left(\frac{x}{s}\right) + z$$
+The outlier row in the next act is a case to watch: five of its misses all point toward zero. Across a row of 4,096 weights, misses that cancel grow like √4,096 = 64 misses in size, and misses that line up grow like 4,096 of them.
 
-</div>
+</Choice>
 
-where:
+<Figure
+  caption="One output is the sum of each weight’s miss times its input. With typical inputs some misses cancel. With inputs that line up with the misses, none do."
+  illustrative="Made-up inputs. The misses are those of the row in the figure above, stored with the largest weight at the top level."
+  invite="Switch the inputs"
+>
+  <ErrorsAdd />
+</Figure>
 
-<div className="math-display">
+<Choice
+  id="a3-bytes"
+  role="callback"
+  kind="apply"
+  skill="memory"
+  prompt="The row of eight weights takes 16 bytes at 16 bits each. Stored as eight 4-bit numbers plus one 16-bit scale, how many bytes does it take?"
+  choices={[
+    { label: "4 bytes", narrower: "Eight 4-bit numbers are 32 bits, which is 4 bytes. But the scale has to be stored too. How many bits is it?" },
+    { label: "6 bytes", correct: true },
+    { label: "8 bytes", narrower: "Count the bits: eight 4-bit numbers and one 16-bit scale. Then divide by 8." },
+  ]}
+>
 
-$$s = \frac{\max(x) - \min(x)}{2^b - 1}, \quad z = \text{round}\left(\frac{-\min(x)}{s}\right)$$
+8 × 4 + 16 = 48 bits, which is 6 bytes. That is 2.7 times smaller than 16 bytes, not 4 times. The scale cost 2 bytes for only 8 weights. On a longer row one scale is shared by more weights, and the next act puts a number on it.
 
-</div>
+</Choice>
 
-Dequantization:
+<p className="sb-next">Every weight in that row was about the same size. What happens when one is not?</p>
 
-<div className="math-display">
+</Act>
 
-$$\hat{x} = (x_q - z) \times s$$
+<Act id="the-outlier" n={4} title="The outlier" skill="outlier" recap="One huge weight sets the step for its whole row, so the ordinary weights get a grid far too coarse for them and round to zero. Two cures: a separate scale for each short group of weights (16 bits per group, 0.125 bits a weight at groups of 128), and choosing where the grid ends with care, which trades rounding error against squashing the big weights.">
 
-</div>
+Put an outlier into the row: replace the 0.81 with 6.0. Store the row again with the same recipe, the biggest weight at the top level.
 
-The zero-point $z$ shifts the quantization grid so that the full $[0, 2^b - 1]$ integer range maps exactly to the $[\min(x), \max(x)]$ range of the original values. This is more expressive -- we don't waste levels on a part of the range the weights don't use.
+<NumberAnswer
+  id="a4-collapse"
+  skill="outlier"
+  kind="predict"
+  prompt="The biggest weight is now 6.0, so the step is 6.0 ÷ 7 = 0.857. Of the seven ordinary weights (0.42, −0.17, 0.06, −0.55, 0.33, −0.74 and 0.21), how many are stored as exactly 0?"
+  answer={5}
+  label="Weights stored as 0"
+  hints={{
+    "7": "Divide each weight by 0.857. The two biggest, −0.55 and −0.74, give −0.64 and −0.86. Is each of those closer to 0 or to −1?",
+    "0": "Divide 0.42 by 0.857. The answer is 0.49. Which whole number is that nearer to?",
+    "2": "That is how many are not zero. The question asks how many are zero.",
+  }}
+  narrower="Divide each ordinary weight by 0.857 and round to the nearest whole number. How many come out as 0?"
+>
 
-Drag the bit slider in the visualization below to see how quantization bins overlay onto a real weight distribution, and toggle between symmetric and asymmetric modes:
+Five. The step is 0.857, more than the size of most of the weights. Only −0.55 and −0.74 are big enough to reach −1. The other five round to 0 and are lost.
 
-<div className="not-prose my-8">
-  <QuantizationDemo />
-</div>
+</NumberAnswer>
 
-### Per-Tensor vs. Per-Channel vs. Per-Group
+<Figure
+  width="wide"
+  caption="The row with the 6.0 in it. The grid now reaches out to the outlier, so its levels are 0.857 apart, and the ordinary weights, in a few tenths, fall between them. Drag the grid’s reach in to help them, and watch what happens to the 6.0."
+  illustrative="Made-up weights."
+  invite="Try to save the ordinary weights"
+>
+  <SnapToGrid outlier toggle />
+</Figure>
 
-The scale factor $s$ doesn't have to be computed over the entire tensor. Finer granularity means better approximation:
+The rounding erased about 39% of the squared size of the seven ordinary weights. In the ordinary row the same recipe lost about 1% of it. One large number set the step for all eight.
 
-**Per-tensor**: One scale factor for the entire weight matrix. Cheapest to store (1 extra number per matrix), but the most lossy. A single outlier weight forces all other weights into a coarser grid.
+There are two cures.
 
-**Per-channel** (per-row or per-column): One scale factor per output channel. For a weight matrix $W \in \mathbb{R}^{m \times n}$, we store $m$ scale factors instead of 1. Much better accuracy because each row can adapt to its own range.
+### Cure one: smaller groups
 
-**Per-group**: Split each row into groups of $g$ elements (typically $g = 128$) and compute a separate scale for each group. This is the standard in modern 4-bit quantization (GPTQ, AWQ) because it balances storage overhead with quality.
+Give each short run of weights its own scale. Only the group that holds the outlier gets a coarse grid.
+
+<Figure
+  caption="The row with the outlier, stored with one scale, two or four. The green ticks are each group’s own levels."
+  illustrative="Made-up weights."
+  invite="Split the row into groups"
+>
+  <SplitRow />
+</Figure>
+
+The error falls from 0.470 to 0.302 to 0.095. The price is the scales. Each group stores one more number.
+
+<NumberAnswer
+  id="a4-bits"
+  skill="outlier"
+  kind="apply"
+  prompt="Groups of 4 weights, each weight stored in 4 bits, each group with one 16-bit scale. How many bits does each weight cost, on average?"
+  answer={8}
+  unit="bits"
+  label="Bits per weight"
+  hints={{
+    "4": "That leaves out the scales. Each group of 4 also stores a 16-bit scale. Share it between the 4 weights.",
+    "20": "That adds the whole 16-bit scale to one weight. The scale is shared by 4 weights.",
+    "4.25": "That shares the scale between 64 weights. Here a group has only 4.",
+  }}
+  narrower="One group is 4 × 4 = 16 bits of weights plus a 16-bit scale. Divide by the 4 weights."
+>
+
+A group is 4 × 4 = 16 bits of weights plus 16 bits of scale, so 32 bits for 4 weights: 8 bits each. Groups this small cost more than the weights themselves.
+
+</NumberAnswer>
+
+A real row is thousands of weights long, and real groups are 32 to 128 long. Then the scale is a small extra. It is the same sum: 4 bits plus 16 bits shared by the group.
+
+<Figure
+  caption="The cost of one 16-bit scale per group of weights, and what it does to the size of a model with 7 billion weights."
+  invite="Change the group size"
+>
+  <GroupCost />
+</Figure>
+
+Three levels of granularity have names. **Per-tensor** means one scale for a whole weight matrix: cheapest, and the most exposed to outliers. **Per-channel** means one scale for each row of the matrix. **Per-group** means one scale for each run of, say, 128 weights inside a row. The AWQ paper uses groups of 128 throughout; llama.cpp’s simplest 4-bit format, Q4_0, uses 32. Here is per-group quantisation in code.
+
+<Deep label="Per-group quantisation in PyTorch (33 lines)">
 
 ```python
 import torch
@@ -230,24 +502,49 @@ W_q, scales, W_approx = per_group_quantize(W, bits=4, group_size=128)
 
 mse = ((W - W_approx) ** 2).mean()
 print(f"MSE: {mse:.6f}")
-print(f"Scales shape: {scales.shape}")  # (4096, 32) — 32 groups per row
+print(f"Scales shape: {scales.shape}")  # (4096, 32): 32 groups per row
 print(f"Memory: weights = {W_q.numel() * 4 / 8 / 1e6:.1f} MB, "
       f"scales = {scales.numel() * 2 / 1e6:.2f} MB")
 ```
 
-The per-group overhead is small: for group size 128 in INT4, the scales add about 1.6% extra memory (one FP16 scale per 128 four-bit weights = 16 bits per 512 bits = 3.1%).
+</Deep>
 
-### Calibration: Finding the Right Scale
+With a group of 128 the scales add 16 ÷ 128 = 0.125 bits to each 4-bit weight, about 3.1% more memory.
 
-A subtle but critical detail: **how do you determine the range** $[\min(x), \max(x)]$ to quantize into?
+### Cure two: choose where the grid ends
 
-**Min-max calibration**: Use the actual min and max of the weight tensor. Simple, but outliers can stretch the range and waste precision on the bulk of the distribution.
+The other cure is to choose the range the grid covers. If a few weights are rare and extreme, give them up: squash them to the edge of the grid and keep a finer grid for everyone else. This is called **calibration**. Weights beyond the edge lose their excess, and the grid inside gets finer. The question is how far in to go.
 
-**Percentile calibration**: Clip the range to the 99.99th percentile. Sacrifices accuracy on the outliers (which are rare) to improve accuracy on the rest.
+<Figure
+  width="wide"
+  caption="128 made-up weights with two outliers, and the error you get for each place the grid can end. The curve falls as the grid tightens, then rises as the outliers are squashed. Drag along it, then find the lowest point."
+  illustrative="Made-up weights with a bell-shaped spread of 0.05, two planted outliers and the same 4-bit grid."
+  invite="Find the lowest point of the curve"
+>
+  <ClipSearch />
+</Figure>
 
-**MSE-optimal calibration**: Search for the clipping threshold that minimizes the mean squared error between original and quantized weights. This is what most modern frameworks use.
+<Choice
+  id="a4-clip"
+  kind="explain"
+  skill="outlier"
+  prompt="As you pull the end of the grid in from the largest weight, the error falls and then rises. Why does it rise?"
+  choices={[
+    { label: "Weights beyond the edge are squashed onto it, and that miss grows as the edge moves in", correct: true },
+    { label: "The levels get further apart as the grid shrinks, so every weight misses by more", narrower: "Look at the green ticks in the figure as you drag the edge inward. Do the levels move closer together or further apart?" },
+    { label: "Fewer levels are left as the edge moves in, so fewer weights can be stored well", narrower: "The grid always has the same 16 levels. What happens to a weight that sits beyond the last one?" },
+  ]}
+>
 
-**Entropy calibration** (KL divergence): Minimize the KL divergence between the original weight distribution and the quantized distribution. Used in TensorRT.
+Inside the edge, a tighter grid means a smaller step and a smaller error. Outside it, every weight is squashed onto the last level and misses by the whole distance it sticks out. Tightening helps the first and hurts the second. The best edge is where the two cancel.
+
+</Choice>
+
+On this row the best edge gives about a sixth less error than putting the edge at the largest weight: 2.09 against 2.50. That is real but modest. Groups do more, and that is why they are standard.
+
+Ways to choose the edge include the true minimum and maximum (**min-max**), a high percentile such as the 99.99th, a search for the lowest mean squared error, which the code below does, and minimising the KL divergence between the original and quantised distributions, which TensorRT uses.
+
+<Deep label="Searching for the clipping point with the least error (21 lines)">
 
 ```python
 def mse_optimal_clip(weights: torch.Tensor, bits: int = 8, num_candidates: int = 200):
@@ -273,34 +570,127 @@ def mse_optimal_clip(weights: torch.Tensor, bits: int = 8, num_candidates: int =
     return best_clip, best_mse
 ```
 
-## Quantization-Aware Training (QAT)
+</Deep>
 
-PTQ works well for INT8 but struggles with INT4 -- the precision loss is too large. **Quantization-Aware Training** addresses this by inserting quantization into the training loop itself, allowing the model to learn weights that are robust to quantization noise.
+Before moving on, do one by hand.
 
-### The Core Problem: Rounding is Non-Differentiable
+<NumberAnswer
+  id="a4-cb"
+  role="callback"
+  skill="snap"
+  kind="apply"
+  prompt="With the 6.0 in the row the step is 0.857. What whole number is stored for the weight −0.55?"
+  answer={-1}
+  label="Stored number"
+  hints={{
+    "0": "−0.55 ÷ 0.857 = −0.64. Is −0.64 nearer to 0 or to −1?",
+    "-0.857": "That is what it reads back as. The question asks for the whole number that is stored.",
+    "-0.64": "That is the weight divided by the step. The stored number is that rounded to a whole number.",
+  }}
+  narrower="Divide −0.55 by 0.857, then round to the nearest whole number."
+>
 
-The quantize function contains `round()`, which has zero gradient almost everywhere (the derivative of a step function is zero between steps and undefined at steps). If we naively insert quantization into the forward pass, gradients won't flow through it, and training stops working.
+−0.55 ÷ 0.857 = −0.64, which rounds to −1. It reads back as −0.857, a miss of 0.31, more than half the weight.
 
-### The Straight-Through Estimator (STE)
+</NumberAnswer>
 
-The solution is a beautiful hack from Bengio et al. (2013). During the:
+<p className="sb-next">Both cures work on a model that is already trained: we look at the weights and round them as well as we can. Could the model instead be taught, during training, to expect the rounding?</p>
 
-- **Forward pass**: Apply real quantization. The network sees quantized weights and learns to work with them.
-- **Backward pass**: Pretend the quantization didn't happen. Pass the gradient straight through as if it were an identity function.
+</Act>
 
-Formally, let $Q(x)$ be the quantize operation. The STE approximates:
+<Act id="training-through-a-staircase" n={5} title="Training through a staircase" skill="ste" recap="Rounding is a staircase, flat almost everywhere, so its slope is zero and no gradient can pass through it. Quantisation-aware training keeps full-precision weights, rounds them in the forward pass, and in the backward pass pretends the slope is 1. This is the straight-through estimator (Bengio et al., 2013).">
 
-<div className="math-display">
+Everything so far rounded a model after it was trained. The model never knew. What if training included the rounding? Then the forward pass would use rounded weights, and the model would learn to do well with them. This is **quantisation-aware training**, or QAT.
 
-$$\frac{\partial Q(x)}{\partial x} \approx 1$$
+Training needs a **gradient**: for each weight, the answer to “if this weight went up a little, would the loss go down?” The weight is then nudged that way. Here is the trouble.
 
-</div>
+<Choice
+  id="a5-predict"
+  kind="predict"
+  skill="ste"
+  prompt="A weight sits at 0.24, and the grid has steps of 0.25, so the weight is used as 0.25. Each step the gradient says “go up a little”. If the backward pass uses the true slope of rounding, where is the weight you keep after ten steps?"
+  choices={[
+    { label: "About 0.34, a little higher each step", narrower: "The nudge is the gradient times the slope of rounding. What is the slope of a flat step of the staircase?" },
+    { label: "0.50, because rounding jumps to the next level", narrower: "The weight can only jump to the next level if the stored number crosses the halfway point. Can it move at all if it gets a zero nudge?" },
+    { label: "Still 0.24", correct: true },
+  ]}
+>
 
-This is mathematically unjustified -- the true gradient is zero -- but it works spectacularly well in practice. The intuition is that even though the gradient doesn't perfectly describe the quantized landscape, it points in roughly the right direction, and SGD is robust to noisy gradients.
+Still 0.24. Between jumps, rounding is flat: 0.24 and 0.26 are both used as 0.25, so a nudge changes nothing in the output. A flat line has a slope of zero, and the gradient is built by multiplying slopes, so one zero cancels everything.
 
-### Fake Quantization Nodes
+</Choice>
 
-In practice, QAT is implemented by inserting "fake quantization" nodes into the computation graph. These nodes quantize-then-dequantize in the forward pass (simulating the precision loss) but use the STE in the backward pass:
+<Steps
+  figure={<Staircase />}
+  caption="Rounding to the nearest quarter, its slope, and the pretend slope."
+>
+<Step>
+
+**A staircase.** Rounding to the nearest quarter is flat between jumps. The weight 0.24 and the weight 0.26 are both stored as 0.25.
+
+</Step>
+<Step>
+
+**Its slope.** The slope of a flat line is zero, so the slope of rounding is zero almost everywhere. At each jump it is not defined at all (the open circles). The chain rule multiplies slopes from the loss back to the weight, so one zero wipes out the whole gradient. The weight never gets a nudge.
+
+</Step>
+<Step>
+
+**A pretend slope.** The fix is a hack from Bengio, Léonard and Courville (2013), the **straight-through estimator**. Going forward, round for real. Going backward, act as if rounding were the straight line, with a slope of 1. The gradient passes straight through.
+
+</Step>
+</Steps>
+
+The weight that is updated is a full-precision copy, called the master weight. Rounding is applied only on the way forward. So a small push each step piles up in the master weight until it crosses a halfway point, and then the weight that is used jumps.
+
+<Figure
+  caption="The same request, “go up by 0.05”, made of a weight at 0.24 on a grid of steps of 0.25. The ring is the master weight, the green dot is the weight that is used. Dashed lines are the halfway points."
+  illustrative="A toy with one weight and a constant request of +0.05 a step."
+  invite="Take steps"
+>
+  <TrainOnStaircase />
+</Figure>
+
+<NumberAnswer
+  id="a5-steps"
+  skill="ste"
+  kind="apply"
+  prompt="With the pretend slope, each step moves the master weight up by 0.05, starting at 0.24. On which step does the weight that is used jump from 0.25 to 0.50? The halfway point is 0.375."
+  answer={3}
+  unit="steps"
+  label="Step number"
+  hints={{
+    "2": "After 2 steps the master weight is 0.24 + 0.05 + 0.05 = 0.34. Is that past 0.375?",
+    "4": "After 3 steps the weight is 0.39. Is that already past 0.375?",
+    "1": "After 1 step the weight is 0.29. Is that past 0.375?",
+  }}
+  narrower="Add 0.05 to 0.24 again and again. Stop when the total is past 0.375."
+>
+
+0.24, then 0.29, 0.34 and 0.39: on the third step the master weight passes 0.375 and the weight used jumps to 0.50.
+
+</NumberAnswer>
+
+<Choice
+  id="a5-sure"
+  kind="sure"
+  skill="ste"
+  claim="The pretend slope is not the real slope, so training with it cannot work."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "It is not exact, but it points the right way, and small pushes add up in the master copy", correct: true },
+    { label: "Nothing: the true slope is zero, so any other slope is simply wrong and training cannot work", narrower: "Training this way is standard practice. What does the pretend slope tell the weight about which direction to move?" },
+    { label: "It works only because the forward pass does not round, so the model never sees the grid", narrower: "The forward pass does round, for real. That is what teaches the model to work with a grid." },
+  ]}
+>
+
+The estimate is biased, and nobody claims otherwise. But the forward pass rounds for real, so the loss the model sees is the loss of the quantised model, and the pretend slope nudges the weights in the direction that would reduce it. In practice it works well.
+
+</Choice>
+
+In practice QAT is built with **fake quantisation** nodes. In the forward pass a node rounds and immediately multiplies back, so the model sees the precision loss. In the backward pass it passes the gradient through unchanged.
+
+<Deep label="Fake quantisation with a straight-through estimator (41 lines)">
 
 ```python
 import torch
@@ -346,7 +736,11 @@ class QATLinear(nn.Module):
         return nn.functional.linear(x, w_q, self.linear.bias)
 ```
 
-The training loop then looks normal -- the quantization noise is baked into every forward pass, and the model adapts:
+</Deep>
+
+The training loop looks ordinary. The rounding is built into every forward pass.
+
+<Deep label="The training loop">
 
 ```python
 model = SomeModel()  # Replace linear layers with QATLinear
@@ -362,51 +756,109 @@ for batch in dataloader:
 export_quantized(model)
 ```
 
-### QAT vs PTQ: When to Use Which
+</Deep>
 
-**PTQ** is preferred when:
-- You have a pre-trained model and can't afford retraining
-- You're targeting INT8 (where PTQ usually works fine)
-- Latency of deployment matters more than maximum accuracy
+When to use which:
 
-**QAT** is preferred when:
-- You need INT4 or lower precision
-- You're training from scratch anyway
-- Maximum accuracy at a given precision is critical
+| <span className="sr-only">Situation</span> | Post-training quantisation | Quantisation-aware training |
+|---|---|---|
+| Prefer it when | you have a trained model and cannot afford to train again, or you are targeting 8 bits | you need 4 bits or fewer and can afford the training, or you are training anyway |
+| Cost | none beyond a little calibration data | a training run |
 
-In practice, most deployed LLMs use **PTQ** with advanced methods (GPTQ, AWQ) that approach QAT quality without requiring retraining.
+Plain rounding to 4 bits does cost noticeable quality, as the scoreboard in Act 7 shows. The next two acts are post-training methods that close most of that gap without any training.
 
-## GPTQ: One-Shot Weight Quantization via Hessian Information
+<p className="sb-next">Training is not always an option. It needs the data, the compute and the time. Can a finished model be rounded more cleverly than one weight at a time?</p>
 
-GPTQ (Frantar et al., 2022) is the method that made 4-bit LLM quantization practical. It achieves near-lossless INT4 quantization without any retraining, processing one layer at a time using second-order (Hessian) information to minimize quantization error.
+</Act>
 
-### The Optimal Brain Quantization Framework
+<Act id="repaying-the-error" n={6} title="Repaying the error" skill="gptq" recap="GPTQ rounds one weight at a time and repays each rounding error by adjusting the weights not yet rounded, so that the layer’s outputs on the calibration inputs stay close to the original. It does not make each weight closer to its original value. It makes the layer’s output closer.">
 
-GPTQ builds on a beautiful theoretical framework. The key insight: when you quantize a weight, you introduce an error. But you can **compensate** for that error by slightly adjusting the remaining unquantized weights.
+Rounding each weight on its own ignores something: the weights act together. A layer’s output is a sum, and a miss in one weight can be cancelled by a change in another.
 
-Consider a single linear layer with weight matrix $W$ and a calibration dataset that produces input features $X$. The layer's output is $WX$. After quantizing $W$ to $\hat{W}$, we want to minimize:
+Here is a layer with three weights. We feed it four made-up inputs and look at four outputs. The grid has steps of 0.25.
 
-<div className="math-display">
+<Choice
+  id="a6-what"
+  kind="predict"
+  skill="gptq"
+  prompt="You round the first weight down, and the outputs come out too small. The other two weights have not been rounded yet. What could they do about it?"
+  choices={[
+    { label: "Nothing. Each weight is rounded on its own", narrower: "Rounding the first weight changed the outputs. Can a change to another weight also change the outputs?" },
+    { label: "Be rounded too, and hope the misses cancel", narrower: "That is rounding one by one. Act 3 showed nothing makes the misses cancel. Is there anything better to do while two weights are still free?" },
+    { label: "Change, so the outputs move back to where they were", correct: true },
+  ]}
+>
 
-$$\mathcal{L} = \| WX - \hat{W}X \|_2^2$$
+The two free weights can take up the slack. Any change to them moves the outputs too, so the right change cancels most of the shortfall. That is the whole idea of GPTQ.
 
-</div>
+</Choice>
 
-This is the **output reconstruction error** -- we don't care about individual weight errors, only about how well the layer's output is preserved.
+<Stepper
+  labels={["The layer", "Round 1", "Repay", "Round 2", "Round 3"]}
+  figure={<RepayLayer />}
+  caption="GPTQ on a layer of three weights. Each output is the weights times one row of inputs, added up. Step through it, and in step 3 try the repayment yourself."
+  illustrative="Made-up weights and inputs, chosen so the arithmetic can be checked by hand."
+  width="wide"
+/>
 
-For a single weight $w_{ij}$, the optimal quantization (accounting for the effect on all other weights via the Hessian $H = 2XX^T$) gives the update rule:
+What happened, in words. After rounding weight 1, the layer’s outputs were too low by 0.12, 0.24 and 0.12. Weight 2 and weight 3 were still free, and each one changes the outputs by its column of inputs. GPTQ picks the changes to weights 2 and 3 that leave the smallest total error in the four outputs. Then it rounds weight 2, repays with weight 3, and rounds weight 3.
 
-<div className="math-display">
+How does it pick the changes? The answer is in the inputs. How much an output moves when a weight moves depends on the inputs that weight meets, and how the inputs of different weights move together. Both are captured by one matrix built from the inputs, $H = 2XX^\top$, the **Hessian** of the layer’s error. In this post the Hessian is only the answer to “which nudges are cheapest”.
 
-$$\delta_j = -\frac{w_j - \text{quant}(w_j)}{[H^{-1}]_{jj}} \cdot (H^{-1})_{:,j}$$
+<NumberAnswer
+  id="a6-round"
+  role="callback"
+  skill="snap"
+  kind="apply"
+  prompt="The grid has steps of 0.25. To what value is the first weight, 0.62, rounded?"
+  answer={0.5}
+  label="Rounded weight"
+  hints={{
+    "0.75": "0.62 is between 0.50 and 0.75. Which of the two is nearer?",
+    "0.62": "The stored value has to be a level of the grid, a multiple of 0.25.",
+    "2": "That is the whole number that is stored: 2 steps. The question asks for the value it stands for, 2 × 0.25.",
+  }}
+  narrower="Divide 0.62 by 0.25 and round to a whole number. Then multiply by 0.25 again."
+>
 
-</div>
+0.62 ÷ 0.25 = 2.48, which rounds to 2, and 2 × 0.25 = 0.50.
 
-where $\delta_j$ is the correction applied to all remaining unquantized weights in the row after quantizing column $j$. This is the **optimal error compensation** -- it redistributes the quantization error across the remaining weights to minimize the overall layer output error.
+</NumberAnswer>
 
-### The Algorithm
+<Choice
+  id="a6-flaw"
+  kind="flaw"
+  skill="gptq"
+  claim="GPTQ makes each weight closer to its original value than plain rounding does."
+  prompt="What is wrong with this?"
+  choices={[
+    { label: "Nothing: repaying an error means moving the weight back towards where it started", narrower: "Look at the last step of the figure. Weight 2 started at 0.36 and ended at 0.50. Plain rounding stored it at 0.25. Which is nearer to 0.36?" },
+    { label: "It makes the layer’s outputs closer. Some weights end up further from their originals", correct: true },
+    { label: "It only works on the first weight of the row", narrower: "Every weight except the last gets its error repaid by the ones after it. Did the figure repay more than once?" },
+  ]}
+>
 
-GPTQ processes each row of the weight matrix independently, quantizing one column at a time:
+In the figure, plain rounding stored weight 2 at 0.25, a miss of 0.11, and GPTQ stored it at 0.50, a miss of 0.14. The weights in total moved further from their originals (0.31 against 0.28). But the outputs moved much less: the error in the four outputs fell from 0.30 to 0.018. The target was never the weights. It was what they compute.
+
+</Choice>
+
+The full algorithm, in the form the GPTQ paper gives it, runs one layer at a time.
+
+1. Run about 128 calibration samples through the model and collect each layer’s inputs $X$.
+2. Compute the layer’s Hessian $H = 2XX^\top$ and its inverse (the paper uses a Cholesky decomposition, which is numerically stable).
+3. For each row of the weight matrix, round one weight at a time. After each one, spread its rounding error over the weights not yet rounded, using $H^{-1}$.
+
+<Deep label="The update rule" kind="maths">
+
+After rounding weight $j$ with error $w_j - \text{quant}(w_j)$, every weight still free is shifted by
+
+$$\delta = -\frac{w_j - \text{quant}(w_j)}{[H^{-1}]_{jj}} \cdot (H^{-1})_{:,j}$$
+
+This is the exact least-squares repayment, for a layer whose error is $\|WX - \hat{W}X\|_2^2$. It comes from the Optimal Brain Surgeon framework, applied to quantisation in Optimal Brain Compression (Frantar, Singh and Alistarh, 2022). GPTQ (Frantar, Ashkboos, Hoefler and Alistarh, 2022) made it fast enough for large models by rounding the columns in the same order for every row, and by working with a Cholesky factor of $H^{-1}$.
+
+</Deep>
+
+<Deep label="One row of GPTQ in PyTorch (36 lines)">
 
 ```python
 def gptq_quantize_row(w_row, H_inv, bits=4, group_size=128):
@@ -447,60 +899,68 @@ def gptq_quantize_row(w_row, H_inv, bits=4, group_size=128):
     return w_q
 ```
 
-The full GPTQ algorithm:
+</Deep>
 
-1. **Collect calibration data**: Run ~128 samples from the training set through the model to compute activation statistics.
-2. **Compute the Hessian**: For each layer, $H = 2XX^T$ where $X$ is the input activation matrix.
-3. **Compute the inverse Hessian**: $H^{-1}$ using Cholesky decomposition (numerically stable).
-4. **Quantize column-by-column**: For each row, quantize weights one at a time, applying the optimal error compensation after each quantization.
+GPTQ can quantise a model with 175 billion parameters in about four GPU hours (Frantar et al., 2022). In the AWQ paper’s comparison, 4-bit GPTQ on Llama 2 7B raises perplexity from 5.47 to 5.69, against 5.73 for plain rounding (Lin et al., 2023). Act 7 draws the whole scoreboard.
 
-### Why GPTQ Works So Well
+<p className="sb-next">GPTQ repays errors after the rounding. Is there anything to do before it, to make the errors matter less? That depends on whether every weight matters equally.</p>
 
-The key insight is that not all weights are equally important. A weight connected to a frequently-activated feature has a larger effect on the output than a weight connected to a rarely-used feature. The Hessian $H = 2XX^T$ captures this: features with high activation variance get large diagonal entries in $H$, which means the algorithm is more conservative when quantizing their associated weights.
+</Act>
 
-GPTQ processes a 7B model in about 4 hours on a single GPU. The resulting INT4 model typically has less than 0.5 perplexity increase over the FP16 baseline -- a remarkable achievement for a method that never retrains.
+<Act id="not-all-weights-are-equal" n={7} title="Not all weights are equal" skill="awq" recap="The damage a rounding miss does to the output is the miss times the input the weight meets. AWQ finds the input channels that are usually large and scales their weights up (and their inputs down by the same factor), which leaves the output unchanged and makes the grid effectively finer for those weights. It picks how hard to scale by a grid search (Lin et al., 2023).">
 
-## AWQ: Activation-Aware Weight Quantization
+A layer’s output is a sum of weights times inputs. A rounding miss in a weight is multiplied by the input that weight meets.
 
-AWQ (Lin et al., 2023) takes a different approach to the same problem. Instead of compensating for errors after quantization (like GPTQ), AWQ identifies the most important weights **before** quantization and protects them.
+<Choice
+  id="a7-predict"
+  kind="predict"
+  skill="awq"
+  prompt="Two weights are both 0.06, and both are rounded to 0.116, a miss of 0.056. One multiplies an input that is usually around 30. The other multiplies an input that is usually around 0.5. Which rounding does more damage to the layer’s output?"
+  choices={[
+    { label: "The weight that meets the input around 0.5", narrower: "The damage is the miss times the input. Which input makes a miss of 0.056 bigger: 0.5 or 30?" },
+    { label: "Both the same, because the misses are equal", narrower: "The output is weight times input. Equal misses times very different inputs: is the result equal?" },
+    { label: "The weight that meets the input around 30", correct: true },
+  ]}
+>
 
-### The Observation: Not All Weights Are Equal
+0.056 × 30 = 1.7, against 0.056 × 0.5 = 0.03: sixty times the damage from the same miss.
 
-Consider a weight matrix $W$ and input activations $X$. Some weights consistently multiply large activations -- these are **salient weights**. Quantizing them aggressively causes disproportionate output error. Other weights multiply near-zero activations and can be quantized aggressively with minimal impact.
+</Choice>
 
-AWQ identifies salient weight channels by looking at the activation magnitudes:
+**AWQ** (Activation-aware Weight Quantisation, Lin et al., 2023) starts from that. It looks at the inputs on a small calibration set and finds which input channels are usually large. The authors report that a small fraction of weights, about 0.1% to 1%, matter far more than the rest, and that keeping only 1% of them in 16 bits cuts the error sharply.
 
-<div className="math-display">
+Keeping a few weights in 16 bits is awkward for hardware. AWQ’s idea is neater: make the busy weights **bigger before rounding**, and make their inputs smaller by the same amount. The product does not change. But a bigger weight sits in a grid whose steps are, relative to it, smaller.
 
-$$\text{saliency}_j = \frac{1}{N} \sum_{i=1}^{N} |X_{ij}|$$
+<Figure
+  width="wide"
+  caption="The same row as before. The fifth input is large (30). Scale its weight up and its input down by the same factor: the product stays 1.80, but its miss shrinks. Go too far and it becomes the largest weight in the group, and everyone’s step grows."
+  illustrative="Made-up weights and inputs. The row is the one used throughout, stored in 4 bits with one scale."
+  invite="Scale the busy column up"
+>
+  <ProtectColumn />
+</Figure>
 
-</div>
+<NumberAnswer
+  id="a7-same"
+  skill="awq"
+  kind="try"
+  prompt="Scale the busy column by 2: the weight 0.06 becomes 0.12 and its input 30 becomes 15. What is the new weight times the new input?"
+  answer={1.8}
+  label="0.12 × 15"
+  hints={{
+    "3.6": "The input went down as the weight went up. Multiply 0.12 by 15, not by 30.",
+    "0.9": "Check the multiplication: 0.12 × 15 = 1.2 + 0.6. It equals the old product.",
+  }}
+  narrower="Multiply 0.12 by 15: 0.12 × 10 is 1.2, and 0.12 × 5 is 0.6."
+>
 
-Channels with high average activation magnitude are salient. Typically, only 1-3% of channels are salient, but they're responsible for a disproportionate fraction of the output.
+0.12 × 15 = 1.8, the same as 0.06 × 30. Scaling up and dividing down cancels exactly, so the layer’s output does not change. Only the rounding does: the grid around 0.12 is, relative to the weight, half as coarse as the grid around 0.06.
 
-### The Per-Channel Scaling Trick
+</NumberAnswer>
 
-The naive approach would be to keep salient weights in higher precision (mixed-precision), but that complicates hardware implementation. AWQ's insight is more elegant: **scale the salient weight channels** before quantization.
+How far to scale? Too little does nothing. Too much makes the scaled weight the biggest in its group, which stretches the grid for every other weight in it. AWQ searches for the best setting. It uses the average size of each channel’s inputs, $s_X$, and sets the scale to $s_X^{\alpha}$. The single number $\alpha$ is tried on a grid of 20 values between 0 and 1, and the value with the least output error is kept.
 
-For a salient channel $j$, multiply the weight column $W_{:,j}$ by a scale factor $s_j > 1$ before quantization, and divide the corresponding activation column by $s_j$ to preserve the output:
-
-<div className="math-display">
-
-$$W_{:,j} X_{j,:} = (s_j \cdot W_{:,j}) \cdot \left(\frac{1}{s_j} \cdot X_{j,:}\right)$$
-
-</div>
-
-Mathematically, the output is identical. But the quantization error changes! Scaling up a weight before quantization makes the quantization grid finer relative to the weight's original magnitude, effectively giving salient weights higher precision.
-
-The optimal scale factor for channel $j$ can be found by grid search:
-
-<div className="math-display">
-
-$$s_j^* = \arg\min_{s_j} \| Q(s_j \cdot W_{:,j}) \cdot \frac{1}{s_j} \cdot X_{j,:} - W_{:,j} \cdot X_{j,:} \|_2^2$$
-
-</div>
-
-In practice, AWQ uses a power function $s_j = (\text{saliency}_j)^\alpha$ where $\alpha$ is a hyperparameter (typically 0.5).
+<Deep label="AWQ’s scale search in PyTorch (52 lines)">
 
 ```python
 import torch
@@ -557,64 +1017,109 @@ def per_group_quantize_dequantize(W, bits, group_size):
     return W_deq
 ```
 
-### AWQ vs GPTQ
+</Deep>
+
+GPTQ and AWQ attack the same problem from two ends.
 
 | <span className="sr-only">Method</span> | GPTQ | AWQ |
 |---|------|-----|
-| **Approach** | Compensate errors after quantization | Protect important weights before quantization |
-| **Uses** | Hessian (second-order) information | Activation magnitude (first-order) |
-| **Speed** | Slower (column-by-column processing) | Faster (single forward pass per layer) |
-| **Quality** | Slightly better at 3-bit | Slightly better at 4-bit |
-| **Hardware** | General | Optimized for GPU inference |
+| **Approach** | Round, then repay each error | Protect the weights that matter, then round |
+| **Uses** | The Hessian of the layer’s error, built from the inputs | The average size of each input channel |
 
-In practice, both methods achieve comparable quality. The chart below compares them head-to-head against the naive round-to-nearest baseline:
+Here is how they score. Perplexity measures how surprised a model is by text it has not seen: lower is better. The numbers are measured on WikiText-2 with a scale for every 128 weights.
 
-<div className="not-prose my-8">
-  <PerplexityVsBits />
-</div>
+<Figure
+  caption="How much higher each method’s perplexity is than the 16-bit model, at 4 and 3 bits per weight. From Table 4 of Lin et al. (2023), which compares plain rounding, GPTQ and AWQ."
+  invite="Switch the model"
+>
+  <Scoreboard />
+</Figure>
 
-The takeaway: at 4 bits, both GPTQ and AWQ achieve perplexity within 2-3% of FP16. Below 4 bits, the gap widens, and method choice matters more. Above 4 bits, even naive rounding works well enough.
+<Choice
+  id="a7-board"
+  kind="try"
+  skill="awq"
+  prompt="Which statement do the bars support, for both models?"
+  choices={[
+    { label: "GPTQ beat plain rounding at every width", narrower: "Switch to LLaMA 7B and look at GPTQ at 4 bits. Is its bar shorter than the rounding bar?" },
+    { label: "Going from 4 to 3 bits costs about the same for every method", narrower: "Compare the 3-bit bars with the 4-bit bars for plain rounding. Is the 3-bit bar only a little longer?" },
+    { label: "AWQ beat plain rounding at both widths", correct: true },
+  ]}
+>
 
-## GGUF and llama.cpp: Quantization for Everyone
+AWQ’s bar is the shortest of the three in all four groups. GPTQ’s is sometimes longer than plain rounding’s (LLaMA 7B), so a method that is better on average is not guaranteed to be better on every model. And every method loses several times more in going from 4 to 3 bits than in going from 16 to 4. The edge case at the end of the post comes back to that.
 
-Theory is beautiful, but what do practitioners actually use to run quantized models? The answer, for most people, is **llama.cpp** and its **GGUF** format.
+</Choice>
 
-### The llama.cpp Revolution
+The same trap shows up for the numbers that flow through a model, not only for its weights.
 
-In March 2023, Georgi Gerganov released llama.cpp -- a C/C++ implementation of LLaMA inference that runs on CPUs. No GPU required. No Python. No PyTorch. Just pure C code that loads quantized model weights and generates text.
+<Choice
+  id="a7-cb"
+  role="callback"
+  kind="apply"
+  skill="outlier"
+  prompt="Suppose one channel of a layer’s inputs is 100 times larger than the others, and all the inputs are stored in 8 bits with one scale for the whole tensor. What happens to the other channels?"
+  choices={[
+    { label: "They are stored exactly, and only the big channel loses precision", narrower: "The step is set by the largest value and it applies to every channel. How does a step compare with a typical value of the other channels?" },
+    { label: "Nothing much: 8 bits has 256 levels, which is plenty", narrower: "The step is the largest value ÷ 127. If a typical value is 100 times smaller than the largest, about how many steps is it?" },
+    { label: "They land on only one or two of the levels, and most of their detail is lost", correct: true },
+  ]}
+>
 
-This was revolutionary because it democratized LLM inference. Suddenly, anyone with a laptop could run a 7B model. The key enabler was quantization.
+The step is the largest value divided by 127, so a value 100 times smaller is only about 1.3 steps. It lands on level 1 or 2. It is the outlier row again, in the inputs. Two well-known responses are LLM.int8(), which pulls the few large channels out and computes them in 16 bits, and SmoothQuant, which moves the difficulty from the inputs into the weights with the same scaling trick. Both are in the reference at the end.
 
-### GGUF Quantization Types
+</Choice>
 
-GGUF (GPT-Generated Unified Format) supports multiple quantization levels. The naming convention encodes the method:
+<p className="sb-next">You now have the ideas: a scale for each group, repaying errors, protecting busy weights. What do people actually download and run?</p>
 
-- **Q4_0**: 4-bit quantization, method 0 (simplest, per-block symmetric)
-- **Q4_K_M**: 4-bit quantization, K-quants, Medium quality
-- **Q5_K_M**: 5-bit quantization, K-quants, Medium quality
-- **Q8_0**: 8-bit quantization, method 0
+</Act>
 
-The "K-quants" (introduced in June 2023) use a sophisticated mixed-precision scheme: different layers of the model are quantized to different bit widths based on their sensitivity. Attention layers (which are more sensitive) get more bits; feedforward layers (which are more robust) get fewer bits.
+<Act id="what-to-actually-do" n={8} title="What to actually do" skill="choose" recap="On a laptop without a GPU, use a GGUF file with llama.cpp (Q4_K_M is the usual pick). On a GPU, use a 4-bit AWQ or GPTQ checkpoint, or bitsandbytes NF4 for the quickest start. To fine-tune, use QLoRA. Eight bits is the low-risk option. A GGUF name says how many bits it uses and how its blocks and scales are laid out.">
 
-### The Quality-Size Tradeoff
+The ideas so far come packaged in a handful of tools. See whether you can tell which tool goes with which job before we look at each one.
 
-Here are approximate benchmarks for LLaMA-2 7B quantized with llama.cpp:
+<Match
+  id="a8-match"
+  skill="choose"
+  prompt="Put each job with the approach that fits it best."
+  targets={[
+    { id: "gguf", label: "A GGUF file with llama.cpp", note: "runs on a processor alone" },
+    { id: "awq", label: "4-bit AWQ or GPTQ", note: "a calibrated 4-bit checkpoint" },
+    { id: "qlora", label: "QLoRA", note: "a 4-bit base plus small adapters" },
+    { id: "int8", label: "8-bit (LLM.int8)", note: "halves the memory" },
+  ]}
+  items={[
+    { id: "laptop", label: "Chat with a 7B model on a laptop that has no graphics card", target: "gguf", narrower: "Which option runs without a GPU at all?" },
+    { id: "best4", label: "Run a 4-bit model on a GPU with the smallest quality loss", target: "awq", narrower: "The scoreboard in Act 7 compared methods at 4 bits. Which methods were in it?" },
+    { id: "tune", label: "Fine-tune a 65-billion-weight model on one 48 GB card", target: "qlora", narrower: "Fine-tuning needs weights that can be updated. Which option trains small adapters on top of a frozen 4-bit base?" },
+    { id: "easy", label: "Halve the memory with no visible loss, in one line of code", target: "int8", narrower: "Which option asks for the least change and halves 16 bits to 8?" },
+  ]}
+/>
 
-| Quant Type | Bits (avg) | Size (GB) | Perplexity | Perplexity Increase |
-|------------|-----------|-----------|------------|---------------------|
-| FP16 | 16.0 | 13.5 | 5.67 | -- (baseline) |
-| Q8_0 | 8.0 | 7.2 | 5.67 | +0.00 |
-| Q5_K_M | 5.5 | 5.1 | 5.69 | +0.02 |
-| Q4_K_M | 4.8 | 4.4 | 5.73 | +0.06 |
-| Q4_0 | 4.5 | 4.0 | 5.98 | +0.31 |
-| Q3_K_M | 3.9 | 3.5 | 6.15 | +0.48 |
-| Q2_K | 3.4 | 3.0 | 6.87 | +1.20 |
+Here is a guide to the choices. Pick a situation to see what fits it.
 
-The sweet spot: **Q4_K_M** offers 3x compression over FP16 with negligible quality loss. Q5_K_M is essentially lossless.
+<Figure
+  caption="A format, a method and a reason for each situation, and the size of three models at that setting. Sizes are weights only."
+  invite="Choose a situation"
+>
+  <ChooseForMe />
+</Figure>
 
-### Running a Quantized Model
+### GGUF and llama.cpp
 
-Using llama.cpp is remarkably simple:
+In March 2023 Georgi Gerganov released **llama.cpp**, a C and C++ program that runs LLaMA models on a processor alone, with no GPU and no Python. Its model files use the **GGUF** format, and most of them are quantised. Their names look like code.
+
+A GGUF file is quantised in blocks. In the simplest types, Q4_0 and Q8_0, each block is 32 weights with one 16-bit scale: 4 + 16 ÷ 32 = 4.5 bits per weight, and 8.5 for Q8_0.
+
+The **K-quants** (added in June 2023) put weights in blocks inside larger blocks of 256, so that the scales themselves are stored in 6 bits. The last letter says how the bits are shared out between tensors. In Q4_K_M, half of the attention-value and feed-forward-output tensors use 6-bit Q6_K, and the rest use Q4_K.
+
+<Figure
+  caption="Q4_K_M taken apart, and the bits per weight of each block type, worked out from its layout (llama.cpp pull request 1684). The red part is the scales and minimums the block stores."
+>
+  <GgufBits />
+</Figure>
+
+<Deep label="Running a GGUF model with llama.cpp">
 
 ```bash
 # Download a GGUF model (e.g., from Hugging Face)
@@ -627,9 +1132,9 @@ wget https://huggingface.co/TheBloke/Llama-2-7B-GGUF/resolve/main/llama-2-7b.Q4_
   --temp 0.7
 ```
 
-This runs on **CPU** with no GPU required. On an M2 MacBook Pro, you get ~30 tokens/second for a 7B Q4 model -- fast enough for interactive use.
+</Deep>
 
-### Quantizing Your Own Models
+<Deep label="Quantising your own model to GGUF">
 
 ```bash
 # Convert a Hugging Face model to GGUF
@@ -639,15 +1144,13 @@ python convert_hf_to_gguf.py ./my-model/ --outfile my-model-f16.gguf
 ./llama-quantize my-model-f16.gguf my-model-Q4_K_M.gguf Q4_K_M
 ```
 
-## Practical Quantization with bitsandbytes
+</Deep>
 
-For GPU inference via the Hugging Face ecosystem, **bitsandbytes** provides drop-in quantization:
+### bitsandbytes, NF4 and QLoRA
 
-### 8-bit Quantization (LLM.int8())
+For GPU inference through Hugging Face, **bitsandbytes** gives drop-in quantisation. Its 8-bit mode is LLM.int8() (Dettmers et al., 2022). The paper found that a few feature dimensions in transformer activations have very large values. It pulls out those dimensions (those over a magnitude of 6), computes them in 16 bits, and does everything else in 8 bits. The authors report no loss in quality up to 175 billion parameters.
 
-LLM.int8() (Dettmers et al., 2022) introduced a clever trick: **outlier-aware mixed-precision decomposition**. It discovered that transformer activations contain a small number of "outlier" features with very large magnitudes. These outliers break standard INT8 quantization.
-
-The solution: detect outlier features (typically those with magnitude > 6), extract them, compute those in FP16, and compute everything else in INT8. The results are merged at the end.
+<Deep label="Loading a model in 8 bits with bitsandbytes">
 
 ```python
 import torch
@@ -667,12 +1170,15 @@ outputs = model.generate(**inputs, max_new_tokens=100)
 print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 ```
 
-### 4-bit Quantization (QLoRA)
+</Deep>
 
-bitsandbytes also supports 4-bit inference using the NormalFloat4 (NF4) data type, which is optimized for the normal distribution of neural network weights:
+Its 4-bit mode uses the **NormalFloat4** (NF4) data type, sixteen levels placed to suit bell-shaped weights. With **double quantisation** it also quantises the scales themselves. One 32-bit scale per 64 weights costs 0.5 bits a weight, and quantising the scales to 8 bits brings that to 0.127 (Dettmers et al., 2023). For a 7-billion model that is about 0.44 GB down to 0.11 GB.
+
+<Deep label="A 4-bit configuration with NF4 and double quantisation">
 
 ```python
-from transformers import BitsAndBytesConfig
+import torch
+from transformers import AutoModelForCausalLM, BitsAndBytesConfig
 
 bnb_config = BitsAndBytesConfig(
     load_in_4bit=True,
@@ -688,14 +1194,16 @@ model = AutoModelForCausalLM.from_pretrained(
 )
 ```
 
-The `bnb_4bit_use_double_quant=True` flag is a neat trick: it quantizes the FP16 scale factors themselves to INT8, saving an additional ~0.4 bits per parameter. This is called **double quantization** and reduces the memory overhead of per-group scales from ~0.5 GB to ~0.125 GB for a 7B model.
+</Deep>
 
-### Combining Quantization with LoRA for Fine-Tuning
+**QLoRA** combines a frozen 4-bit base with small trainable adapters (the [LoRA post](/blog/lora) builds them up). The paper fine-tunes a 65-billion-weight model on a single 48 GB GPU.
 
-The QLoRA technique (Dettmers et al., 2023) combines 4-bit quantization with Low-Rank Adaptation to enable fine-tuning a 65B model on a single 48GB GPU:
+<Deep label="QLoRA: a 4-bit base with LoRA adapters">
 
 ```python
 from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM
+# (bnb_config is the 4-bit configuration from the block above)
 
 # Load base model in 4-bit
 model = AutoModelForCausalLM.from_pretrained(
@@ -716,101 +1224,93 @@ lora_config = LoraConfig(
 
 model = get_peft_model(model, lora_config)
 model.print_trainable_parameters()
-# Output: trainable params: 4,194,304 || all params: 3,540,389,888 || trainable%: 0.118%
+# trainable params: 16,777,216  (4 matrices x 32 layers x 16 x (4096 + 4096))
 ```
 
-The frozen 4-bit base model uses ~3.5 GB. The trainable LoRA parameters add ~16 MB. Optimizer states (Adam) for the LoRA parameters add ~32 MB. Total: under 4 GB for fine-tuning a 7B model. This is what makes it possible to fine-tune LLMs on consumer GPUs.
+</Deep>
 
-## Advanced Topics
+With rank 16 on the four attention matrices of all 32 layers, the adapters hold 16.8 million numbers. In 16 bits that is 34 MB. Adam’s two running averages in 32 bits add another 134 MB, and the gradients another 34 MB. Together with the 3.5 GB base, the weights, adapters and optimiser come to under 4 GB for a 7-billion model. Activations come on top.
 
-### Activation Quantization
+### The closing question
 
-Everything we've discussed so far quantizes **weights**, which are static. But activations (the intermediate values that flow through the network during inference) also consume memory and bandwidth. Quantizing activations is harder because:
+So how can sixteen values be enough? Because the sixteen are chosen for a small group of weights and not for the whole model.
 
-1. **Activations change with every input**: Weights are fixed after training, so we can carefully calibrate quantization parameters. Activations are different for every token.
-2. **Outlier features**: Transformers produce activation outliers (values 100x larger than the mean) in certain channels. These are the same outliers that LLM.int8() handles.
-3. **Dynamic range varies by layer**: Early layers might have activations in $[-1, 1]$; later layers might have $[-100, 100]$.
+A scale for each group keeps one big weight from spoiling its neighbours.
 
-**Dynamic quantization** handles this by computing the scale factor on-the-fly for each inference step. The overhead is small (one max reduction per tensor) but the quality is much better than using static scales.
+Repaying each rounding error, as GPTQ does, keeps the layer’s output right even when single weights are not.
 
-### SmoothQuant: Making Activations Quantization-Friendly
+Protecting the weights that meet large inputs, as AWQ does, spends the precision where a miss costs most.
 
-SmoothQuant (Xiao et al., 2022) observes that weight distributions are easy to quantize (smooth, bell-shaped) while activation distributions are hard (spiky outliers). The solution: **migrate the quantization difficulty from activations to weights** using a mathematically equivalent transformation.
+And it is close to a limit, which the next question looks at.
 
-For a linear layer $Y = XW$, multiply activations by a diagonal matrix $s^{-1}$ and weights by $s$:
+<Choice
+  id="a8-cb"
+  role="callback"
+  kind="apply"
+  skill="memory"
+  prompt="You have a 70-billion-weight model and one 48 GB card. Which plan leaves room for the model’s working memory?"
+  choices={[
+    { label: "8 bits a weight: 70 GB of weights", narrower: "70 billion × 8 ÷ 8 is how many GB? Compare it with the card." },
+    { label: "4 bits with a 16-bit scale for every 128 weights: about 36 GB", correct: true },
+    { label: "3 bits with one scale for the whole tensor: about 26 GB, because smaller is better", narrower: "Smaller fits, but one scale per tensor is the setting an outlier ruins, and 3 bits leaves only 8 levels. What did Act 4 show about that?" },
+  ]}
+>
 
-<div className="math-display">
+70 billion × (4 + 16 ÷ 128) ÷ 8 = 36 GB. That leaves 12 GB. The last plan is smaller but gives the outlier problem its worst case: a single scale, and only eight levels.
 
-$$Y = X W = (X \text{diag}(s)^{-1}) \cdot (\text{diag}(s) W)$$
+</Choice>
 
-</div>
+<p className="sb-next">Sixteen levels is close to a limit. How close, and why does one bit less cost so much more than the first twelve?</p>
 
-Choose $s$ to balance the difficulty:
+</Act>
 
-<div className="math-display">
+## Reference
 
-$$s_j = \frac{\max(|X_j|)^\alpha}{\max(|W_j|)^{1-\alpha}}$$
+Extras for the reader who wants more. These folds hold quantising activations, SmoothQuant, the sub-4-bit frontier, a rough reason rounding is survivable, and a perplexity script.
 
-</div>
+<Deep label="Quantising the activations, not just the weights">
 
-where $\alpha \in [0, 1]$ controls the balance (typically $\alpha = 0.5$). This smooths the activation outliers by absorbing them into the weights, making both sides easier to quantize.
+Everything so far quantised **weights**, which are fixed after training. The numbers that flow through the network, the **activations**, take memory and bandwidth too, but they are harder to quantise. They change with every input, so their scale cannot be tuned once in advance. Some channels carry very large values (the outliers LLM.int8() pulls out). And their range differs from layer to layer.
 
-### The Frontier: Sub-4-Bit Quantization
+**Dynamic quantisation** chooses the scale while the model runs, for each tensor, by taking its largest value. It is cheap, and better than a fixed scale.
 
-The newest research explores even more aggressive approaches:
+</Deep>
 
-**1-bit quantization (BitNet)**: Microsoft's BitNet b1.58 uses ternary weights $\{-1, 0, 1\}$, replacing all multiplications with additions. A 3B parameter model at 1.58 bits per weight uses under 1 GB of memory. The key insight is that models need to be **trained from scratch** with ternary constraints -- you cannot post-training quantize to 1 bit. The training uses the sign function in the forward pass with STE in the backward pass:
+<Deep label="SmoothQuant: moving the difficulty into the weights" kind="maths">
 
-<div className="math-display">
+SmoothQuant (Xiao et al., 2022) notes that weights are easy to quantise and activations are not, because of activation outliers. It moves the difficulty from the activations into the weights with an equivalent transformation. For a layer $Y = XW$,
 
-$$w_{\text{ternary}} = \text{RoundClip}\left(\frac{w}{\gamma + \epsilon}, -1, 1\right)$$
+$$Y = XW = \left(X\,\text{diag}(s)^{-1}\right)\left(\text{diag}(s)\,W\right), \qquad s_j = \frac{\max|X_j|^{\alpha}}{\max|W_j|^{1-\alpha}}$$
 
-</div>
+The number $\alpha$ between 0 and 1 sets how much of the difficulty moves. Dividing each activation channel by its $s_j$ shrinks the outliers, and multiplying the matching weights by $s_j$ absorbs them. It is the same product-preserving trick as AWQ, used in the opposite direction.
 
-where $\gamma = \frac{1}{nm}\sum |W_{ij}|$ is the mean absolute value of the weight matrix. Early results show BitNet b1.58 matching FP16 performance at the same parameter count while being dramatically more efficient.
+</Deep>
 
-**Mixed-precision quantization**: Different layers and different weight matrices get different bit widths. Attention projections are more sensitive than FFN weights, so they get more bits. This is what GGUF K-quants implement. The allocation can be formulated as a constrained optimization:
+<Deep label="The sub-4-bit frontier">
 
-<div className="math-display">
+**Ternary weights.** BitNet b1.58 (Ma et al., 2024) uses weights that are only −1, 0 or 1, about 1.58 bits each, so a model of 3 billion weights needs under 1 GB. The models are trained from the start with that constraint, not rounded afterwards. The authors report that from 3 billion parameters up they match 16-bit models of the same size and training data in perplexity and end tasks.
 
-$$\min_{b_1, \ldots, b_L} \sum_{l=1}^{L} \mathcal{E}_l(b_l) \quad \text{subject to} \quad \sum_{l=1}^{L} n_l \cdot b_l \leq B_{\text{total}}$$
+**Mixed precision.** Different layers can use different bit widths. Choosing them can be written as a budget problem: minimise the total error $\sum_l \mathcal{E}_l(b_l)$ over the layers’ bit widths, subject to $\sum_l n_l b_l \le B$ for $n_l$ weights in layer $l$ and a total budget $B$. The K-quants above are a hand-made mixed-precision scheme.
 
-</div>
+**Pruning together with quantising.** SparseGPT (Frantar and Alistarh, 2023) removes at least half of a large model’s weights in one pass without retraining, and the authors note it works alongside quantisation.
 
-where $\mathcal{E}_l(b_l)$ is the quantization error of layer $l$ at $b_l$ bits, $n_l$ is the number of parameters in layer $l$, and $B_{\text{total}}$ is the total bit budget. In practice, this is solved greedily: start with uniform bit allocation and iteratively increase bits for the most sensitive layers.
+**Incoherence.** QuIP (Chee et al., 2023) multiplies the weights by random orthogonal matrices so that no single weight dominates, then rounds with an error-repaying method related to GPTQ. It was the first to produce viable models at 2 bits per weight.
 
-**Quantization + Pruning**: Combine quantization (fewer bits) with pruning (fewer weights) for even greater compression. A 4-bit pruned model can be 10x smaller than the FP16 dense model. The SparseGPT algorithm prunes 50-60% of weights while simultaneously quantizing the remaining ones to INT4, achieving compression ratios of 8-16x.
+</Deep>
 
-**QuIP (Quantization with Incoherence Processing)**: This method randomly rotates the weight matrix before quantization to spread out outlier structure, then applies lattice-based quantization in the rotated space. It achieves state-of-the-art results at 2 bits per weight.
+<Deep label="Why rounding is survivable at all" kind="maths">
 
-## Choosing a Quantization Strategy
+Near a trained model’s weights $W$, the loss changes with a small shift $\delta W$ as
 
-With so many methods available, how do you choose? Here's a practical decision tree:
+$$\Delta\mathcal{L} \approx \tfrac{1}{2}\,\delta W^\top H\,\delta W$$
 
-**If you just want to run a model locally** (no training):
-- Use GGUF + llama.cpp with Q4_K_M. This is the most battle-tested, widely compatible option. It works on CPU and GPU alike, and the quality is excellent.
+(the first-order term vanishes at a minimum). Directions in which $H$ is small cost little, so a model can absorb rounding noise that points along them. One way to see the whole post is as a search for roundings whose misses fall along those cheap directions: that is what repaying the error (GPTQ) and protecting busy weights (AWQ) do.
 
-**If you want GPU inference via Hugging Face**:
-- Use bitsandbytes with `load_in_4bit=True` and NF4 for the simplest setup.
-- Use AWQ or GPTQ (via AutoGPTQ) for the best quality at 4 bits.
+</Deep>
 
-**If you want to fine-tune a quantized model**:
-- Use QLoRA (bitsandbytes 4-bit + LoRA adapters). This is the standard approach for consumer-GPU fine-tuning.
+<Deep label="Measuring perplexity before and after (40 lines)">
 
-**If you need to deploy to production with maximum throughput**:
-- Use AWQ with vLLM or TensorRT-LLM. These inference servers can batch requests efficiently with quantized models.
-
-**If you need INT8 with minimal effort**:
-- PyTorch's built-in `torch.ao.quantization` or bitsandbytes `load_in_8bit=True`. INT8 is essentially lossless for all practical purposes.
-
-### A Quick Benchmark Guide
-
-When evaluating quantization quality for your specific use case:
-
-1. **Perplexity on a held-out set**: The standard metric. Measure on WikiText-2 or your domain-specific data.
-2. **Task-specific benchmarks**: Perplexity doesn't capture everything. Run your actual downstream tasks (classification accuracy, BLEU scores, etc.).
-3. **Needle-in-a-haystack**: For long-context models, test whether quantization degrades the model's ability to retrieve information from long contexts.
-4. **Qualitative evaluation**: Generate samples and compare FP16 vs quantized. Sometimes subtle degradation (repetition, factual errors) doesn't show up in perplexity.
+How to check quantisation on your own model. Perplexity on a held-out text such as WikiText-2 is the usual first measure. It does not catch everything, so run your real tasks as well, and for long-context models test retrieval from long inputs. Read a few generated samples too: repetition and factual slips do not always show in perplexity.
 
 ```python
 import torch
@@ -855,28 +1355,164 @@ print(f"INT4 perplexity: {ppl_int4:.2f}")
 print(f"Degradation: {((ppl_int4 - ppl_fp16) / ppl_fp16 * 100):.2f}%")
 ```
 
-## The Big Picture
+</Deep>
 
-Quantization is not a hack or a compromise -- it's a fundamental insight about the nature of neural networks. These models are **massively over-parameterized** relative to the precision they need. A weight of $0.0347$ and a weight of $0.0352$ produce effectively identical outputs. We can round aggressively without losing the signal.
+## One more, for the curious
 
-The mathematical foundation is solid. For a well-trained model, the loss landscape around the optimal weights is flat in most directions (the Hessian has many near-zero eigenvalues). This flatness means you can perturb the weights substantially -- as quantization does -- without climbing out of the loss basin.
+Taking bits away makes the rounding error grow smoothly. The damage to the model does not grow smoothly.
 
-<div className="math-display">
+<Figure
+  caption="Top: the average squared error of rounding 4,096 bell-shaped weights to each number of bits, with one scale per 128 weights, computed live. Bottom: the perplexity of Llama 2 7B at 16, 4 and 3 bits, from Table 4 of Lin et al. (2023)."
+  illustrative="The top chart is computed on made-up bell-shaped weights, not on a real model."
+>
+  <BitsVsDamage />
+</Figure>
 
-$$\Delta \mathcal{L} \approx \frac{1}{2} \delta W^T H \delta W$$
+<Choice
+  id="edge-bits"
+  role="edge"
+  kind="edge"
+  skill="snap"
+  prompt="Going from 16 bits to 4 barely hurts, but going from 4 bits to 3 hurts several times as much. The rounding error grew far more from 8 bits to 4 than from 4 to 3. Why is the damage the other way round?"
+  choices={[
+    { label: "The error grows a little with each bit removed, so the last step is the biggest", narrower: "Check the top chart. From 8 bits to 4 the error grew about 300 times. From 4 to 3 it grew about 5 times. Which step grew the error more?" },
+    { label: "The error grows smoothly, but a model tolerates error only up to a point, and 4 bits is near it", correct: true },
+    { label: "Three bits cannot store outliers at all", narrower: "Outliers hurt at every bit width, as Act 4 showed. Does the bell-shaped row in the top chart contain any?" },
+  ]}
+>
 
-</div>
+Each bit removed multiplies the error by four to five, smoothly. Whether that matters depends on how big the error is next to the model’s own tolerance.
 
-When $H$ has small eigenvalues (as it does for over-parameterized models), even large perturbations $\delta W$ produce small loss changes $\Delta \mathcal{L}$.
+At 8 bits the error is tiny. At 4 bits it is still small enough that a well-chosen scale, GPTQ or AWQ keeps the loss to about 0.1 to 0.3 perplexity (Llama 2 7B). At 3 bits it starts to bite: the loss from 4 to 3 is 0.64 for AWQ and 0.93 for plain rounding. Where exactly the tolerance ends is something that has to be measured. No formula gives it.
 
-The practical impact is enormous:
+</Choice>
 
-- **LLaMA-2 70B** goes from requiring 4x A100 GPUs (140 GB) to running on a single RTX 4090 (24 GB) with INT4 quantization
-- **Inference cost drops** by 3-4x from reduced memory bandwidth
-- **Fine-tuning** on consumer hardware becomes possible via QLoRA
-- **Edge deployment** (phones, laptops) becomes feasible
-- **Mixtral 8x7B** (47B total parameters) runs on a single 24GB GPU at Q4, something that was unthinkable two years ago
+## Check yourself
 
-The field continues to advance rapidly. We're approaching the point where quantization is less "optional optimization" and more "default deployment practice." If you're deploying any model with more than a billion parameters, you should be quantizing it.
+One question for each act, in mixed order, then two that need several acts at once, and last, how you would explain an idea to a colleague. They count towards your map.
 
-The 4-bit sweet spot -- negligible quality loss, 4x memory savings, 2-3x speed boost -- is one of the best free lunches in all of deep learning. And unlike most "free lunches," this one has solid theoretical and empirical foundations to explain why it works.
+<CheckYourself>
+  <Choice
+    id="f-ste"
+    skill="ste"
+    prompt="In quantisation-aware training, what do the forward pass and the backward pass each do with the rounding?"
+    choices={[
+      { label: "The forward pass rounds for real. The backward pass pretends rounding has a slope of 1", correct: true },
+      { label: "The forward pass skips rounding. The backward pass rounds the gradients", narrower: "The point of training with the rounding is that the loss should be the loss of the quantised model. Which pass computes the loss?" },
+      { label: "Both passes round, and the true slope of zero is used", narrower: "A slope of zero would give every weight a zero gradient. What is used instead?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-memory"
+    skill="memory"
+    prompt="A 70-billion-weight model is stored at 4 bits, with one 16-bit scale for every 128 weights. How many GB is it, to the nearest GB?"
+    answer={36}
+    tolerance={0.6}
+    unit="GB"
+    label="Memory"
+    hints={{
+      "35": "That leaves out the scales. A 16-bit scale for every 128 weights adds 16 ÷ 128 bits to each weight.",
+      "140": "That is the size at 16 bits. Here each weight is about 4 bits.",
+    }}
+    narrower="Bits per weight: 4 + 16 ÷ 128. Then 70 billion × that ÷ 8."
+  />
+  <Choice
+    id="f-awq"
+    skill="awq"
+    prompt="AWQ multiplies a busy column’s weights by 2 before rounding. What must it also do so that the layer’s output does not change?"
+    choices={[
+      { label: "Multiply that column’s inputs by 2 as well", narrower: "Then the product would be 4 times as big. Which operation on the input cancels a multiplication by 2?" },
+      { label: "Divide that column’s inputs by 2", correct: true },
+      { label: "Nothing: rounding is the only thing that changes the output", narrower: "Multiplying a weight by 2 changes weight × input by a factor of 2 unless something else changes. What?" },
+    ]}
+  />
+  <Choice
+    id="f-formats"
+    skill="formats"
+    prompt="FP16 and BF16 both use 16 bits. What does BF16 do differently?"
+    choices={[
+      { label: "It spends 3 more bits on the exponent and 3 fewer on the fraction", correct: true },
+      { label: "It spends 3 more bits on the fraction and 3 fewer on the exponent", narrower: "BF16 has the range of FP32, which has an 8-bit exponent. FP16 has a 5-bit exponent. Which has more exponent bits?" },
+      { label: "It drops the sign bit, so it can hold more numbers", narrower: "BF16 holds negative numbers too. Count its fields: 1 + 8 + 7 = 16." },
+    ]}
+  />
+  <NumberAnswer
+    id="f-snap"
+    skill="snap"
+    prompt="A row is stored with a step of 0.2. What does the weight 0.53 read back as?"
+    answer={0.6}
+    tolerance={0.005}
+    label="Value read back"
+    hints={{
+      "0.5": "0.53 ÷ 0.2 = 2.65. Round that to a whole number, then multiply by 0.2 again.",
+      "3": "3 is the whole number that is stored. The question asks what it reads back as: 3 × 0.2.",
+      "0.53": "A stored weight is always a multiple of the step.",
+    }}
+    narrower="Divide 0.53 by 0.2, round to the nearest whole number, and multiply by 0.2."
+  />
+  <Choice
+    id="f-gptq"
+    skill="gptq"
+    prompt="After GPTQ rounds a weight, what does it do with the rounding error?"
+    choices={[
+      { label: "It adds the error back to the same weight on the next pass", narrower: "The same weight is already rounded and fixed. Which weights are still free to change?" },
+      { label: "It adjusts the weights not yet rounded so that the layer’s outputs move back", correct: true },
+      { label: "It ignores it, because errors average out", narrower: "Act 3 showed that nothing makes the misses cancel. What does GPTQ do instead of hoping?" },
+    ]}
+  />
+  <Choice
+    id="f-outlier"
+    skill="outlier"
+    prompt="A row has one huge weight. Why does giving each group of 32 weights its own scale help?"
+    choices={[
+      { label: "Each group of weights is stored with more bits than before", narrower: "The weights are still stored in 4 bits. What changes is the number of scales." },
+      { label: "The outlier is removed from the row before it is stored", narrower: "The outlier is still stored. What does it still decide, and for how many weights?" },
+      { label: "The outlier sets the step only for its own 32 neighbours", correct: true },
+    ]}
+  />
+  <Choice
+    id="f-choose"
+    skill="choose"
+    prompt="You want to serve a 13-billion-weight model from a 24 GB card with good quality, and you will not train it. What is the best fit?"
+    choices={[
+      { label: "A 4-bit AWQ or GPTQ checkpoint: about 7 GB of weights", correct: true },
+      { label: "16 bits: 26 GB of weights", narrower: "13 billion × 16 ÷ 8 is how many GB? Compare it with the card." },
+      { label: "2 bits with one scale per tensor, because it is the smallest", narrower: "Act 4 and the edge case showed what very low bit widths with a single scale do. Is smallest the same as best?" },
+    ]}
+  />
+  <NumberAnswer
+    id="f-extra"
+    skills={["outlier", "memory"]}
+    prompt="A model stored at 4 bits with one scale for a whole tensor gives nonsense. The same model with one 16-bit scale for every 32 weights works. How many extra bits per weight do the group scales cost?"
+    answer={0.5}
+    label="Extra bits per weight"
+    hints={{
+      "16": "That is the size of one scale. It is shared by 32 weights.",
+      "0.125": "That is the cost for groups of 128. The groups here have 32 weights.",
+      "4.5": "That is the total bits per weight, including the 4 for the weight itself.",
+    }}
+    narrower="One 16-bit scale shared between 32 weights: divide."
+  />
+  <Choice
+    id="f-combo"
+    skills={["outlier", "snap"]}
+    prompt="In the row with the 6.0, one scale for the row gives nonsense and a scale for each pair of weights gives a small error. What explains the difference?"
+    choices={[
+      { label: "Only one pair gets a step as big as 0.857. The others get steps of about 0.05 to 0.1", correct: true },
+      { label: "A scale per pair stores every weight in more bits, so the grid has more levels", narrower: "Each weight is still stored in 4 bits: 16 levels. What is different is the size of the step." },
+      { label: "A scale per pair stores the outlier more accurately, and that fixes the others", narrower: "The outlier was stored exactly both times. What about the ordinary weights, and the step they were given?" },
+    ]}
+  />
+  <Choice
+    id="f-teach"
+    role="explain"
+    kind="teach"
+    skill="snap"
+    prompt="A colleague asks how 4 bits, which is only 16 values per weight, can be enough. Which explanation would you give?"
+    choices={[
+      { label: "Weights need little precision, so the error is ignored, and 4 bits is always enough for any model", narrower: "Is it always enough? What happened to the row with an outlier, and what happens at 3 bits?" },
+      { label: "Each weight sits on a grid sized for a small group, and methods like GPTQ and AWQ keep layer outputs right", correct: true },
+      { label: "Four bits are kept for the biggest weights only, and the rest of the weights are stored in 16 bits", narrower: "Every weight is stored in 4 bits here. What makes up the difference is which grid it sits on." },
+    ]}
+  />
+</CheckYourself>
